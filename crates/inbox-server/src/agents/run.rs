@@ -4,15 +4,14 @@
 //! so a retry never acts twice where the other end can tell (an Idempotency-Key header; OpenCode's
 //! prompt id), and is never tried again where it can't (a command that started).
 
-use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use inbox_engine::opencode::{allowed, local};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
-use zeroize::Zeroizing;
 
 /// The longest a command may run.
 const MINUTE: Duration = Duration::from_secs(60);
@@ -387,7 +386,13 @@ async fn opencode(target: &OpenCodeTarget, text: &str, key: &str) -> Outcome {
         return Outcome::NotDelivered("OpenCode didn't answer.".to_owned());
     };
     let session = if target.session == "new" {
-        let body = serde_json::json!({"id": derived(key, "session"), "title": first_line(text, 80).unwrap_or_default()});
+        let mut body = serde_json::json!({
+            "id": format!("ses_{}", derived(key, "session")),
+            "title": first_line(text, 80).unwrap_or_default(),
+        });
+        if let Some(model) = inbox_engine::opencode::chat_model() {
+            body["model"] = model;
+        }
         let created = match call(http, &base, &password, "/api/session", &body, None).await {
             Ok(created) => created,
             Err(outcome) => return outcome,
@@ -405,7 +410,12 @@ async fn opencode(target: &OpenCodeTarget, text: &str, key: &str) -> Outcome {
     } else {
         target.session.clone()
     };
-    let body = serde_json::json!({"id": derived(key, "prompt"), "text": text, "delivery": "queue"});
+    let body = serde_json::json!({
+        "id": format!("msg_{}", derived(key, "prompt")),
+        "text": text,
+        "delivery": "queue",
+        "resume": true,
+    });
     match call(http, &base, &password, &format!("/api/session/{session}/prompt"), &body, Some(&session)).await {
         Ok(_) => Outcome::Done(format!("Sent to the OpenCode session {session}.")),
         Err(outcome) => outcome,
@@ -416,6 +426,29 @@ async fn opencode(target: &OpenCodeTarget, text: &str, key: &str) -> Outcome {
 #[derive(Deserialize)]
 struct Created {
     data: Opened,
+}
+
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "creates and removes a synthetic session on the local Shuvcode service"]
+async fn live_crypt_handoff() {
+    let key = format!("smoke-{:?}", std::time::SystemTime::now());
+    let target = OpenCodeTarget { session: "new".into(), prompt: None };
+    let text = "Synthetic Crypt check. Do not use tools. Reply with exactly CRYPT_HANDOFF_OK.";
+    let result = opencode(&target, text, &key).await;
+    assert!(matches!(result, Outcome::Done(_)), "{result:?}");
+    let (base, password) = local().unwrap();
+    let session = format!("ses_{}", derived(&key, "session"));
+    let api = |req: reqwest::RequestBuilder| req.basic_auth("opencode", Some(password.as_str()));
+    let client = http().unwrap();
+    let url = format!("{base}/api/session/{session}");
+    let wait = api(client.post(format!("{base}/api/experimental/session/{session}/wait"))).send().await;
+    let rows = api(client.get(format!("{url}/message?order=desc&limit=20"))).send().await;
+    api(client.delete(&url)).send().await.unwrap().error_for_status().unwrap();
+    wait.unwrap().error_for_status().unwrap();
+    let messages: Value = serde_json::from_slice(&rows.unwrap().bytes().await.unwrap()).unwrap();
+    assert!(messages["data"].as_array().unwrap().iter().any(|row| row["type"] == "assistant"
+        && row["content"].as_array().unwrap().iter().any(|part| part["text"] == "CRYPT_HANDOFF_OK")));
 }
 
 #[derive(Deserialize)]
@@ -479,154 +512,4 @@ fn http() -> Option<&'static reqwest::Client> {
             .ok()
     })
     .as_ref()
-}
-
-/// Only https, or http to this Mac or the tailnet: the password goes with every call.
-fn allowed(url: &str) -> bool {
-    let Ok(u) = reqwest::Url::parse(url.trim()) else {
-        return false;
-    };
-    if !u.username().is_empty() || u.password().is_some() || u.host().is_none() {
-        return false;
-    }
-    let Some(host) = u.host_str() else {
-        return false;
-    };
-    match u.scheme() {
-        "https" => true,
-        "http" => match host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
-            Ok(std::net::IpAddr::V4(v4)) => {
-                let [a, b, ..] = v4.octets();
-                v4.is_loopback() || (a == 100 && (64..128).contains(&b))
-            }
-            Ok(std::net::IpAddr::V6(v6)) => v6.is_loopback(),
-            Err(_) => {
-                let h = host.to_ascii_lowercase();
-                h == "localhost" || h.ends_with(".ts.net")
-            }
-        },
-        _ => false,
-    }
-}
-
-/// OpenCode's own service registration on this Mac: where it listens and the password it made.
-/// The installed version writes {"id","version","url","pid","password"} to
-/// $XDG_STATE_HOME/opencode/service.json (~/.local/state by default), and a named runtime's to
-/// service-<name>.json beside it. Read again at every run, never kept.
-#[cfg(not(target_os = "windows"))]
-fn local() -> Option<(String, Zeroizing<String>)> {
-    #[derive(serde::Deserialize)]
-    struct Registration {
-        url: String,
-        password: String,
-    }
-    let state = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("state"))
-        })?;
-    let dir = state.join("opencode");
-    let mut names: Vec<PathBuf> = std::fs::read_dir(&dir)
-        .ok()?
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("service") && n.ends_with(".json"))
-        })
-        .collect();
-    names.sort();
-    // service.json is the default runtime's; a named runtime's comes after it.
-    if let Some(i) = names
-        .iter()
-        .position(|p| p.file_name().is_some_and(|n| n == "service.json"))
-    {
-        let first = names.remove(i);
-        names.insert(0, first);
-    }
-    for p in names {
-        let Ok(text) = std::fs::read_to_string(&p) else {
-            continue;
-        };
-        let Ok(r) = serde_json::from_str::<Registration>(&text) else {
-            continue;
-        };
-        if allowed(&r.url) {
-            return Some((
-                r.url.trim_end_matches('/').to_owned(),
-                Zeroizing::new(r.password),
-            ));
-        }
-    }
-    None
-}
-
-/// OpenCode's own service registration on this PC: where it listens and the password it made.
-/// Its installed version writes {"id","version","url","pid","password"} to
-/// %USERPROFILE%\.local\state\opencode\service.json, and a named runtime's to
-/// service-<name>.json beside it; %XDG_STATE_HOME% and %LOCALAPPDATA% are looked in too. Read
-/// again at every run, never kept.
-#[cfg(target_os = "windows")]
-fn local() -> Option<(String, Zeroizing<String>)> {
-    #[derive(serde::Deserialize)]
-    struct Registration {
-        url: String,
-        password: String,
-    }
-    // A folder from an environment variable: unset or empty is none.
-    fn folder(name: &str) -> Option<PathBuf> {
-        std::env::var_os(name)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    }
-    let mut dirs = Vec::new();
-    if let Some(state) = folder("XDG_STATE_HOME") {
-        dirs.push(state.join("opencode"));
-    }
-    if let Some(home) = folder("USERPROFILE").or_else(|| folder("HOME")) {
-        dirs.push(home.join(".local").join("state").join("opencode"));
-    }
-    if let Some(local_app_data) = folder("LOCALAPPDATA") {
-        dirs.push(local_app_data.join("opencode").join("state"));
-        dirs.push(local_app_data.join("opencode"));
-    }
-    for dir in dirs {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        let mut names: Vec<PathBuf> = entries
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("service") && n.ends_with(".json"))
-            })
-            .collect();
-        names.sort();
-        // service.json is the default runtime's; a named runtime's comes after it.
-        if let Some(i) = names
-            .iter()
-            .position(|p| p.file_name().is_some_and(|n| n == "service.json"))
-        {
-            let first = names.remove(i);
-            names.insert(0, first);
-        }
-        for p in names {
-            let Ok(text) = std::fs::read_to_string(&p) else {
-                continue;
-            };
-            let Ok(r) = serde_json::from_str::<Registration>(&text) else {
-                continue;
-            };
-            if allowed(&r.url) {
-                return Some((
-                    r.url.trim_end_matches('/').to_owned(),
-                    Zeroizing::new(r.password),
-                ));
-            }
-        }
-    }
-    None
 }

@@ -29,6 +29,8 @@ use crate::{keys, theme};
 
 #[cfg(not(target_arch = "wasm32"))]
 mod control;
+#[cfg(any(target_arch = "wasm32", test))]
+mod split_sync;
 #[cfg(not(target_arch = "wasm32"))]
 mod native_control;
 mod followup;
@@ -202,6 +204,8 @@ pub struct App {
     store: Store,
     #[cfg(not(target_arch = "wasm32"))]
     control: control::Control,
+    #[cfg(target_arch = "wasm32")]
+    split_sync: split_sync::Sync,
     #[cfg(not(target_arch = "wasm32"))]
     native_control: native_control::NativeControl,
     metrics: Metrics,
@@ -462,6 +466,8 @@ impl App {
             store,
             #[cfg(not(target_arch = "wasm32"))]
             control: control::Control::default(),
+            #[cfg(target_arch = "wasm32")]
+            split_sync: split_sync::Sync::default(),
             #[cfg(not(target_arch = "wasm32"))]
             native_control: native_control::NativeControl::default(),
             html,
@@ -6902,6 +6908,8 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     let (changed, more) = s.drain(now, Some(tx));
     #[cfg(not(target_arch = "wasm32"))]
     let changed = control::tick(s, tx) | native_control::tick(s, tx) | changed;
+    #[cfg(target_arch = "wasm32")]
+    let changed = split_sync::tick(s, tx) | changed;
     // A theme file changed: the frame draws it.
     let changed = crate::themes::take_change() | changed;
     // The list landed as another tab's page: it slides in; or just after rows left or came back

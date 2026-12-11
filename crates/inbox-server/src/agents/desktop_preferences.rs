@@ -71,6 +71,30 @@ impl Preferences {
         self.state.lock().await.as_ref().map(Snapshot::wire).map_err(|e| *e)
     }
 
+    pub(super) async fn seed_splits(&self, file: &Path) {
+        if !self.state.lock().await.as_ref().is_ok_and(|s| !s.values.contains_key("splits")) {
+            return;
+        }
+        let Ok(bytes) = std::fs::read(file) else { return };
+        let Some(seed) = legacy_splits(&bytes) else { return };
+        if let Err(why) = self.update(&seed, true).await {
+            eprintln!("inbox: saved splits couldn't be imported: {why}");
+        }
+    }
+
+    async fn split_snapshot(&self) -> Result<Value, &'static str> {
+        let state = self.state.lock().await;
+        let snapshot = state.as_ref().map_err(|e| *e)?;
+        Ok(json!({"revision": snapshot.revision, "splits": snapshot.values.get("splits")}))
+    }
+
+    async fn wait(&self, after: Option<u64>) {
+        let mut changes = self.revision.subscribe();
+        if after == Some(*changes.borrow_and_update()) {
+            let _elapsed = tokio::time::timeout(Duration::from_secs(3), changes.changed()).await;
+        }
+    }
+
     pub(crate) async fn splits(&self) -> Result<Vec<inbox_api::SavedSplit>, &'static str> {
         let state = self.state.lock().await;
         match state.as_ref().map_err(|e| *e)?.values.get("splits") {
@@ -88,6 +112,10 @@ impl Preferences {
         // default theme, so a seed naming a theme brings its accent too.
         let theme_arrives = only_unset && fields.contains_key("theme") && !current.values.contains_key("theme");
         for (name, value) in fields {
+            // An empty desktop default isn't an edit, and must leave room for a legacy import.
+            if only_unset && name == "splits" && value.as_array().is_some_and(Vec::is_empty) {
+                continue;
+            }
             if only_unset
                 && let Some(stored) = next.values.get(name)
                 && !(theme_arrives && name == "accent")
@@ -151,6 +179,13 @@ impl Preferences {
     }
 }
 
+/// Read just the ordered splits from Rune's desktop prefs, without rewriting the source file.
+fn legacy_splits(bytes: &[u8]) -> Option<Value> {
+    let mut prefs: Value = serde_json::from_slice(bytes).ok()?;
+    let splits = prefs.pointer_mut("/frame/labels/splits")?.take();
+    (!splits.as_array()?.is_empty()).then(|| json!({"splits": splits}))
+}
+
 fn save(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::io::Write as _;
     let tmp = path.with_extension("tmp");
@@ -184,10 +219,7 @@ pub(super) async fn get(
         return res;
     }
     let Some(agents) = super::agents() else { return http::empty(StatusCode::NOT_FOUND) };
-    let mut changes = agents.preferences.revision.subscribe();
-    if since.after == Some(*changes.borrow_and_update()) {
-        let _elapsed = tokio::time::timeout(Duration::from_secs(3), changes.changed()).await;
-    }
+    agents.preferences.wait(since.after).await;
     match agents.preferences.snapshot().await {
         Ok(v) => http::json(StatusCode::OK, &v),
         Err(why) => http::error(StatusCode::INTERNAL_SERVER_ERROR, why),
@@ -217,6 +249,100 @@ pub(super) async fn put(
     let Some(values) = map.get(if seed { "seed" } else { "changes" }) else { return http::empty(StatusCode::BAD_REQUEST) };
     match agents.preferences.update(values, seed).await {
         Ok(v) => http::json(StatusCode::OK, &v),
-        Err(why) => http::error(if matches!(why, UNREADABLE | UNSAVED) { StatusCode::INTERNAL_SERVER_ERROR } else { StatusCode::BAD_REQUEST }, why),
+        Err(why) => write_error(why),
+    }
+}
+
+/// Paired browsers can read and change saved splits without receiving the other desktop keys.
+pub(super) async fn splits_get(
+    State(served): State<Arc<Served>>,
+    method: Method,
+    headers: HeaderMap,
+    Extension(at): Extension<Arrival>,
+    Query(since): Query<Since>,
+) -> Response {
+    let standing = match http::let_in(&served, &method, &headers, &at, false).await {
+        Ok(standing) => standing,
+        Err(res) => return res,
+    };
+    let Some(agents) = super::agents() else { return http::empty(StatusCode::NOT_FOUND) };
+    agents.preferences.wait(since.after).await;
+    if let Err(res) = http::still_in(&served, &standing) {
+        return res;
+    }
+    match agents.preferences.split_snapshot().await {
+        Ok(v) => http::json(StatusCode::OK, &v),
+        Err(why) => write_error(why),
+    }
+}
+
+pub(super) async fn splits_put(
+    State(served): State<Arc<Served>>,
+    method: Method,
+    headers: HeaderMap,
+    Extension(at): Extension<Arrival>,
+    body: Body,
+) -> Response {
+    let standing = match http::let_in(&served, &method, &headers, &at, false).await {
+        Ok(standing) => standing,
+        Err(res) => return res,
+    };
+    let Some(agents) = super::agents() else { return http::empty(StatusCode::NOT_FOUND) };
+    let bytes = match http::read(body, LIMIT, Duration::from_secs(5)).await {
+        Ok(b) => b,
+        Err(res) => return res,
+    };
+    if let Err(res) = http::still_in(&served, &standing) {
+        return res;
+    }
+    let Ok(splits @ Value::Array(_)) = serde_json::from_slice(&bytes) else { return http::empty(StatusCode::BAD_REQUEST) };
+    match agents.preferences.update(&json!({"splits": splits}), false).await {
+        Ok(v) => http::json(StatusCode::OK, &json!({"revision": v["revision"], "splits": v["values"]["splits"]})),
+        Err(why) => write_error(why),
+    }
+}
+
+fn write_error(why: &'static str) -> Response {
+    http::error(if matches!(why, UNREADABLE | UNSAVED) { StatusCode::INTERNAL_SERVER_ERROR } else { StatusCode::BAD_REQUEST }, why)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn legacy_splits_seed_once_and_empty_writes_survive_a_restart() {
+        let mut random = [0_u8; 16];
+        use ring::rand::SecureRandom as _;
+        ring::rand::SystemRandom::new().fill(&mut random).unwrap();
+        let dir = std::env::temp_dir().join(format!("crypt-split-test-{:032x}", u128::from_be_bytes(random)));
+        std::fs::create_dir(&dir).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let desktop = dir.join("prefs.json");
+        let saved = json!([
+            {"id": "s12", "name": "Work", "query": "from:example.org"},
+            {"id": "s2", "name": "Receipts", "query": "subject:receipt"}
+        ]);
+        let legacy = serde_json::to_vec(&json!({"frame": {"labels": {"splits": saved}}, "settings": {"theme": "old"}})).unwrap();
+        std::fs::write(&desktop, &legacy).unwrap();
+        let prefs = Preferences::open(&dir);
+        prefs.update(&json!({"splits": [], "bundles": true}), true).await.unwrap();
+        assert_eq!(prefs.split_snapshot().await.unwrap(), json!({"revision": 1, "splits": null}));
+
+        prefs.seed_splits(&desktop).await;
+        assert_eq!(prefs.split_snapshot().await.unwrap(), json!({"revision": 2, "splits": saved}));
+        assert_eq!(prefs.snapshot().await.unwrap()["values"]["bundles"], true);
+        assert_eq!(std::fs::read(&desktop).unwrap(), legacy);
+        prefs.update(&json!({"splits": []}), false).await.unwrap();
+        drop(prefs);
+
+        let prefs = Preferences::open(&dir);
+        prefs.seed_splits(&desktop).await;
+        prefs.update(&json!({"splits": saved}), true).await.unwrap();
+        assert_eq!(prefs.split_snapshot().await.unwrap(), json!({"revision": 3, "splits": []}));
     }
 }

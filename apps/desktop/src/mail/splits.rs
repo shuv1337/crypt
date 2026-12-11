@@ -1,9 +1,11 @@
 //! The person's own splits: saved searches over the inbox, each a tab after the engine's splits
-//! (Important, Feed, Other) and before the pinned labels. A split is kept in the frame's prefs
-//! beside the pins (`LabelFold::splits`), in the order made, on this Mac only. Its tab counts the
+//! (Important, Feed, Other) and before the pinned labels. Splits are kept with the service's
+//! preferences, with a local copy in the frame (`LabelFold::splits`). Its tab counts the
 //! conversations in the inbox in view that match it and are unread (the engine's SearchMail,
 //! asked when the tabs first show and again after a change, at most once a second); chosen, its
 //! conversations take the list's place as search's results do, with the band's tabs kept.
+
+use std::collections::HashSet;
 
 use inbox_core::Group;
 
@@ -132,10 +134,39 @@ fn cut(s: &str, max: usize) -> String {
     }
 }
 
+/// Keep the wire format of the old sequential IDs, but give each device its own IDs.
+fn new_id() -> String {
+    #[cfg(target_arch = "wasm32")]
+    let random = crate::web::random();
+    #[cfg(not(target_arch = "wasm32"))]
+    let random = std::hash::BuildHasher::hash_one(&std::collections::hash_map::RandomState::new(), ());
+    let n = 100_000_000_000_000_000 + random % 900_000_000_000_000_000;
+    format!("s{n}")
+}
+
 impl Mail {
     /// The person's own splits, in the order made.
     pub fn own_splits(&self) -> &[Saved] {
         &self.labels.splits
+    }
+
+    /// A service update may remove or change the split this window is showing.
+    pub fn apply_synced_splits(&mut self, splits: Vec<Saved>) -> Effects {
+        let mut fx = Effects::default();
+        let same_query = |old: &Saved| splits.iter().any(|s| s.id == old.id && s.query == old.query);
+        let restart = self.split_shown().filter(|s| !same_query(s)).map(|s| s.id.clone());
+        if restart.is_some() {
+            self.drop_split(&mut fx);
+        }
+        let kept: HashSet<_> = self.labels.splits.iter().filter(|s| same_query(s)).map(|s| s.id.as_str()).collect();
+        self.own.counts.retain(|(id, _), _| kept.contains(id.as_str()));
+        self.labels.splits = splits;
+        self.revs.list += 1;
+        fx.push(Effect::SavePanes);
+        if let Some(id) = restart {
+            self.open_split(id, self.last_now, &mut fx);
+        }
+        fx
     }
 
     /// The person's split whose conversations are on screen (in the list's place).
@@ -253,8 +284,7 @@ impl Mail {
                 if let Some(id) = self.labels.splits.iter().find(|s| s.query == query).map(|s| s.id.clone()) {
                     return self.open_split(id, now, fx);
                 }
-                let n = self.labels.splits.iter().chain(self.own.removed.iter().map(|r| &r.2)).filter_map(|s| s.id.strip_prefix('s')?.parse::<u64>().ok()).max().unwrap_or(0) + 1;
-                let id = format!("s{n}");
+                let id = new_id();
                 self.labels.splits.push(Saved { id: id.clone(), name: name_of(&query), query });
                 self.revs.list += 1;
                 fx.push(Effect::SavePanes);
@@ -296,6 +326,9 @@ impl Mail {
     pub(super) fn split_back(&mut self, undo: u64, fx: &mut Effects) {
         let Some(i) = self.own.removed.iter().position(|r| r.0 == undo) else { return };
         let (_, at, saved) = self.own.removed.remove(i);
+        if self.labels.splits.iter().any(|s| s.id == saved.id) {
+            return;
+        }
         let at = at.min(self.labels.splits.len());
         self.labels.splits.insert(at, saved);
         self.revs.list += 1;

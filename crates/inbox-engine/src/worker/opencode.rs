@@ -4,6 +4,7 @@
 //! (inbox_store::verdict). Server away, no answer or an answer of an unknown shape: today's rules
 //! stand, quietly.
 use super::*;
+use crate::opencode::{allowed, local};
 use inbox_api::{OpenCode, OpenCodeModel, OpenCodeProblem};
 use inbox_store::verdict::{Letter, Link, Verdict};
 use std::sync::Arc;
@@ -128,7 +129,6 @@ struct AnswerRow {
 }
 #[derive(serde::Deserialize)]
 struct Models {
-    #[serde(default)]
     data: Vec<RawModel>,
 }
 #[derive(serde::Deserialize)]
@@ -143,6 +143,9 @@ struct RawModel {
     provider: String,
     #[serde(default)]
     name: Option<String>,
+    enabled: Option<bool>,
+    #[serde(rename = "type")]
+    kind: Option<String>,
 }
 fn provider() -> String {
     PROVIDER.to_owned()
@@ -241,156 +244,6 @@ fn parse_model(line: &str) -> Option<OpenCodeModel> {
     Some(OpenCodeModel { provider, id, name })
 }
 
-/// Only https, or http to this Mac or the tailnet: the password goes with every call.
-fn allowed(url: &str) -> bool {
-    let Ok(u) = reqwest::Url::parse(url.trim()) else {
-        return false;
-    };
-    if !u.username().is_empty() || u.password().is_some() || u.host().is_none() {
-        return false;
-    }
-    let Some(host) = u.host_str() else {
-        return false;
-    };
-    match u.scheme() {
-        "https" => true,
-        "http" => match host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
-            Ok(std::net::IpAddr::V4(v4)) => {
-                let [a, b, ..] = v4.octets();
-                v4.is_loopback() || (a == 100 && (64..128).contains(&b))
-            }
-            Ok(std::net::IpAddr::V6(v6)) => v6.is_loopback(),
-            Err(_) => {
-                let h = host.to_ascii_lowercase();
-                h == "localhost" || h.ends_with(".ts.net")
-            }
-        },
-        _ => false,
-    }
-}
-
-/// OpenCode's own service registration on this Mac: where it listens and the password it made.
-/// The installed version writes {"id","version","url","pid","password"} to
-/// $XDG_STATE_HOME/opencode/service.json (~/.local/state by default), and a named runtime's to
-/// service-<name>.json beside it. Read again at every connect, never kept.
-#[cfg(not(target_os = "windows"))]
-fn local() -> Option<(String, Zeroizing<String>)> {
-    #[derive(serde::Deserialize)]
-    struct Registration {
-        url: String,
-        password: String,
-    }
-    let state = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("state"))
-        })?;
-    let dir = state.join("opencode");
-    let mut names: Vec<PathBuf> = std::fs::read_dir(&dir)
-        .ok()?
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("service") && n.ends_with(".json"))
-        })
-        .collect();
-    names.sort();
-    // service.json is the default runtime's; a named runtime's comes after it.
-    if let Some(i) = names
-        .iter()
-        .position(|p| p.file_name().is_some_and(|n| n == "service.json"))
-    {
-        let first = names.remove(i);
-        names.insert(0, first);
-    }
-    for p in names {
-        let Ok(text) = std::fs::read_to_string(&p) else {
-            continue;
-        };
-        let Ok(r) = serde_json::from_str::<Registration>(&text) else {
-            continue;
-        };
-        if allowed(&r.url) {
-            return Some((
-                r.url.trim_end_matches('/').to_owned(),
-                Zeroizing::new(r.password),
-            ));
-        }
-    }
-    None
-}
-
-/// OpenCode's own service registration on this PC: where it listens and the password it made.
-/// Its installed version writes {"id","version","url","pid","password"} to
-/// %USERPROFILE%\.local\state\opencode\service.json, and a named runtime's to
-/// service-<name>.json beside it; %XDG_STATE_HOME% and %LOCALAPPDATA% are looked in too. Read
-/// again at every connect, never kept.
-#[cfg(target_os = "windows")]
-fn local() -> Option<(String, Zeroizing<String>)> {
-    #[derive(serde::Deserialize)]
-    struct Registration {
-        url: String,
-        password: String,
-    }
-    // A folder from an environment variable: unset or empty is none.
-    fn folder(name: &str) -> Option<PathBuf> {
-        std::env::var_os(name)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    }
-    let mut dirs = Vec::new();
-    if let Some(state) = folder("XDG_STATE_HOME") {
-        dirs.push(state.join("opencode"));
-    }
-    if let Some(home) = folder("USERPROFILE").or_else(|| folder("HOME")) {
-        dirs.push(home.join(".local").join("state").join("opencode"));
-    }
-    if let Some(local_app_data) = folder("LOCALAPPDATA") {
-        dirs.push(local_app_data.join("opencode").join("state"));
-        dirs.push(local_app_data.join("opencode"));
-    }
-    for dir in dirs {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        let mut names: Vec<PathBuf> = entries
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("service") && n.ends_with(".json"))
-            })
-            .collect();
-        names.sort();
-        // service.json is the default runtime's; a named runtime's comes after it.
-        if let Some(i) = names
-            .iter()
-            .position(|p| p.file_name().is_some_and(|n| n == "service.json"))
-        {
-            let first = names.remove(i);
-            names.insert(0, first);
-        }
-        for p in names {
-            let Ok(text) = std::fs::read_to_string(&p) else {
-                continue;
-            };
-            let Ok(r) = serde_json::from_str::<Registration>(&text) else {
-                continue;
-            };
-            if allowed(&r.url) {
-                return Some((
-                    r.url.trim_end_matches('/').to_owned(),
-                    Zeroizing::new(r.password),
-                ));
-            }
-        }
-    }
-    None
-}
-
 pub(super) fn http() -> Option<reqwest::Client> {
     reqwest::Client::builder()
         .timeout(TIMEOUT)
@@ -435,17 +288,19 @@ async fn models(c: &Client) -> std::result::Result<Vec<OpenCodeModel>, Failed> {
     let models: Vec<OpenCodeModel> = list
         .data
         .into_iter()
-        .filter(|m| !m.id.is_empty())
+        .filter(|m| {
+            !m.id.is_empty()
+                && !m.provider.is_empty()
+                && m.enabled != Some(false)
+                && m.kind.as_deref().is_none_or(|kind| kind == "decision")
+        })
         .map(|m| OpenCodeModel {
             provider: m.provider,
             name: m.name.unwrap_or_else(|| m.id.clone()),
             id: m.id,
         })
         .collect();
-    // Nothing to sort with is no use as an OpenCode server for this.
-    if models.is_empty() {
-        return Err(Failed::Address);
-    }
+    // A V2 server can accept handoffs and draft with its chat model even without a classifier.
     Ok(models)
 }
 
@@ -983,7 +838,7 @@ impl Worker {
     /// The client to call through: this Mac's own server read again now (a restarted OpenCode has
     /// a new password), or a typed one's password from the credential store.
     pub(super) fn ensure_client(&mut self) -> bool {
-        if self.open.client.is_some() {
+        if self.open.link.address.is_some() && self.open.client.is_some() {
             return true;
         }
         let (base, password) = match self.open.link.address.clone() {
@@ -1004,11 +859,20 @@ impl Worker {
                 }
                 None => {
                     self.open.absent = true;
+                    self.open.client = None;
                     return false;
                 }
             },
         };
-        let Some(http) = http() else { return false };
+        let Some(http) = self
+            .open
+            .client
+            .as_ref()
+            .map(|c| c.http.clone())
+            .or_else(http)
+        else {
+            return false;
+        };
         self.open.client = Some(Client {
             http,
             base,
@@ -1025,7 +889,7 @@ impl Worker {
         if !self.open.link.on || self.path == NetworkPath::Offline {
             return None;
         }
-        if self.open.client.is_none() && !self.ensure_client() {
+        if !self.ensure_client() {
             return None;
         }
         self.open.client.clone()
@@ -1036,6 +900,8 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(serde::Serialize)]
 struct Write<'a> {
     prompt: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<serde_json::Value>,
 }
 #[derive(serde::Deserialize)]
 struct Written {
@@ -1045,25 +911,40 @@ struct Written {
 struct WrittenText {
     text: String,
 }
+pub(super) fn written_text(bytes: &[u8]) -> Option<String> {
+    serde_json::from_slice::<Written>(bytes)
+        .ok()
+        .map(|w| w.data.text)
+}
+
+/// Use the server's default chat model. The Settings model is a decision model for sorting.
+impl Client {
+    pub(super) async fn generate_text(
+        &self,
+        prompt: &str,
+        timeout: Duration,
+    ) -> Option<reqwest::Response> {
+        let bytes = serde_json::to_vec(&Write { prompt, model: crate::opencode::chat_model() }).ok()?;
+        self.http
+            .post(format!("{}/api/experimental/generate/text", self.base))
+            .basic_auth("opencode", Some(self.password.as_str()))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .timeout(timeout)
+            .body(bytes)
+            .send()
+            .await
+            .ok()
+    }
+}
+
 /// One stateless generation with the server's own default model (generate/text). None for
 /// anything but an answer: the server away, a refusal, a fault, or an unknown shape.
 pub(super) async fn write_text(c: &Client, prompt: &str) -> Option<String> {
-    let bytes = serde_json::to_vec(&Write { prompt }).ok()?;
-    let r = c
-        .http
-        .post(format!("{}/api/experimental/generate/text", c.base))
-        .basic_auth("opencode", Some(c.password.as_str()))
-        .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .timeout(WRITE_TIMEOUT)
-        .body(bytes)
-        .send()
-        .await
-        .ok()?;
+    let r = c.generate_text(prompt, WRITE_TIMEOUT).await?;
     if !r.status().is_success() {
         return None;
     }
-    let body = body(r).await?;
-    serde_json::from_slice::<Written>(&body).ok().map(|w| w.data.text)
+    written_text(&body(r).await?)
 }
 /// A rule reading uses the connected client's deadline and response cap, without changing
 /// the mail classifier's backoff or quota state.

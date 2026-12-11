@@ -19,7 +19,11 @@ pub fn run() -> i32 {
     crate::native::away::start(profile.path.clone());
     // The service words the day headings: in this system's zone, clock and week, as the app does.
     let _clock = crate::clock::Ticker::start(true);
-    let config = inbox_server::service::Config { options: options(&profile, false), version: crate::mailer::version() };
+    let config = inbox_server::service::Config {
+        options: options(&profile, false),
+        version: crate::mailer::version(),
+        desktop_prefs: crate::store::legacy_prefs(&profile.path),
+    };
     // A test build's service can be given the port it asks for first (INBOX_TEST_SERVICE_PORT), so
     // several run side by side and none takes the person's own.
     match inbox_api::lab_var!("INBOX_TEST_SERVICE_PORT").ok().and_then(|p| p.parse().ok()).filter(|_| crate::mailer::LAB) {

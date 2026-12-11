@@ -2,6 +2,18 @@
 use std::path::{Component, PathBuf};
 use crate::Result;
 
+/// The Linux service-only install can have prefs left from the desktop install of this profile.
+#[cfg(target_os = "linux")]
+pub fn desktop_prefs(profile: &std::path::Path) -> Option<PathBuf> {
+    if own().ok()?.as_path() != profile {
+        return None;
+    }
+    let base = std::env::var_os("RUNE_PREFS_DIR").filter(|p| !p.is_empty()).map(PathBuf::from)
+        .or_else(|| std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute()))
+        .or_else(|| std::env::home_dir().map(|home| home.join(".config")))?;
+    Some(base.join("ly.anoma.inbox/prefs.json"))
+}
+
 pub fn own() -> Result<PathBuf> {
     if inbox_engine::LAB || cfg!(target_os = "macos") && !inbox_engine::signed_release_helper() {
         return Err("only a released inboxctl can use your profile by default; pass --profile PATH".into());

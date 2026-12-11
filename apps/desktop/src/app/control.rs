@@ -324,10 +324,8 @@ fn apply(s: &mut App, tx: &mut rune::Tx, values: &BTreeMap<String, Value>, held:
         && let Some(v) = values.get("splits").and_then(|v| serde_json::from_value::<Vec<crate::mail::splits::Saved>>(v.clone()).ok())
         && s.mail.labels().splits != v
     {
-        let mut labels = s.mail.labels().clone();
-        labels.splits = v;
-        s.mail.set_labels(labels);
-        s.save_panes();
+        let fx = s.mail.apply_synced_splits(v);
+        s.run(fx, Some(tx));
         changed = true;
     }
     if !holds("tab") && let Some(value) = values.get("tab") {

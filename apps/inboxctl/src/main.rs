@@ -176,7 +176,9 @@ fn run(args: &[&str]) -> Result<()> {
             let mut options = inbox_engine::Options::new(path);
             options.demo = false;
             let version = option_env!("CRYPT_RELEASE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")).to_owned();
-            std::process::exit(inbox_server::service::run(inbox_server::service::Config { options, version }));
+            std::process::exit(inbox_server::service::run(inbox_server::service::Config {
+                options, version, desktop_prefs: profile::desktop_prefs(path),
+            }));
         }
         ["credentials", "backend"] => {
             println!("{}", if inbox_engine::has_secret_service()? { "keyring" } else { "files" });

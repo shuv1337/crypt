@@ -690,6 +690,8 @@ A tier says what a client may do; its scope says to which mail. It is kept with 
 
 The native app seeds missing desktop preferences from the person's existing settings. The service keeps them in the profile's `desktop-preferences.json`. Its local authenticated `PUT /api/desktop/preferences` accepts either `{"seed":{…}}` (fill missing values only) or `{"changes":{…}}` (replace just these keys). Both return `{"revision":N,"values":{…}}`. A local `GET /api/desktop/preferences?after=N` waits for a change or the poll timeout. Agent tools validate their published schema and tier before reading or changing this state. Folder roles, account state and mail continue to use the engine store. Foreground operations (such as opening a mailbox) require the native app to be running.
 
+Saved splits are shared with signed-in browsers through `GET /api/preferences/splits` (also accepts `?after=N`) and `PUT /api/preferences/splits` with the ordered array of `{id,name,query}` objects. These return `{"revision":N,"splits":[…]}`. On a read, `null` means no collection has been stored yet; `[]` is an explicitly empty collection. The service imports nonempty legacy splits from the matching desktop profile on startup when this preference is unset. Opening a browser does not seed or clear it.
+
 ### Tools
 
 MCP `tools/list` and `inboxctl help GROUP --json` are projections of the same registry. Each tool includes `inputSchema`, `description`, `x-crypt-group` and `x-crypt-tier`. Confirmed mutations require the literal JSON boolean `confirm: true`. See the [grouped command index](inboxctl.md#desktop-controls) for the catalog. The legacy tools below are also present.

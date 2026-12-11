@@ -5,6 +5,7 @@ mod knowing;
 mod list;
 mod log;
 pub mod mesh;
+pub mod opencode;
 pub use log::{LogLine, mirror_to_stderr, mirrored, recent_log};
 mod read;
 mod worker;

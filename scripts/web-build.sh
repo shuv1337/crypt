@@ -42,12 +42,15 @@ cp -R apps/web/site/. "$next/"
 # Droid Sans Fallback (Apache 2.0: Chinese and Japanese), each held to its checksum.
 face() {
     kept="$target/web-fonts/$1"
-    if ! echo "$2  $kept" | shasum -a 256 -c >/dev/null 2>&1; then
+    if ! echo "$2  $kept" | check_sha256 >/dev/null 2>&1; then
         mkdir -p "$target/web-fonts"
         curl -sSfL -o "$kept" "$3"
-        echo "$2  $kept" | shasum -a 256 -c >/dev/null || { echo "web-build: $1 isn't the file expected" >&2; exit 1; }
+        echo "$2  $kept" | check_sha256 >/dev/null || { echo "web-build: $1 isn't the file expected" >&2; exit 1; }
     fi
     cp "$kept" "$next/fonts/$1"
+}
+check_sha256() {
+    if command -v sha256sum >/dev/null; then sha256sum -c; else shasum -a 256 -c; fi
 }
 noto=https://github.com/google/fonts/raw/5026800714d07231937d92eb4cceabf06e05d74e/ofl
 face NotoColorEmoji.ttf 23549f29b5ad741fcb4c025b8dc44652ff0f459892467ebcccec1e6bbe839b44 https://github.com/googlefonts/noto-emoji/raw/v2.047/fonts/Noto-COLRv1.ttf

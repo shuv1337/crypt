@@ -66,7 +66,7 @@ pub fn sign_out() {
         return;
     }
     wasm_bindgen_futures::spawn_local(async {
-        match answer("POST", "/auth/logout").await {
+        match answer("POST", "/auth/logout", None).await {
             // Already out (401), or out and not written down yet (500: the service's disk is full).
             Some((200..=299 | 401 | 500, _)) => {
                 for kept in [window().local_storage(), window().session_storage()].into_iter().flatten().flatten() {
@@ -126,8 +126,12 @@ pub fn shown() {
 /// A call to the service with this browser's session; what it answered (null for nothing), or why
 /// not.
 pub async fn call(method: &str, path: &str) -> Result<serde_json::Value, String> {
+    call_json(method, path, None).await
+}
+
+pub async fn call_json(method: &str, path: &str, body: Option<&serde_json::Value>) -> Result<serde_json::Value, String> {
     let unreached = || "Crypt can't reach your Mac.".to_owned();
-    match answer(method, path).await.ok_or_else(unreached)? {
+    match answer(method, path, body).await.ok_or_else(unreached)? {
         (200..=299, said) => Ok(said),
         (401, _) => {
             sign_in();
@@ -139,10 +143,12 @@ pub async fn call(method: &str, path: &str) -> Result<serde_json::Value, String>
 }
 
 /// What the service answered, its status first; None when it couldn't be reached.
-async fn answer(method: &str, path: &str) -> Option<(u16, serde_json::Value)> {
+async fn answer(method: &str, path: &str, body: Option<&serde_json::Value>) -> Option<(u16, serde_json::Value)> {
     let options = web_sys::RequestInit::new();
     options.set_method(method);
-    if method == "POST" {
+    if let Some(body) = body {
+        options.set_body(&JsValue::from_str(&body.to_string()));
+    } else if method == "POST" {
         options.set_body(&JsValue::from_str("{}"));
     }
     let request = web_sys::Request::new_with_str_and_init(path, &options).ok()?;

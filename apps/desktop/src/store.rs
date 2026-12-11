@@ -20,6 +20,20 @@ const FRAME: &str = "frame";
 const MAC: &str = "mac";
 const SESSION: &str = "session";
 
+/// The desktop prefs that belong to the service's profile. An explicit test profile must
+/// also have explicit prefs, so it can't import the person's real splits by accident.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn legacy_prefs(profile: &std::path::Path) -> Option<PathBuf> {
+    let app_id = crate::app::APP_ID;
+    let dirs = rune::dirs::AppDirs::new(app_id)?;
+    let override_dir = std::env::var_os("RUNE_PREFS_DIR").filter(|p| !p.is_empty());
+    if profile != dirs.data().join("profile") && !dirs.is_rooted() && override_dir.is_none() {
+        return None;
+    }
+    let config = override_dir.map_or_else(|| dirs.config().to_path_buf(), |p| PathBuf::from(p).join(app_id));
+    Some(config.join("prefs.json"))
+}
+
 /// What the app keeps between runs, as read at startup.
 #[derive(Default)]
 pub struct Saved {

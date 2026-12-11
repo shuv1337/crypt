@@ -111,21 +111,6 @@ impl Worker {
     }
 }
 
-/// What one writing call sends: the prompt, and OpenCode's own default model.
-#[derive(serde::Serialize)]
-struct Request<'a> {
-    prompt: &'a str,
-    model: Option<()>,
-}
-/// The words written.
-#[derive(serde::Deserialize)]
-struct Reply {
-    data: Data,
-}
-#[derive(serde::Deserialize)]
-struct Data {
-    text: String,
-}
 /// A provider's refusal the server relays (a 502); a limit says when it ends.
 #[derive(serde::Deserialize)]
 struct ServerError {
@@ -137,22 +122,7 @@ struct ServerError {
 
 /// The words, or why there are none.
 pub(super) async fn generate(c: &opencode::Client, prompt: &str, signature: &str) -> Written {
-    let Ok(bytes) = serde_json::to_vec(&Request {
-        prompt,
-        model: None,
-    }) else {
-        return no_words(WriteProblem::Empty);
-    };
-    let r = c
-        .http
-        .post(format!("{}/api/experimental/generate/text", c.base))
-        .basic_auth("opencode", Some(c.password.as_str()))
-        .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .timeout(WRITE_TIMEOUT)
-        .body(bytes)
-        .send()
-        .await;
-    let Ok(r) = r else {
+    let Some(r) = c.generate_text(prompt, WRITE_TIMEOUT).await else {
         return no_words(WriteProblem::Away);
     };
     let status = r.status();
@@ -167,10 +137,10 @@ pub(super) async fn generate(c: &opencode::Client, prompt: &str, signature: &str
         return no_words(WriteProblem::Away);
     };
     if status == reqwest::StatusCode::OK {
-        let Ok(reply) = serde_json::from_slice::<Reply>(&body) else {
+        let Some(text) = opencode::written_text(&body) else {
             return no_words(WriteProblem::Empty);
         };
-        let text = tidy(&reply.data.text, signature);
+        let text = tidy(&text, signature);
         return if text.is_empty() {
             no_words(WriteProblem::Empty)
         } else {

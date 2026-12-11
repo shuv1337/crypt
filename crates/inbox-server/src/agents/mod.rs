@@ -87,7 +87,7 @@ static AGENTS: OnceLock<Arc<Agents>> = OnceLock::new();
 
 /// Opens the agents' state for the profile and starts watching for mail the hooks want; once per
 /// process (a second call keeps the first).
-pub fn start(served: &Arc<Served>, profile: &Path) {
+pub async fn start(served: &Arc<Served>, profile: &Path, desktop_prefs: Option<&Path>) {
     let agents = Arc::new(Agents {
         profile: profile.to_path_buf(),
         clients: clients::Clients::open(profile),
@@ -97,6 +97,9 @@ pub fn start(served: &Arc<Served>, profile: &Path) {
         owned: scope::Owned::default(),
         hooks: hooks::Shared::open(profile),
     });
+    if let Some(file) = desktop_prefs {
+        agents.preferences.seed_splits(file).await;
+    }
     if AGENTS.set(agents.clone()).is_ok() {
         hooks::start(served.clone(), agents);
     }
@@ -107,12 +110,13 @@ pub(crate) fn agents() -> Option<Arc<Agents>> {
     AGENTS.get().cloned()
 }
 
-/// /mcp, and the person's own routes for what each client may do (local only; never a tool).
+/// /mcp, shared saved splits, and the person's local controls for what each agent may do.
 pub fn routes() -> Router<Arc<Served>> {
     Router::new()
         .route("/api/desktop/next", get(native_controls::next))
         .route("/api/desktop/reply", post(native_controls::reply))
         .route("/api/desktop/preferences", get(desktop_preferences::get).put(desktop_preferences::put))
+        .route("/api/preferences/splits", get(desktop_preferences::splits_get).put(desktop_preferences::splits_put))
         .route("/mcp", post(mcp::post).get(mcp::other).delete(mcp::delete))
         .route("/api/agents", get(agents_get))
         .route("/api/agents/clients/{id}", put(client_put).delete(client_delete))

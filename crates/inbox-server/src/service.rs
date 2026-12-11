@@ -54,6 +54,8 @@ const TUNNEL: Duration = Duration::from_secs(2);
 pub struct Config {
     pub options: inbox_engine::Options,
     pub version: String,
+    /// The matching desktop's legacy Rune preferences, if this service owns that profile.
+    pub desktop_prefs: Option<PathBuf>,
 }
 
 /// Runs the service for the profile in `config` until something stops it. The exit code: 0 after a
@@ -100,7 +102,7 @@ pub fn run_at(config: Config, port: u16) -> i32 {
 /// Opens the profile, starts the engine, binds and registers, then serves until something stops
 /// it.
 async fn start(config: Config, profile: PathBuf, files: u64, first: u16, handle: Handle) -> i32 {
-    let Config { options, version } = config;
+    let Config { options, version, desktop_prefs } = config;
     let auth = match Auth::open(&profile) {
         Ok(auth) => Arc::new(auth),
         Err(error) => {
@@ -171,7 +173,7 @@ async fn start(config: Config, profile: PathBuf, files: u64, first: u16, handle:
     }
     eprintln!("inbox: serving on 127.0.0.1:{port}, version {}", served.version);
     let places = Arc::new(Places::new(files, served.guard.clone()));
-    serve(&served, (listener, tunnel_listener), places, stopped, &profile, &registration).await
+    serve(&served, (listener, tunnel_listener), places, stopped, &profile, &registration, desktop_prefs.as_deref()).await
 }
 
 /// Serves until a reason to stop appears. Then, in order: the tunnel lets go and the registration is
@@ -184,9 +186,10 @@ async fn serve(
     stopped: watch::Receiver<bool>,
     profile: &Path,
     registration: &Registration,
+    desktop_prefs: Option<&Path>,
 ) -> i32 {
     let mesh = Mesh::start(served, &places);
-    crate::agents::start(served, profile);
+    crate::agents::start(served, profile, desktop_prefs).await;
     let app = http::router(served.clone());
     let (close, closing) = watch::channel(false);
     let mut serving = JoinSet::new();
