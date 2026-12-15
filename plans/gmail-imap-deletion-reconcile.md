@@ -52,6 +52,38 @@ Preconditions: the current catch-up has finished. All Mail's checkpoint is a thr
 
 If step 3 doesn't reproduce, stop and rethink; don't write the fix.
 
+### Step 0 result (2026-12-14, 23:54 PST): reproduced
+
+Run inside Crypt (Kyle asked to use Crypt's own tools; the Gmail-web variant was skipped, since
+both go through the same count check).
+
+- Preconditions held: All Mail checkpoint `1:407918:25786098`, continuation NULL, path
+  `Unmetered`, and the `--serve` process had `INBOX_LOG=1` (checked in `/proc/<pid>/environ`).
+- Test message: a year-old archived Netdata "Recovered" alert, only in All Mail (UID 392606).
+  Trashed with `update_conversations` (operation 2942) at 23:54:17.
+- Within 15 s: checkpoint `partial:1:0:0:f:25786121:532`, continuation
+  `1:0:0:f:25786121:532`, climbing ~2k UIDs per 15 s. `service.log` repeats
+  `source-imap: folder read whole (CONDSTORE/QRESYNC couldn't say what changed)` on every page.
+  `account_state` showed stage `IMAP FETCH stored flags`, position `[…, 190105]`, an ETA of
+  ~5,400 s. Diagnosis confirmed: one trash inside Crypt → a full ~1.5 h All Mail rescan.
+
+### Side finding: undoing a Gmail-IMAP trash can fail as a conflict
+
+`undo` on operation 2942 at 23:57:28 created write job 4820 in state `conflict`, reason `undo`.
+Nothing went to the server, and the message stayed in Gmail's Trash although the tool answered
+`{"undone":2942}`. Restored by hand: `untrash` (op 2944, which also added Inbox), then `done`
+(op 2945). The final state is only in All Mail, matching the original.
+
+The conflict comes from `Store::undo` (`inbox-store/src/outbox.rs:725–743`): either a "later"
+job on the same field, or `value()` (memberships) not matching the trash's desired state at that
+moment. Afterwards, memberships did match (Trash only), so the mismatch was likely transient,
+during the rescan or settle. Unconfirmed. Two problems for the person:
+
+1. An undo that silently does nothing: the tool and UI report success.
+2. Probably the same stale All Mail `imap_location` root cause. **Track separately; not in this
+   fix's scope.** Reproduce after the fix lands (trash → undo with no rescan running) to see
+   whether it persists.
+
 ## Fix (Gmail-only): stable UID reconciliation on a short count
 
 Keep the existing incremental planner and its CHANGEDSINCE pass. In `quick_plan_once`, only when
