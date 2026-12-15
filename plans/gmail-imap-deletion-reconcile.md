@@ -1,6 +1,6 @@
 # Gmail over IMAP: stop deletions from forcing a full All Mail rescan
 
-Revision 2. It takes in a GPT-6.3 Astra review; every point it relied on was checked against the
+Revision 3. It takes in two rounds of GPT-6.3 Astra review; every point it relied on was checked against the
 code before being adopted (see "Review reconciliation" at the end).
 
 ## Problem
@@ -63,7 +63,11 @@ Keep the existing incremental planner and its CHANGEDSINCE pass. In `quick_plan_
    sequence-number windows (~899–900). This needs no `State` plumbing.
 2. **Use set arithmetic, not summed lengths.** `listed` = UIDs ≤ high from step 1.
    `above` = new UIDs > high (the existing search). `here` = known UIDs.
-   - `gone = here ∩ [1, high] − listed`
+   - `gone = here − (listed ∪ above)`, only when both searches are complete. This also catches
+     known UIDs above the checkpoint's `high` that left after an earlier committed page, which
+     matters once interrupted plans are resumed (below).
+   - `listed − here` (UIDs ≤ high the server has that we don't): fetch them like new mail,
+     or reject the quick plan if there are unexpectedly many.
    - `really_new = above − here`. A known UID above `high` (from an Inbox head check, which
      commits entries without advancing the checkpoint, `inbox-engine/src/worker/scheduling.rs:685–700, 869–870`,
      or from `gmail_departures`) is already here, not new. It still goes to the label/flag
@@ -87,17 +91,41 @@ count rises (~799), so equal-count arrive+expunge cases need more work before ge
 iCloud reports QRESYNC (`docs/engine.md:901–907`) and Outlook reports no CONDSTORE, so neither
 would gain from this change anyway.
 
-## Known limitation: interrupted reconciliation still regresses
+## Interrupted incremental reconciliation (folded in)
 
-A quick plan with more than one page of work (removals + refreshes over 32 or 64 per page) ends
-pages as `Window("g:high:next")` (~1370–1376). If that's interrupted (restart, or a write
-preempting sync, `worker/mail.rs:329–335`), the next pull sees a continuation with no `:f:`,
-parses `after = 0`, skips the quick planner (~1320–1324) and runs the full flag scan. This is
-pre-existing behaviour and also hits large CHANGEDSINCE batches today.
+Today a quick plan with more than one page of work ends each page as `Window("g:high:next")`
+(~1370–1376). That overwrites the checkpoint with `partial:<cursor>`
+(`inbox-store/src/lib.rs:807–810`), and a resumed pull parses the token with `after = 0`, skips
+the quick planner (~1320–1324) and runs the full flag scan.
 
-Proposed: document it in this change, and fix it as a follow-up by carrying a "quick" marker in
-the token so a resumed pull re-enters `quick_plan` instead of `flag_page`. **Decision for
-review: fold it in now, or follow up.**
+That's likely, not rare. The first page is 32 items, later background pages are 8, or 2 under
+slowdown (`worker/pacing.rs:55–57`). Every mail action queued in Crypt aborts the running sync
+(`worker/mail.rs:329–343`), and so do going offline and rate-limit recovery. So a bulk clean-up
+inside Crypt (25 trashes = 25 aborts) would hit it routinely. A 1–32 item reconciliation fits in
+one page and is safe: an interruption during the UID listing leaves the old checkpoint alone.
+
+Design, with no new token format:
+
+1. Track in memory that a plan came from `quick_plan`. Its intermediate pages end as
+   `PageEnd::More("g:high:next")` instead of `Window`. `More` writes only the continuation and
+   keeps the previous complete checkpoint (`inbox-store/src/lib.rs:803–805`). The engine already
+   paginates `More` the same way as `Window` (`worker.rs:3657–3660`). Full inventory and flag
+   scans keep `Window`.
+2. On a fresh session with no in-memory plan: if the continuation is a valid three-number cursor
+   **and** the retained checkpoint is a valid same-generation `g:high:modseq`, re-enter
+   `quick_plan` from that checkpoint against freshly loaded `known`. Never trust the
+   continuation's `high`/`next` as completed work.
+3. Keep that pairing across `new_only` policy pages, which today return a `Window` cursor
+   (~1304–1308). Otherwise a metered interruption still drops the checkpoint.
+4. Everything else follows existing recovery.
+
+Cost of a resume: the UID listing and some label refreshes repeat. That's acceptable; a full
+stored-flag scan is not.
+
+Rollback is safe. An older binary parses the unchanged numeric token, sees a continuation, and
+does its existing full reconciliation: slow but recoverable. A new suffix such as `:q:` would
+instead fail `Cursor::parse` (~168–176) → `InvalidCheckpoint` → `Fault::Stale`
+(`inbox-api/src/fault.rs:53`) → retry with backoff, indefinitely. So don't add one.
 
 ## Tests
 
@@ -113,6 +141,11 @@ the changes returned:
 - a range reply that's incomplete or a count that still doesn't add up → full read
 - a UIDVALIDITY change → full read
 - `gmail_departures`: trash (kept, relocated) vs permanent delete (removed)
+- interruption after the first and after a later committed page, combined with departures,
+  arrivals, changed labels, a generation change and a metered (`new_only`) read. Assert the
+  stored checkpoint stays the complete three-field one until the final page, and the resumed
+  pull issues no stored-flag FETCH
+- rollback: the old `Cursor::parse` accepts every token the new code writes
 
 Plus a pure-function unit test of the `gone` / `really_new` arithmetic next to `quick_ranges`.
 Run `cargo test -p source-imap` (through `shuvdev-cargo-gate` on shuvdev).
@@ -146,10 +179,10 @@ confirmation of the exact PR before it is opened.
 
 ## Open questions
 
-1. The interrupted-reconciliation fix: in this change, or a follow-up? (Recommendation: a
-   follow-up. It's a separate token-format change with its own migration risk.)
+None. (Rev 2 asked whether to fold in the interrupted-reconciliation fix. Rev 3 folds it in,
+using `PageEnd::More`; see the table.)
 
-## Review reconciliation (GPT-6.3 Astra, rev 1 → rev 2)
+## Review reconciliation (GPT-6.3 Astra, rev 1 → rev 3)
 
 | Finding | Verdict | Evidence checked |
 |---|---|---|
@@ -164,3 +197,7 @@ confirmation of the exact PR before it is opened.
 | Nit: archive triggers an Inbox rescan | Noted, out of scope | `lib.rs:1242–1245`; Inbox is small |
 | Nit: build identity and Cargo gate | Adopted | `scripts/shuv-build.sh:4–8` |
 | Crypt's own trash has the same problem | Adopted into Problem | `inbox-store/src/imap.rs:284–291` |
+| Rev 3, fold in interruption: pages are small and Crypt actions abort sync | Adopted | `worker/pacing.rs:55–57`; `worker/mail.rs:329–343` |
+| Rev 3, use `PageEnd::More` (keeps the complete checkpoint), not a new token suffix | Adopted | `inbox-store/src/lib.rs:803–805`; `worker.rs:3657–3660`; `fault.rs:53` |
+| Rev 3, `gone = here − (listed ∪ above)`; handle `listed − here` | Adopted | needed once interrupted plans are resumed |
+| Rev 3, keep the pairing across `new_only` pages | Adopted | `lib.rs:1304–1308` returns `Window` |
