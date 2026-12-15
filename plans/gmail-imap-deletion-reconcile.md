@@ -1,5 +1,13 @@
 # Gmail over IMAP: stop deletions from forcing a full All Mail rescan
 
+> **Status (2026-12-15): shelved, superseded.** Kyle's Gmail moved to Crypt's Gmail API mode,
+> using his own Google Cloud OAuth client (project `crypt-mail-517808`, published In production,
+> scope `gmail.modify`, Desktop client), added with `CRYPT_GOOGLE_SIGN_IN=1`. Gmail's
+> `history.list` names deletions and label changes exactly, so this rescan can't happen there.
+> Verified live: trash, then undo, on the API account. Both jobs were `applied`, and the
+> `gmail-visible-history-v1` checkpoint only advanced (25786299 → 25786332 → 25786367) with no
+> continuation. The IMAP fix below stays here in case Gmail over IMAP is ever needed again.
+
 Revision 3. It takes in two rounds of GPT-6.3 Astra review; every point it relied on was checked against the
 code before being adopted (see "Review reconciliation" at the end).
 
