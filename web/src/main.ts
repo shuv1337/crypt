@@ -17,6 +17,7 @@ import {
 } from "./api"
 import { clear, el } from "./dom"
 import { formatFault, isAccountGoogle, isStaleFault } from "./format"
+import { isMailFragment, parseMailFragment } from "./mail_link"
 import { parseRecipientInput } from "./sanitize"
 import { getSkin, isUiKind } from "./skins"
 import { unreadSummary } from "./skins/shared"
@@ -1949,6 +1950,65 @@ window.addEventListener("keydown", (ev) => {
   }
 })
 
+function clearMailFragment(hash: string): void {
+  if (window.location.hash !== hash) return
+  window.history.replaceState(window.history.state, "", window.location.pathname + window.location.search)
+}
+
+/** Opens the conversation a `#mail/…` address names. The address stays until it is dealt with,
+ * so one that arrives signed out is followed after sign-in. */
+async function followMailFragment(): Promise<void> {
+  const hash = window.location.hash
+  if (!isMailFragment(hash) || state.screen === "login" || state.screen === "loading") return
+  const cite = parseMailFragment(hash)
+  if (!cite) {
+    clearMailFragment(hash)
+    showToast("That mail link isn't valid.", "bad", 5000)
+    return
+  }
+  try {
+    await cmd({ LocateMail: { key: cite.key, message: cite.message } })
+  } catch (err) {
+    if (err instanceof AuthError) return
+    clearMailFragment(hash)
+    if (err instanceof CommandFault) showToast("That conversation isn't in this mailbox.", "bad", 5000)
+    else handleError(err)
+    return
+  }
+  if (window.location.hash !== hash) return
+  if (state.compose && !(await closeComposeFlow())) {
+    clearMailFragment(hash)
+    showToast("Finish your draft, then open the link again.", "warn", 5000)
+    return
+  }
+  if (window.location.hash !== hash) return
+  clearMailFragment(hash)
+  state.palette = { kind: "closed" }
+  state.settingsOpen = false
+  state.cursorKey = threadCursorId(cite.key)
+  await openConversation(cite.key)
+  if (cite.message) await revealMessage(cite.key, cite.message)
+}
+
+async function revealMessage(key: ConvKey, messageId: string): Promise<void> {
+  const here = () => state.screen === "reader" && state.reader?.key === key
+  const loaded = () => state.reader?.page?.messages.some((m) => m.header.id === messageId) ?? false
+  while (here() && !loaded() && state.reader?.page?.earlier) {
+    const before = state.reader.page.messages.length
+    await actions.loadEarlierMessages()
+    if (here() && state.reader?.page?.messages.length === before) break
+  }
+  if (!here() || !loaded()) return
+  state.reader!.expanded.add(messageId)
+  render(true)
+  await ensureMessageBody(key, messageId)
+  if (!here()) return
+  const nodes = root.querySelectorAll<HTMLElement>("[data-message]")
+  Array.from(nodes).find((n) => n.dataset.message === messageId)?.scrollIntoView({ block: "start" })
+}
+
+window.addEventListener("hashchange", () => void followMailFragment())
+
 async function bootstrapAuthenticated(knownInfo = state.info): Promise<void> {
   state.screen = "list"
   state.loadingList = true
@@ -1988,6 +2048,7 @@ async function bootstrapAuthenticated(knownInfo = state.info): Promise<void> {
       render()
     }
   }
+  await followMailFragment()
 }
 
 async function init(): Promise<void> {

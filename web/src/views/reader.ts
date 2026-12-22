@@ -26,6 +26,7 @@ function renderMessage(
       "button",
       {
         class: "msg-collapsed",
+        dataset: { message: h.id },
         type: "button",
         onClick: () => actions.toggleMessage(h.id),
       },
@@ -181,7 +182,7 @@ function renderMessage(
     )
   }
 
-  return el("article", { class: "msg-open" }, head, privacyEl, otpEl, bodyEl, quoteEl, attsEl)
+  return el("article", { class: "msg-open", dataset: { message: h.id } }, head, privacyEl, otpEl, bodyEl, quoteEl, attsEl)
 }
 
 export function renderReader(state: AppState, actions: Actions): HTMLElement {

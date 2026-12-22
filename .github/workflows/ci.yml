@@ -68,6 +68,7 @@ jobs:
         run: |
           bun install --frozen-lockfile
           bun run typecheck
+          bun test
           bun run build
           test -s dist/index.html
           ! grep -rnE 'innerHTML|outerHTML|insertAdjacentHTML|document\.write|\beval\(|new Function' src/ dist/assets/*.js
