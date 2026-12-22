@@ -122,7 +122,7 @@ function wireScope(scope: string): unknown {
 }
 
 function triageScope(): string {
-  if (state.searchQuery !== null) return "@live"
+  if (state.searchQuery !== null || (state.screen === "reader" && state.reader?.linked)) return "@live"
   return state.scope
 }
 
@@ -636,7 +636,7 @@ function scheduleRefresh(): void {
   }, 300)
 }
 
-async function openConversation(key: ConvKey): Promise<void> {
+async function openConversation(key: ConvKey, linked = false): Promise<void> {
   const threads = visibleThreads()
   const idx = threads.findIndex((t) => t.key.account === key.account && t.key.id === key.id)
   const total = state.searchQuery !== null ? state.searchTotal : (state.view?.count.total ?? threads.length)
@@ -646,6 +646,7 @@ async function openConversation(key: ConvKey): Promise<void> {
   state.foldersOpen = false
   state.reader = {
     key,
+    linked,
     index: idx >= 0 ? idx + 1 : 0,
     total,
     backLabel: backLabelForCurrentList(),
@@ -1986,7 +1987,7 @@ async function followMailFragment(): Promise<void> {
   state.palette = { kind: "closed" }
   state.settingsOpen = false
   state.cursorKey = threadCursorId(cite.key)
-  await openConversation(cite.key)
+  await openConversation(cite.key, true)
   if (cite.message) await revealMessage(cite.key, cite.message)
 }
 

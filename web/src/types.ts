@@ -394,6 +394,8 @@ export interface ComposeState {
 
 export interface ReaderState {
   key: ConvKey
+  /** Opened from a link, so it need not be in the list behind it. */
+  linked: boolean
   index: number
   total: number
   backLabel: string

@@ -65,6 +65,12 @@ for account, kind in kinds.items():
                 b64 = stream[len(box):]
                 name = base64.urlsafe_b64decode(b64 + "=" * (-len(b64) % 4)).decode()
                 streams[b64] = ("INBOX" if name.upper() == "INBOX" else hashlib.sha256(name.encode()).hexdigest(), int(m[1]), 0 if checkpoint.startswith("partial:") else int(m[2]))
+        # The migration also files each folder under the old store's name for it. Sync never uses
+        # those, and choosing an archive folder fails while a mailbox has two.
+        keep = [place for place, _, _ in streams.values()]
+        marks = ",".join("?" * len(keep))
+        for table, column in (("places", "key"), ("imap_filing", "place")):
+            new.execute(f"DELETE FROM {table} WHERE account=? AND {column} NOT IN ({marks})", (account, *keep))
         highest = {}
         for entry, unread, starred in old.execute("SELECT id, unread, starred FROM entries WHERE a=?", (account,)):
             rid = rids.get((account, entry))
