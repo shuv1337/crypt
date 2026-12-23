@@ -1,0 +1,342 @@
+/// Blocks: how wide and how tall a box is, and how boxes stand one under another. Margins that meet
+/// become one, a parent's with its first and last child's too; floats stand aside; a box narrower than its
+/// room is centred by `auto` margins or by the `align` around it.
+namespace page
+
+/// What a box asks of the box around it: its content's bounds with its padding and border, held to its own
+/// pixel `width`, `min-width` and `max-width`, plus its margins.
+pub fn outer_bounds(t: Tree, b: u64) -> Bounds {
+    let s = t.style_copy(b)
+    let inset = insets(s, 0.0, .None)
+    let across = inset.across()
+    let k = t.bounds[b]
+    let min = k.min + across
+    let max = k.max + across
+    if !s.w.is_auto() && !s.w.is_part() && !(t.boxes[b].kind is .Picture | .Table) {
+        max = stated_width(s, 0.0, across)
+        min = if s.tight { lesser(min, max) } else { max }
+    } else if s.tight && (t.boxes[b].kind is .Table) { min = table_least(t, b) + across }
+    // Text that ends in three dots where its room does asks for none.
+    if s.tight && s.clip && s.dots { min = across }
+    let lo = if s.min_w.is_part() { 0.0 } else { held_width(Style { max_w: Len.auto(), ..s }, 0.0, across, 0.0) }
+    let hi = if s.max_w.is_auto() || s.max_w.is_part() { MAX_PX } else { held_width(Style { min_w: Len {}, ..s }, 0.0, across, MAX_PX) }
+    // Whatever maximum it has, a table is as wide as what is in it.
+    if t.boxes[b].kind is .Table { lo = greater(lo, k.min + across) }
+    let m = margins(s, 0.0).across()
+    Bounds { min: greater(0.0, between(if s.tight { 0.0 } else { lo }, min, hi) + m), max: greater(0.0, between(lo, max, hi) + m) }
+}
+
+/// The least the columns of table `b` come to with the spacing round them, whatever width it states.
+pub fn table_least(t: Tree, b: u64) -> f32 {
+    let s = t.style(b)
+    let g = t.grids[t.boxes[b].num.to_u64()]
+    let gap = if s.collapse { 0.0 } else { s.spacing_x }
+    let sum = gap
+    for i in g.columns.at.to_u64()..(g.columns.at + g.columns.n).to_u64() { if !t.columns[i].merged { sum += t.columns[i].min + gap } }
+    sum
+}
+
+/// The width of a tight table (`Style.tight`): what it would take, but no more than its room. `lay_table` still keeps it as
+/// wide as its columns' least.
+priv fn blk_table(t: Tree, b: u64, room: Room) -> f32 {
+    let s = t.style(b)
+    let across = insets(s, room.w, room.pens).across()
+    let free = greater(0.0, room.w - margins(s, room.w).across())
+    let w = stated_width(s, room.w, across)
+    if w < 0.0 { w = lesser(greater(table_least(t, b) + across, free), t.bounds[b].max + across) }
+    lesser(held_width(s, room.w, across, w), free)
+}
+
+/// What a box of blocks asks for: the widest of its children. Floats stand side by side, those on a side a
+/// later box clears are done with, and a box that keeps clear of floats stands beside them.
+pub fn flow_bounds(t: Tree, b: u64) -> Bounds {
+    let out = Bounds {}
+    let left: f32 = 0.0
+    let right: f32 = 0.0
+    let c = b + 1
+    while c < t.boxes[b].end.to_u64() {
+        let k = outer_bounds(t, c)
+        let clear = t.style(c).clear
+        if clear is .Left | .Both { left = 0.0 }
+        if clear is .Right | .Both { right = 0.0 }
+        out.min = greater(out.min, k.min)
+        match t.boxes[c].stand {
+            .Left => left += k.max
+            .Right => right += k.max
+            _ => {
+                // So do the lines that floats right before them stand on.
+                if blk_apart(t, c) || (t.boxes[c].kind is .Lines && t.boxes[c].node == NONE) { k.max = k.max + left + right }
+                out.max = greater(out.max, k.max)
+                left = 0.0
+                right = 0.0
+            }
+        }
+        out.max = greater(out.max, left + right)
+        c = t.boxes[c].end.to_u64()
+    }
+    let s = t.style(b)
+    if s.columns > 1 {
+        let gaps = (s.columns - 1).to_f32() * blk_gap(s)
+        out = Bounds { min: out.min * s.columns.to_f32() + gaps, max: out.max * s.columns.to_f32() + gaps }
+    }
+    out
+}
+
+/// The space between the columns of a style.
+priv fn blk_gap(s: Style) -> f32 { if s.column_gap < 0.0 { s.size } else { s.column_gap } }
+
+/// Lays out box `b` and everything in it for `room`, and sets its size, its insets, its baselines and the
+/// places of all that is in it. Its own place is the caller's to set. The one way in for every box:
+/// a table and a picture are handed to their own files.
+///
+/// It costs as much as everything in the box. Doing it twice is allowed (`Geo.made`), but not at every
+/// level: a box that lays its children out twice, inside another that does, is work that doubles with each
+/// level of nesting.
+pub fn lay(mut l: Layout, t: Tree, b: u64, room: Room) {
+    match t.boxes[b].kind {
+        .Table => {
+            lay_table(mut l, t, b, if t.style(b).tight && room.set_w < 0.0 { Room { set_w: blk_table(t, b, room), ..room } } else { room })
+            return
+        }
+        .Picture => {
+            lay_picture(mut l, t, b, room)
+            return
+        }
+        _ => ()
+    }
+    let s = t.style(b)
+    let inset = insets(s, room.w, room.pens)
+    let across = inset.across()
+    let w = room.set_w
+    if w < 0.0 {
+        w = stated_width(s, room.w, across)
+        if w < 0.0 {
+            let fill = greater(across, room.w - margins(s, room.w).across())
+            let k = t.bounds[b]
+            w = if room.shrink { lesser(greater(k.min + across, fill), k.max + across) } else { fill }
+        }
+        w = held_width(s, room.w, across, w)
+        if s.tight { w = lesser(w, greater(across, room.w - margins(s, room.w).across())) }
+    }
+    l.geo[b].w = w
+    l.geo[b].inset = inset
+    // What is in a cell does not know its height yet: its table lays it out again once the rows are settled.
+    let tall = if is_cell(t, b) { -1.0 } else { stated_height(s, room.h, inset.down()) }
+    if tall >= 0.0 { tall = held_height(s, room.h, inset.down(), tall) }
+    let inside = Room { w: greater(0.0, w - across), h: if tall >= 0.0 { tall - inset.down() } else { -1.0 }, x: room.x + inset.left, y: room.y + inset.top }
+    let h: f32 = 0.0
+    if opens_context(t, b) {
+        inside.x = inset.left
+        inside.y = inset.top
+        let was = l.floats.enter()
+        h = lay_content(mut l, t, b, inside)
+        // It holds its floats too.
+        h = l.floats.bottom(h + inset.top) - inset.top
+        l.floats.leave(was)
+    } else { h = lay_content(mut l, t, b, inside) }
+    // A cell is as tall as what is in it, whatever its style says: its row, which reads `height` itself, makes
+    // it taller and needs to know by how much.
+    // Where widths give way text has more lines than its box was made for: the box grows with it, unless it hides what is more.
+    let grows = s.tight && !s.clip && h + inset.down() > tall
+    let full = if is_cell(t, b) || grows { h + inset.down() } else if tall >= 0.0 { tall } else { held_height(s, room.h, inset.down(), h + inset.down()) }
+    l.geo[b].h = lesser(MAX_PX, greater(full, room.set_h))
+    // The margin of its last child goes through its bottom only where its content ends there.
+    if full != h + inset.down() { l.geo[b].below = 0.0 }
+}
+
+/// Whether box `b` is a cell of a table's row.
+pub fn is_cell(t: Tree, b: u64) -> bool {
+    let up = t.boxes[b].parent
+    up != NONE && (t.boxes[up.to_u64()].kind is .Row)
+}
+
+/// The left edge, in a room `room` wide, of a block that is `w` wide with margins `m`: shared out between
+/// `auto` margins, else by the block alignment of the box around it, whose style is `around`.
+priv fn blk_side(s: Style, around: Style, m: Quad, w: f32, room: f32) -> f32 {
+    let free = greater(0.0, room - w - m.across())
+    let left = s.margin.left.is_auto()
+    let right = s.margin.right.is_auto()
+    if left && right { return m.left + free / 2.0 }
+    if left { return m.left + free }
+    if right { return m.left }
+    match around.align {
+        .BoxCenter => m.left + free / 2.0
+        .BoxRight => m.left + free
+        .BoxLeft => m.left
+        _ => if around.rtl { m.left + free } else { m.left }
+    }
+}
+
+/// Whether block `b` stands beside the floats around it instead of letting them into its lines, and keeps
+/// its margins and its children's apart even when it has no height.
+priv fn blk_apart(t: Tree, b: u64) -> bool { opens_context(t, b) || (t.boxes[b].kind is .Picture) }
+
+/// The margin above block `b` once its first children's have gone through its top, before anything in it is
+/// laid out: where it stands has to be known for its lines to find the floats beside them.
+priv fn blk_above(t: Tree, b: u64, base: f32) -> f32 {
+    let c = b
+    let most = margins(t.style(c), base).top
+    while (t.boxes[c].kind is .Flow) && !opens_context(t, c) && insets(t.style(c), base, .None).top == 0.0 {
+        let k = c + 1
+        let end = t.boxes[c].end.to_u64()
+        while k < end && (t.boxes[k].stand is .Left | .Right) { k = t.boxes[k].end.to_u64() }
+        if k >= end || !(t.style(k).clear is .None) { break }
+        c = k
+        most = greater(most, margins(t.style(c), base).top)
+    }
+    most
+}
+
+/// Lays out block `c`, which floats may not reach into, at height `y` of its context or lower: at the first
+/// place where it fits between them, given `x0` to `x1`, its room inside its margins. An automatic width is
+/// what the floats leave. Returns where it came to stand and the stretch that is free there.
+priv fn blk_beside(mut l: Layout, t: Tree, c: u64, room: Room, y: f32, x0: f32, x1: f32) -> (f32, f32, f32) {
+    let s = t.style(c)
+    let across = insets(s, room.w, .None).across()
+    let need = stated_width(s, room.w, across)
+    if s.tight && need >= 0.0 { need = lesser(need, greater(across, x1 - x0)) }
+    let set: f32 = -1.0
+    let at = y
+    if need < 0.0 && !(t.boxes[c].kind is .Picture) {
+        let k = t.bounds[c]
+        let table = t.boxes[c].kind is .Table
+        need = held_width(s, room.w, across, if table { k.min + across } else { across })
+        at = l.floats.room_at(y, HAIR, need, x0, x1)
+        let (a, e) = l.floats.free(at, HAIR, x0, x1)
+        set = held_width(s, room.w, across, if table { between(k.min + across, e - a, k.max + across) } else { greater(across, e - a) })
+    }
+    lay(mut l, t, c, Room { w: room.w, h: room.h, set_w: set })
+    // Now that its height is known too. Its width stays: laying it out again for each place would double the work with
+    // every box in a box.
+    at = l.floats.room_at(at, l.geo[c].h, l.geo[c].w, x0, x1)
+    let (a, e) = l.floats.free(at, l.geo[c].h, x0, x1)
+    (at, a, e)
+}
+
+/// Lays out the children of flow box `b` and returns their height: one under another, or in columns
+/// (`column-count`).
+pub fn lay_flow(mut l: Layout, t: Tree, b: u64, room: Room) -> f32 {
+    let s = t.style(b)
+    if s.columns < 2 { return blk_stack(mut l, t, b, room) }
+    let n = s.columns.to_f32()
+    let gap = blk_gap(s)
+    let w = greater(0.0, (room.w - (n - 1.0) * gap) / n)
+    let h = blk_stack(mut l, t, b, Room { w, ..room })
+    // They are as low as the children go into, one after another: between the tallest child and all of them. A child
+    // is never cut in two.
+    // TODO(block): Chrome cuts one that does not say `break-inside: avoid`, and sets bare lines in columns too.
+    let lo: f32 = 0.0
+    let hi = h
+    for _ in 0..BLK_HALVES {
+        let mid = (lo + hi) / 2.0
+        if blk_deal(mut l, t, b, mid, 0.0, false).0 <= s.columns.to_u64() { hi = mid } else { lo = mid }
+    }
+    blk_deal(mut l, t, b, hi, w + gap, true).1
+}
+
+/// Halvings until a height of columns is known: enough for a hair of any page.
+priv const BLK_HALVES: u64 = 26
+
+/// Deals the children of `b`, which stand one under another, out to columns `most` high: how many that takes, and how
+/// high the highest of them is. With `moves` they go there, each column `step` from the one before it.
+priv fn blk_deal(mut l: Layout, t: Tree, b: u64, most: f32, step: f32, moves: bool) -> (u64, f32) {
+    let top = l.geo[b].inset.top
+    let n: u64 = 1
+    let high: f32 = 0.0
+    // Where the column starts: the margin over its first child stays behind, but for the first one's.
+    let from = top
+    let last = t.style(b).columns.to_f32() - 1.0
+    let c = b + 1
+    while c < t.boxes[b].end.to_u64() {
+        let g = l.geo[c]
+        if g.y + g.h - from > most + HAIR && g.y > from && g.h > 0.0 {
+            n += 1
+            from = g.y
+        }
+        high = greater(high, g.y + g.h - from)
+        if moves {
+            let k = (n - 1).to_f32()
+            l.geo[c].x = g.x + step * (if t.style(b).rtl { last - k } else { k })
+            l.geo[c].y = g.y - from + top
+        }
+        c = t.boxes[c].end.to_u64()
+    }
+    (n, high)
+}
+
+/// Lays out the children of flow box `b` one under another and returns their height. Its margins that
+/// stick out, once collapsed with its first and last child's, are left in `l.geo[b].above` and `.below`.
+priv fn blk_stack(mut l: Layout, t: Tree, b: u64, room: Room) -> f32 {
+    let s = t.style(b)
+    let inset = l.geo[b].inset
+    let own = opens_context(t, b)
+    // Whether its first child's margin goes through its top, and its last child's through its bottom.
+    let top = !own && inset.top == 0.0
+    let bottom = !own && inset.bottom == 0.0 && room.h < 0.0
+    let y: f32 = 0.0
+    let pending: f32 = 0.0
+    let above: f32 = 0.0
+    let first = true
+    let c = b + 1
+    while c < t.boxes[b].end.to_u64() {
+        let next = t.boxes[c].end.to_u64()
+        let through = first && top
+        if t.boxes[c].stand is .Left | .Right {
+            lay_float(mut l, t, c, room)
+            place_float(mut l, t, c, b, room, y + if through { 0.0 } else { pending })
+            c = next
+            continue
+        }
+        let cs = t.style(c)
+        let m = margins(cs, room.w)
+        let floats = l.floats.any()
+        let mark = l.floats.list.len()
+        // How low the floats it clears push it, and where its margins put it.
+        let low = if cs.clear is .None { 0.0 } else { l.floats.past(cs.clear, room.y + y) - room.y }
+        let over = if floats { blk_above(t, c, room.w) } else { m.top }
+        let at = y + if through { 0.0 } else { greater(pending, over) }
+        let from = greater(low, at)
+        let apart = blk_apart(t, c)
+        let x = m.left
+        if apart && floats {
+            let (down, a, e) = blk_beside(mut l, t, c, room, room.y + from, room.x + m.left, room.x + room.w - m.right)
+            from = down - room.y
+            at = from
+            x = a - room.x + blk_side(cs, s, Quad {}, l.geo[c].w, e - a)
+        } else {
+            lay(mut l, t, c, Room { w: room.w, h: room.h, x: room.x + m.left, y: room.y + from })
+            x = blk_side(cs, s, m, l.geo[c].w, room.w)
+        }
+        let g = l.geo[c]
+        over = greater(m.top, g.above)
+        let under = greater(m.bottom, g.below)
+        if !(apart && floats) { at = y + if through { 0.0 } else { greater(pending, over) } }
+        let cleared = low > at
+        at = greater(low, at)
+        // A list's marker stands on the first line in its item, and pushes a line down that has less room above it
+        // than the item's own type asks for.
+        let marked = (s.display is .ListItem) && !(s.bullet is .None) && !s.bullet_inside
+        if marked && l.geo[b].first < 0.0 && g.first >= 0.0 { at += greater(0.0, t.strut(b).above - g.first) }
+        // Its floats were placed before all of that was known.
+        if at != from && !apart { l.floats.sink(mark, at - from) }
+        l.geo[c].x = inset.left + x
+        l.geo[c].y = inset.top + at
+        if g.h == 0.0 && g.first < 0.0 && !apart && !cleared {
+            // Nothing in it, not even a line of no height: the margins round it meet.
+            pending = greater(pending, greater(over, under))
+            if through { above = greater(above, greater(over, under)) }
+        } else {
+            if through && !cleared { above = greater(above, over) }
+            y = at + g.h
+            pending = under
+            first = false
+        }
+        if l.geo[b].first < 0.0 && g.first >= 0.0 { l.geo[b].first = l.geo[c].y + g.first }
+        // The last baseline is what an inline block stands on, and for that tables do not count.
+        if g.last >= 0.0 && !(t.boxes[c].kind is .Table) { l.geo[b].last = l.geo[c].y + g.last }
+        c = next
+    }
+    l.geo[b].above = above
+    if bottom { l.geo[b].below = pending } else { y += if first && top { 0.0 } else { pending } }
+    y
+}

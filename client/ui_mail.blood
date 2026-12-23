@@ -32,11 +32,13 @@ pub fn ui_mail_draw(s: Shell, mut v: ui.slab.View<Act>) {
     let body = v.row("body", .Fill, .Fill, 0.0)
     v.spacer("lead", .Fixed(m.tray.x), .Fill)
     let tray = v.stack("tray", .Fixed(m.tray.w), .Fixed(m.tray.h))
+    let tk = tone_tray(s, m, k)
     v.style(ui.slab.Style {
-        fill_color: .Some(k.tray), border_w: 1.0, border_color: .Some(k.tray_edge)
+        fill_color: .Some(tk.tray), border_w: 1.0, border_color: .Some(tk.tray_edge)
         radius: R_KEY, clip_children: true
     })
     pane_tray_body(s, k, m, mut v)
+    tone_edge(s, m, k, mut v)
     v.end(move tray)
     v.spacer("trail", .Fixed(GUTTER), .Fill)
     v.end(move body)

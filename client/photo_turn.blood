@@ -65,6 +65,7 @@ fn photo_boxes(local: bool, mut msg: Message) {
 fn photo_reply(mut s: Shell, move back: PhotoReply) {
     s.photos.busy = false
     let job = back.job
+    if job.notes.len() > 0 { return }
     if job.warm {
         if s.photos.warm.len() == 0 { return }
         let plan = s.photos.warm[0]
@@ -79,14 +80,22 @@ fn photo_reply(mut s: Shell, move back: PhotoReply) {
     let m = s.reader.messages[i]
     if job.version != m.image_version || !photo_enabled(m) || !photo_in_text(m, job.src) || photo_find(s.pictures, m.id, job.src) is .Some(_) { return }
     let item = Picture { message: job.message.clone(), cid: "", version: job.version, url: job.src.clone(), cached_only: job.cached_only }
+    // One set twice is decoded for the wider of the two, or as it comes when either says no size.
+    let met = false
     for img in m.doc.images {
-        if img.src == job.src && img.shown && img.reserve && !img.tracker {
+        if !(img.src == job.src && img.shown && img.reserve && !img.tracker) { continue }
+        if !met || img.w == 0 || (item.box_w != 0 && img.w > item.box_w) {
             item.box_w = img.w
             item.box_h = img.h
-            break
         }
+        met = true
     }
     if back.face is .Some(info) && back.bytes.len() > 0 && back.size <= job.room {
+        page_sizes(mut s.reader.messages[i], [job.src.clone()], [back.stands])
+        if page_late(s.reader.messages[i], job.src) {
+            item.box_w = 0
+            item.box_h = 0
+        }
         item.face = info
         item.state = .Waiting
         std.mem.swap(mut item.bytes, mut back.bytes)
@@ -96,18 +105,60 @@ fn photo_reply(mut s: Shell, move back: PhotoReply) {
     s.reader.messages[i].doc_rev += 1
 }
 
+/// Asks how large the pictures of the pages just opened are, once for each and before it is laid out: a page
+/// whose sender left sizes out is then right from its first frame (`page_sync` waits for the answer). Asked
+/// of what is kept here alone, so for a message whose pictures may not be loaded too.
+fn photo_look(mut s: Shell, tx: std.sync.Sink<PhotoLook>) {
+    if !s.photos.local || !s.reader.open { return }
+    for i in 0..s.reader.messages.len() {
+        let m = s.reader.messages[i]
+        if !pic_reads(m) { continue }
+        let names: Vec<str> = []
+        if m.page is .Some(p) {
+            if p.asked { continue }
+            names = page_names(p)
+        } else { continue }
+        let look = PhotoLook { epoch: s.reader.epoch, version: m.image_version, key: s.reader.key.clone(), message: m.id.clone(), html: m.html.clone(), names, original: pic_askable(m) }
+        // Full, it is asked at the next turn, which the answer to another brings.
+        let asked = !(tx.try_send(move look) is .Err(.Full))
+        page_asked(mut s.reader.messages[i], asked, s.clock.now_ms)
+    }
+}
+
+/// Takes the answers. True when there was one: a page waits to be laid out, or late sizes to be fitted in.
+fn photo_learn(mut s: Shell, rx: std.sync.Channel<PhotoKnown>) -> bool {
+    let any = false
+    loop {
+        let known = match rx.try_recv() { .Ok(back) => back, .Err(_) => break }
+        photo_learned(mut s, known)
+        any = true
+    }
+    any
+}
+
+fn photo_learned(mut s: Shell, known: PhotoKnown) {
+    if !s.reader.open || s.reader.epoch != known.epoch { return }
+    for m in mut s.reader.messages {
+        if m.id != known.message || m.image_version != known.version { continue }
+        page_sizes(mut m, known.names, known.sizes)
+        page_answered(mut m, known.was)
+    }
+}
+
 fn photo_next(s: Shell) -> Option<PhotoJob> {
     if !s.reader.open || s.pictures.epoch != s.reader.epoch || s.pictures.items.len() >= PIC_KEPT
         || s.pictures.shown >= PIC_SHOWN { return .None }
     for m in s.reader.messages {
         if !pic_reads(m) || !photo_enabled(m) || m.image_bytes >= PHOTO_MAX_BYTES { continue }
+        // Before it is known what an older version kept them under, one that is here might be fetched again.
+        let .Some(was) = m.sources.was else { continue }
         let end = photo_end(m)
         for i in 0..m.sources.urls.len() {
             if m.sources.ends[i] > end { continue }
             let url = m.sources.urls[i]
             if photo_find(s.pictures, m.id, url) is .Some(_) { continue }
             return .Some(PhotoJob { epoch: s.reader.epoch, version: m.image_version, generation: s.photos.generation, account: s.reader.key.account.clone(), message: m.id.clone(),
-                src: url.clone(), denied: m.sources.denied.clone(), room: PHOTO_MAX_BYTES - m.image_bytes })
+                src: url.clone(), denied: m.sources.denied.clone(), vouched: m.sources.vouched.contains(url), was: was.clone(), room: PHOTO_MAX_BYTES - m.image_bytes })
         }
     }
     .None
@@ -138,8 +189,9 @@ fn photo_prefetch(mut s: Shell) -> Option<PhotoJob> {
             let _ = try s.photos.warm.remove(0)
             continue
         }
+        let was: Vec<str> = if p.sources.was is .Some(list) { list.clone() } else { [] }
         let job = PhotoJob { warm: true, account: p.account.clone(), message: p.message.clone(),
-            src: p.sources.urls[p.next].clone(), denied: p.sources.denied.clone(), room: p.left }
+            src: p.sources.urls[p.next].clone(), denied: p.sources.denied.clone(), vouched: p.sources.vouched.contains(p.sources.urls[p.next]), was, room: p.left }
         s.photos.warm[0].next += 1
         return .Some(move job)
     }
@@ -172,7 +224,12 @@ fn photo_turn(mut s: Shell, tx: std.sync.Sink<PhotoJob>) {
     s.photos.can_download = online
     if !s.dir.auto_images || photo_limited(s) { s.photos.warm.clear() }
     let next: Option<PhotoJob> = .None
-    if s.reader.open && s.photos.checked != s.pictures.stamp {
+    if s.photos.notes.len() > 0 {
+        let job = PhotoJob { account: "", message: "", src: "", denied: [], room: 0 }
+        std.mem.swap(mut job.notes, mut s.photos.notes)
+        next = .Some(move job)
+    }
+    if next is .None && s.reader.open && s.photos.checked != s.pictures.stamp {
         next = photo_next(s)
         if next is .None { s.photos.checked = s.pictures.stamp }
     }
@@ -211,8 +268,16 @@ fn photo_retire(mut s: Shell, mut sh: ui.WindowShell) needs { ui.WindowHost } {
 /// A headless capture can show a picture already present in this profile.
 /// The worker also checks its own host handle and never opens a stream.
 fn photo_capture(mut s: Shell, mut sh: ui.WindowShell,
-    tx: std.sync.Sink<PhotoJob>, rx: std.sync.Channel<PhotoReply>) needs { ui.WindowHost, NativeDesktop } {
+    tx: std.sync.Sink<PhotoJob>, rx: std.sync.Channel<PhotoReply>,
+    look: std.sync.Sink<PhotoLook>, known: std.sync.Channel<PhotoKnown>) needs { ui.WindowHost, NativeDesktop } {
     if !s.photos.local || !s.photos.capture || !s.reader.open { return }
+    // A page is laid out only once its sizes are here, as in a window.
+    while page_waits(s) {
+        photo_look(mut s, look)
+        let result = try { known.recv()? } catch { std.sync.ChannelClosed {} => break }
+        photo_learned(mut s, result)
+    }
+    let _ = pictures_turn(mut s, mut sh)
     for _i in 0..PIC_KEPT {
         photo_turn(mut s, tx)
         if !s.photos.busy { break }

@@ -33,7 +33,7 @@ priv fn service_command(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: A
     }
     let compat_reply = api_compat_command(mut db, mut logins, mut sched, mut compat, profile_dir, demo, command)
     if compat_reply is .None { autosync_note_command(mut sched, command) }
-    let result = compat_reply ?? connected_request(mut db, mut logins, command) ?? local_command(mut db, command)
+    let result = compat_reply ?? autosync_request(mut db, mut logins, sched, command)? ?? local_command(mut db, command)
     let changed = draft_change(command, result)
     depot.Reply { result: move result, changed }
 }

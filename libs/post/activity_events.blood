@@ -68,6 +68,28 @@ pub fn activity_note_sync(mut db: sqlite.Db, account: str, trouble: Option<str>,
     activity_record(mut db, ACTIVITY_TROUBLE, account, at_ms, .None, .None, .None, .Some(detail))?
 }
 
+/// How many sign-ins in a row a server may refuse before the person is asked to sign in again.
+pub const SIGN_IN_TRIES: u64 = 6
+
+/// Try an account that is waiting to be signed in to once more: one further refusal asks again.
+pub fn sign_in_again(mut db: sqlite.Db, account: str) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    exec(mut db, "UPDATE inbox_trouble SET kind='ServerRefusing',attempts=?2 WHERE account=?1 AND kind='SignIn'",
+        [.Text(account.clone()), .UInt(SIGN_IN_TRIES - 1)])?
+}
+
+/// A server refused a saved sign-in. Servers also do that when they are busy or were asked too often, and say it in the
+/// same words as for a wrong password: only the last of `SIGN_IN_TRIES` in a row counts as one, for `SignIn` stops
+/// every further try.
+pub fn sign_in_refused(mut db: sqlite.Db, account: str, now_ms: u64)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let prior = find_int(mut db, "SELECT CASE kind WHEN 'SignIn' THEN ?2 WHEN 'ServerRefusing' THEN attempts ELSE 0 END
+        FROM inbox_trouble WHERE account=?1", [.Text(account.clone()), .UInt(SIGN_IN_TRIES)])? ?? 0
+    if prior + 1 >= SIGN_IN_TRIES.to_i64() { sync_outcome(mut db, account, "SignIn", now_ms)?; return }
+    sync_outcome(mut db, account, "ServerRefusing", now_ms)?
+    // What went before was another trouble: its tries aren't refusals.
+    if prior == 0 { exec(mut db, "UPDATE inbox_trouble SET attempts=1 WHERE account=?1", [.Text(account.clone())])? }
+}
+
 /// A failed check is still the same incident on the next attempt. Keep the
 /// counter and the watch transition atomic, never the server's diagnostic.
 pub fn sync_outcome(mut db: sqlite.Db, account: str, trouble: str, now_ms: u64)

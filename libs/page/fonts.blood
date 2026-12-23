@@ -1,0 +1,708 @@
+/// The faces mail names, which of them this machine has, and what a line of each measures.
+///
+/// A font stack is a list of names; the first one that is here wins, and generic names mean what they
+/// mean in Chrome on this system (`sans-serif` is Helvetica on a Mac, a stack with nothing in it is
+/// Times). Off the Mac those faces are the ones browsers put in their place: Liberation's on Linux, Arial,
+/// Times New Roman and Consolas on Windows. Faces live in the toolkit's slots 24 to 255 (the app keeps 16
+/// to 23). Registering one empties the host's width and glyph caches, so the families most mail uses are
+/// registered when the window opens (`CORE_FAMILIES`) and any other the first time a message names it.
+///
+/// A family is a number under `FAMILIES`, at most 64. What a style carries may also say the weight its name did
+/// (`HelveticaNeue-Light`), 1 + the step of `Faces.slots` over it, or that its narrow faces are meant: `family_of` leaves
+/// the number alone.
+namespace page
+
+pub const FAMILIES: u64 = 48
+/// Entries of `Faces.slots` per family: light, regular, medium, semibold, bold and black, then italic and
+/// bold italic. 0 is a face the family lacks; `face_slot` finds the nearest.
+pub const FACES_EACH: u64 = 8
+priv const FNT_REGULAR: u64 = 1
+priv const FNT_BOLD: u64 = 4
+priv const FNT_ITALIC: u64 = 6
+priv const FNT_BOLD_ITALIC: u64 = 7
+/// Over a family: its name says a weight under light, and what is in light's place will do.
+priv const FNT_THIN: u16 = 7
+/// Over the family of a slot: the face is there for another one that is not installed.
+priv const FNT_STANDS: u8 = 128
+
+/// The system's own face, and what generic names come to.
+pub const FAMILY_SYSTEM: u16 = 0
+pub const FAMILY_ARIAL: u16 = 1
+pub const FAMILY_HELVETICA: u16 = 2
+pub const FAMILY_TIMES: u16 = 5
+pub const FAMILY_COURIER: u16 = 10
+priv const FNT_MENLO: u16 = 12
+priv const FNT_AVENIR: u16 = 20
+
+/// System, Arial, Helvetica, Helvetica Neue, Georgia, Roboto and Inter: 91% of the words of real mail.
+pub const CORE_FAMILIES: u64 = 49183
+
+/// Per family: the name it is registered by and Chrome reports it by.
+pub const FAMILY_NAMES: [str; 48] = [
+    ".SF NS", "Arial", "Helvetica", "Helvetica Neue", "Georgia", "Times", "Times New Roman", "Verdana"
+    "Tahoma", "Trebuchet MS", "Courier", "Courier New", "Menlo", "Monaco", "Roboto", "Inter"
+    "Open Sans", "Lato", "Montserrat", "Avenir Next", "Avenir", "Segoe UI", "Calibri", "Arial Black"
+    "Palatino", "Lucida Grande", "Arial Narrow", "Futura", "Inter Variable", "Cambria", "Poppins", "Noto Sans"
+    "Geneva", "Gill Sans", "Hoefler Text", "Optima", "PT Serif", "PT Sans", "Impact", "Charter"
+    "Comic Sans MS", "Quicksand", "Nunito", "Rubik", "Gibson", "Inter Display", "IBM Plex Mono", "Geist Mono"
+]
+
+/// PostScript names of a family's light, medium, semibold, black, italic and bold italic faces, "" for one it
+/// does not have (Tahoma has no italic: it is then set upright, at its own widths, where Chrome slants it;
+/// another family's would move every word after it). After a comma, the one Chrome takes where the first is not
+/// installed. Regular and bold come by the family's name.
+/// TODO(fonts): the italics between regular and bold.
+priv const FNT_FACES: [[str; 6]; 48] = [
+    ["", "", "", ".AppleSystemUIFontHeavy", ".AppleSystemUIFontItalic", ".AppleSystemUIFontEmphasizedItalic"]
+    ["", "", "", "", "Arial-ItalicMT", "Arial-BoldItalicMT"]
+    ["Helvetica-Light", "", "", "", "Helvetica-Oblique", "Helvetica-BoldOblique"]
+    ["HelveticaNeue-Light,HelveticaNeue-Thin", "HelveticaNeue-Medium", "", "", "HelveticaNeue-Italic", "HelveticaNeue-BoldItalic"]
+    ["", "", "", "", "Georgia-Italic", "Georgia-BoldItalic"]
+    ["", "", "", "", "Times-Italic", "Times-BoldItalic"]
+    ["", "", "", "", "TimesNewRomanPS-ItalicMT", "TimesNewRomanPS-BoldItalicMT"]
+    ["", "", "", "", "Verdana-Italic", "Verdana-BoldItalic"]
+    ["", "", "", "", "", ""]
+    ["", "", "", "", "TrebuchetMS-Italic", "Trebuchet-BoldItalic"]
+    ["", "", "", "", "Courier-Oblique", "Courier-BoldOblique"]
+    ["", "", "", "", "CourierNewPS-ItalicMT", "CourierNewPS-BoldItalicMT"]
+    ["", "", "", "", "Menlo-Italic", "Menlo-BoldItalic"]
+    ["", "", "", "", "", ""]
+    ["Roboto-Light,Roboto-Thin", "Roboto-Medium", "Roboto-SemiBold", "Roboto-Black,Roboto-ExtraBold", "Roboto-Italic", "Roboto-BoldItalic"]
+    ["Inter-Light,Inter-Thin", "Inter-Medium", "Inter-SemiBold", "Inter-Black,Inter-ExtraBold", "Inter-Italic", "Inter-BoldItalic"]
+    ["OpenSans-Light", "OpenSans-Medium", "OpenSans-SemiBold", "OpenSans-ExtraBold", "OpenSans-Italic", "OpenSans-BoldItalic"]
+    ["Lato-Light,Lato-Thin", "Lato-Medium", "Lato-Semibold", "Lato-Black,Lato-Heavy", "Lato-Italic", "Lato-BoldItalic"]
+    ["Montserrat-Light,Montserrat-Thin", "Montserrat-Medium", "Montserrat-SemiBold", "Montserrat-ExtraBold,Montserrat-Black", "Montserrat-Italic", "Montserrat-BoldItalic"]
+    ["AvenirNext-UltraLight", "AvenirNext-Medium", "AvenirNext-DemiBold", "AvenirNext-Heavy", "AvenirNext-Italic", "AvenirNext-BoldItalic"]
+    ["Avenir-Light", "Avenir-Medium", "", "Avenir-Heavy", "Avenir-BookOblique", "Avenir-BlackOblique"]
+    ["", "", "", "", "", ""]
+    ["Calibri-Light", "", "", "", "Calibri-Italic", "Calibri-BoldItalic"]
+    ["", "", "", "", "", ""]
+    ["", "", "", "", "Palatino-Italic", "Palatino-BoldItalic"]
+    ["", "", "", "", "", ""]
+    ["", "", "", "", "ArialNarrow-Italic", "ArialNarrow-BoldItalic"]
+    ["", "", "", "", "Futura-MediumItalic", ""]
+    ["InterVariable-Light", "InterVariable-Medium", "InterVariable-SemiBold", "InterVariable-Black", "InterVariableItalic", "InterVariableItalic-Bold"]
+    ["", "", "", "", "Cambria-Italic", "Cambria-BoldItalic"]
+    ["Poppins-Light,Poppins-Thin", "Poppins-Medium", "Poppins-SemiBold", "Poppins-Black,Poppins-ExtraBold", "Poppins-Italic", "Poppins-BoldItalic"]
+    ["NotoSans-Light,NotoSans-Thin", "NotoSans-Medium", "NotoSans-SemiBold", "NotoSans-Black,NotoSans-ExtraBold", "NotoSans-Italic", "NotoSans-BoldItalic"]
+    ["", "", "", "", "", ""]
+    ["GillSans-Light", "", "GillSans-SemiBold", "GillSans-UltraBold", "GillSans-Italic", "GillSans-BoldItalic"]
+    ["", "", "", "", "HoeflerText-Italic", "HoeflerText-BlackItalic"]
+    ["", "", "", "Optima-ExtraBlack", "Optima-Italic", "Optima-BoldItalic"]
+    ["", "", "", "", "PTSerif-Italic", "PTSerif-BoldItalic"]
+    ["", "", "", "", "PTSans-Italic", "PTSans-BoldItalic"]
+    ["", "", "", "", "", ""]
+    ["", "", "", "Charter-Black", "Charter-Italic", "Charter-BoldItalic"]
+    ["", "", "", "", "", ""]
+    ["Quicksand-Light", "Quicksand-Medium", "Quicksand-SemiBold", "", "", ""]
+    ["Nunito-Light,Nunito-ExtraLight", "Nunito-Medium", "Nunito-SemiBold", "Nunito-ExtraBold,Nunito-Black", "Nunito-Italic", "Nunito-BoldItalic"]
+    ["Rubik-Light", "Rubik-Medium", "Rubik-SemiBold", "Rubik-Black,Rubik-ExtraBold", "Rubik-Italic", "Rubik-BoldItalic"]
+    ["Gibson-Light,Gibson-Thin", "Gibson-Medium", "Gibson-SemiBold", "Gibson-Heavy", "Gibson-Italic", "Gibson-BoldItalic"]
+    ["InterDisplay-Light,InterDisplay-Thin", "InterDisplay-Medium", "InterDisplay-SemiBold", "InterDisplay-Black,InterDisplay-ExtraBold", "InterDisplay-Italic", "InterDisplay-BoldItalic"]
+    ["IBMPlexMono-Light,IBMPlexMono-Thin", "IBMPlexMono-Medium", "IBMPlexMono-SemiBold", "", "IBMPlexMono-Italic", "IBMPlexMono-BoldItalic"]
+    ["GeistMono-Light,GeistMono-Thin", "GeistMono-Medium", "GeistMono-SemiBold", "GeistMono-Black,GeistMono-UltraBlack", "", ""]
+]
+
+/// The family that stands in for one a system does not ship, as its browsers have it: the free ones of the
+/// same widths on Linux, the system's own on Windows. "" for none.
+priv fn fnt_stand_in(k: u64) -> str {
+    if std.os.macos() { return "" }
+    if std.os.windows() { return match k { 2 => "Arial", 5 => "Times New Roman", 10 => "Courier New", 12 => "Consolas", _ => "" } }
+    match k {
+        1 | 2 => "Liberation Sans"
+        5 | 6 => "Liberation Serif"
+        10 | 11 | 12 => "Liberation Mono"
+        4 => "Gelasio"
+        7 => "DejaVu Sans"
+        22 => "Carlito"
+        26 => "Liberation Sans Narrow"
+        29 => "Caladea"
+        _ => ""
+    }
+}
+
+/// DirectWrite takes a family or a file, never a PostScript name: the files of the faces Windows ships, under its
+/// font folder, in the order of `FNT_FACES`.
+priv fn fnt_file(family: str, step: u64) -> str {
+    let f: [str; 6] = match family {
+        "Arial" => ["", "", "", "", "ariali", "arialbi"]
+        "Times New Roman" => ["", "", "", "", "timesi", "timesbi"]
+        "Georgia" => ["", "", "", "", "georgiai", "georgiaz"]
+        "Verdana" => ["", "", "", "", "verdanai", "verdanaz"]
+        "Trebuchet MS" => ["", "", "", "", "trebucit", "trebucbi"]
+        "Courier New" => ["", "", "", "", "couri", "courbi"]
+        "Consolas" => ["", "", "", "", "consolai", "consolaz"]
+        "Segoe UI" => ["segoeuil", "", "seguisb", "seguibl", "segoeuii", "segoeuiz"]
+        "Calibri" => ["calibril", "", "", "", "calibrii", "calibriz"]
+        "Cambria" => ["", "", "", "", "cambriai", "cambriaz"]
+        _ => ["", "", "", "", "", ""]
+    }
+    if f[step].len() == 0 { "" } else { "C:\\Windows\\Fonts\\${f[step]}.ttf" }
+}
+
+/// The system family set in its narrow faces (`Faces.narrow`), the only ones any family here has.
+priv const FNT_NARROW: u16 = 448
+priv const FNT_NARROW_FACES: [str; 3] = [".AppleSystemUIFontCondensed-Regular", ".AppleSystemUIFontCondensed-Bold", ".AppleSystemUIFontCondensed-Black"]
+
+/// `family` in its narrow faces, or as it is when it has none.
+pub fn Faces.narrowed(f: Faces, family: u16) -> u16 { if family == FAMILY_SYSTEM && f.narrow[0] != 0 { FNT_NARROW } else { family } }
+
+/// The height of an x in ems, which the toolkit does not tell.
+priv const FNT_X: [f32; 48] = [
+    0.526, 0.519, 0.523, 0.523, 0.481, 0.448, 0.448, 0.545, 0.545, 0.523, 0.462, 0.423, 0.547, 0.545, 0.528, 0.546
+    0.535, 0.506, 0.525, 0.468, 0.468, 0.5, 0.466, 0.519, 0.469, 0.53, 0.519, 0.433, 0.546, 0.466, 0.548, 0.536
+    0.545, 0.45, 0.425, 0.478, 0.5, 0.5, 0.654, 0.486, 0.523, 0.506, 0.484, 0.52, 0.476, 0.516, 0.516, 0.53
+]
+
+/// The family a single lower-case name means, 255 when it is none of ours. In quotes a generic name is only the
+/// name of a font nobody has. The names of Apple's own face mean nothing on another system, where browsers pass them
+/// over. PostScript names count, with the weight they carry: senders write `HelveticaNeue-Light` where a family
+/// belongs, and browsers take it.
+priv fn fnt_family(name: str, quoted: bool) -> u16 {
+    if quoted && (name == "sans-serif" || name == "serif" || name == "monospace") { return 255 }
+    match name {
+        "system-ui" => FAMILY_SYSTEM
+        "-apple-system" | "blinkmacsystemfont" | "san francisco" => if std.os.macos() { FAMILY_SYSTEM } else { 255 }
+        "arial" | "arialmt" => FAMILY_ARIAL
+        "helvetica" | "sans-serif" => FAMILY_HELVETICA
+        "helvetica neue" | "helveticaneue" => 3
+        "georgia" => 4
+        "times" | "serif" => FAMILY_TIMES
+        "times new roman" | "timesnewromanpsmt" => 6
+        "verdana" => 7
+        "tahoma" => 8
+        "trebuchet ms" | "trebuchetms" => 9
+        "courier" => FAMILY_COURIER
+        "monospace" => if std.os.windows() { FNT_MENLO } else { FAMILY_COURIER }
+        "courier new" => 11
+        // What `ui-monospace` means is no face a browser finds, but every list that starts with it goes on to this one.
+        "menlo" | "ui-monospace" => FNT_MENLO
+        "consolas" => if std.os.windows() { FNT_MENLO } else { 255 }
+        "monaco" => 13
+        "roboto" => 14
+        "inter" => 15
+        "open sans" => 16
+        "lato" => 17
+        "montserrat" => 18
+        "avenir next" => 19
+        "avenir" => FNT_AVENIR
+        "segoe ui" => 21
+        "calibri" => 22
+        "arial black" | "arial-black" => 23
+        "palatino" => 24
+        "lucida grande" => 25
+        "arial narrow" => 26
+        "futura" => 27
+        "inter variable" => 28
+        "intervariable" => 28 + 64 * (FNT_REGULAR.to_u16() + 1)
+        "cambria" => 29
+        "poppins" => 30
+        "noto sans" => 31
+        "geneva" => 32
+        "gill sans" | "gillsans" => 33
+        "hoefler text" => 34
+        "optima" => 35
+        "pt serif" => 36
+        "pt sans" => 37
+        "impact" => 38
+        "charter" => 39
+        "comic sans ms" => 40
+        "quicksand" => 41
+        "nunito" => 42
+        "rubik" => 43
+        "gibson" => 44
+        "inter display" => 45
+        "ibm plex mono" => 46
+        "geist mono" => 47
+        _ => fnt_face_name(name)
+    }
+}
+
+/// A PostScript name of one weight: the family, and over it that weight.
+priv fn fnt_face_name(name: str) -> u16 {
+    let cut = std.text.find_byte_in(name, 0, name.len(), '-')
+    if cut + 1 >= name.len() { return 255 }
+    let k: u16 = match name[0..cut] {
+        "helvetica" => FAMILY_HELVETICA
+        "helveticaneue" => 3
+        "roboto" => 14
+        "inter" => 15
+        "opensans" => 16
+        "lato" => 17
+        "montserrat" => 18
+        "avenirnext" => 19
+        "avenir" => FNT_AVENIR
+        "poppins" => 30
+        "notosans" => 31
+        _ => return 255
+    }
+    let rest = name[cut + 1..name.len()]
+    let said: u16 = if rest.starts_with("thin") || rest.starts_with("hairline") || rest.starts_with("ultralight") || rest.starts_with("extralight") { FNT_THIN }
+        else if rest.starts_with("light") { 1 }
+        // Helvetica's regular faces are named after the family alone.
+        else if k > 3 && (rest.starts_with("regular") || rest.starts_with("book") || rest.starts_with("roman")) { 2 }
+        else if rest.starts_with("medium") { 3 }
+        else if rest.starts_with("semibold") || rest.starts_with("demibold") { 4 }
+        else if rest.starts_with("bold") || (k == FNT_AVENIR && rest.starts_with("black")) { 5 }
+        else if rest.starts_with("black") || rest.starts_with("heavy") || rest.starts_with("extrabold") { 6 }
+        else { return 255 }
+    k + 64 * said
+}
+
+/// The number of a family a style carries, without the weight its name may have said.
+pub fn family_of(k: u16) -> u16 { k & 63 }
+
+/// The next name of a stack from `at` in lower case, without quotes, whether it had them, and where to go on.
+priv fn fnt_name(s: str, at: u64) -> (str, bool, u64) {
+    let e = std.bytes.find_byte(s, at, s.len(), ',')
+    let a = at
+    let b = e
+    let quoted = false
+    while a < b && (paper.is_space(s.byte(a)) || s.byte(a) == '"' || s.byte(a) == 39) {
+        quoted = quoted || !paper.is_space(s.byte(a))
+        a += 1
+    }
+    while b > a && (paper.is_space(s.byte(b - 1)) || s.byte(b - 1) == '"' || s.byte(b - 1) == 39) { b -= 1 }
+    (s[a..b].lower(), quoted, e + 1)
+}
+
+/// Whether a family can be set, in the weight its name says when it says one. The system's always can.
+pub fn Faces.has(f: Faces, family: u16) -> bool {
+    let said = family >> 6
+    let step: u64 = if said == 0 { FNT_REGULAR } else if said == FNT_THIN { 0 } else { said.to_u64() - 1 }
+    let slot = f.slots[family_of(family).to_u64() * FACES_EACH + step]
+    family == FAMILY_SYSTEM || (slot != 0 && (said == 0 || said == FNT_THIN || f.family[slot.to_u64()] < FNT_STANDS))
+}
+
+/// The family a font stack comes to with the faces that are here: its first name that is one of them.
+/// "" is the reader's own stack, Arial; a stack with no name that is here is Times, as in Chrome.
+pub fn pick_family(stack: str, faces: Faces) -> u16 {
+    let at: u64 = 0
+    while at < stack.len() {
+        let (name, quoted, next) = fnt_name(stack, at)
+        let k = fnt_family(name, quoted)
+        if k != 255 && faces.has(k) { return k }
+        at = next
+    }
+    let last = if stack.len() == 0 { FAMILY_ARIAL } else { FAMILY_TIMES }
+    if faces.has(last) { last } else { FAMILY_SYSTEM }
+}
+
+/// The size of the app's own reading text, as `paper` sets plain mail.
+priv const FNT_READING: f32 = 15.0
+
+/// Whether a stack that came to `family` is no choice of the sender's: none at all, the system's face, or what a
+/// mail program writes by itself (Arial, Helvetica, Segoe UI, Calibri, Aptos, Word's Times New Roman).
+priv fn fnt_unchosen(stack: str, family: u16) -> bool {
+    let (name, _, _) = fnt_name(stack, 0)
+    let k = family_of(family)
+    stack.len() == 0 || k <= 3 || k == FAMILY_TIMES || k == 6 || k == 21 || k == 22 || name.starts_with("aptos") || name == "calibri" || name == "segoe ui"
+        || name == "-apple-system" || name == "blinkmacsystemfont" || name == "system-ui"
+}
+
+/// How wide a set width may get when its type grows: a page's column.
+priv const FNT_COLUMN: f32 = 600.0
+/// How wide a wider table may get for a row that stood on one line in it: the page a message is judged by.
+priv const FNT_PAGE: f32 = 720.0
+/// How much wider the system's face is than the Arial most columns were made for.
+priv const FNT_WIDER: f32 = 1.06
+
+/// Where a size is counted for `main_size`: by half pixels, up to 40.
+pub fn size_step(px: f32) -> u64 { (lesser(px, 40.0) * 2.0 + 0.5).to_u64() }
+
+/// The size of main text, by how many of `all` characters are set in each: the largest that a quarter of them are set in
+/// or over. The most used one is often the small print's.
+pub fn main_size(at: [f32; 81], all: f32) -> f32 {
+    let sum: f32 = 0.0
+    let i: u64 = 80
+    while i > 0 {
+        sum += at[i]
+        if sum > 0.0 && sum * 4.0 >= all { break }
+        i -= 1
+    }
+    i.to_f32() / 2.0
+}
+
+/// The size of a message's main text, above the history it quotes when it says anything there.
+priv fn fnt_main(t: Tree) -> f32 {
+    let at: [f32; 81] = [0.0; 81]
+    let all: f32 = 0.0
+    for b in 0..t.boxes.len() {
+        let x = t.boxes[b]
+        if b.to_u32() == t.quote && all > 0.0 { break }
+        let px = t.style(b).size
+        if !(x.kind is .Text) || px < 6.0 { continue }
+        let i = size_step(px)
+        at[i] = at[i] + (x.stop - x.at).to_f32()
+        all += (x.stop - x.at).to_f32()
+    }
+    main_size(at, all)
+}
+
+/// A row of dashes and the like: a line somebody drew, as long as it was in its own type.
+priv fn fnt_ruled(s: str) -> bool {
+    if s.len() < 12 { return false }
+    for i in 0..s.len() { if s.byte(i) != s.byte(0) || !(s.byte(i) == '-' || s.byte(i) == '_' || s.byte(i) == '=' || s.byte(i) == '*' || s.byte(i) == '~') { return false } }
+    true
+}
+
+priv fn fnt_widen(l: Len, k: f32) -> Len { if (l.kind is .Px) && l.px < FNT_COLUMN { Len.fixed(lesser(l.px * k, FNT_COLUMN)) } else { l } }
+
+/// Sets a message nobody designed in the app's reading type. Its main text gets the app's size and everything else
+/// grows or shrinks with it, so that small print stays smaller and headings larger by as much as they were; only small
+/// print does not shrink. Text in a face the sender did not choose is the system's, and so are italics of a face
+/// that has none. Columns widen with their type, and a row of dashes keeps its own. The tree is to be measured
+/// again.
+pub fn read_in(mut t: Tree, stacks: Vec<str>, faces: Faces) {
+    let main = fnt_main(t)
+    let k = if main < 6.0 || main > 16.5 { 1.0 } else { FNT_READING / greater(11.0, main) }
+    let own = t.styles.len()
+    // Pictures keep their widths, and so does all that one takes its share of.
+    let kept: Vec<bool> = std.Vec.filled<bool>(own, false)
+    for b in 0..t.boxes.len() {
+        let x = t.boxes[b]
+        if x.kind is .Picture {
+            let share = t.style(b).w.is_part() || t.style(b).max_w.is_part()
+            kept[x.style.to_u64()] = true
+            let up = x.parent
+            while share && up != NONE {
+                kept[t.boxes[up.to_u64()].style.to_u64()] = true
+                up = t.boxes[up.to_u64()].parent
+            }
+        }
+        if (x.kind is .Text) && t.styles.len() < MAX_STYLES && fnt_ruled(t.text[x.at.to_u64()..x.stop.to_u64()].trim_view()) {
+            t.boxes[b].style = t.styles.len().to_u32()
+            t.styles.push(t.styles[x.style.to_u64()])
+        }
+    }
+    for i in 0..own {
+        let s = t.styles[i]
+        let at = family_of(s.family).to_u64() * FACES_EACH
+        let ours = fnt_unchosen(stacks[s.stack.to_u64()], s.family) || (s.italic && faces.slots[at + FNT_ITALIC] == 0 && faces.slots[at + FNT_BOLD_ITALIC] == 0)
+        // In half pixels.
+        let size = if s.size < 6.0 { s.size } else { greater(lesser(s.size, 12.5), std.f32.round(s.size * k * 2.0) / 2.0) }
+        match s.line {
+            .Px { px } => if s.size > 0.0 { s.line = LineHeight.Px { px: px * size / s.size } }
+            .Normal => if ours { s.line = LineHeight.Times { n: 1.5 } }
+            .Times { .. } => ()
+        }
+        if !kept[i] {
+            let wide = greater(1.0, k) * (if ours && s.family != FAMILY_SYSTEM { FNT_WIDER } else { 1.0 })
+            s.w = fnt_widen(s.w, wide)
+            s.min_w = fnt_widen(s.min_w, wide)
+            s.max_w = fnt_widen(s.max_w, wide)
+        }
+        if ours { s.family = FAMILY_SYSTEM }
+        s.size = size
+        t.styles[i] = s
+    }
+    if k > 1.0 { for b in 0..t.boxes.len() { if t.boxes[b].kind is .Table { fnt_hold(mut t, b, k * FNT_WIDER) } } }
+    t.cuts.clear()
+}
+
+/// Gives table `b`, too wide to widen with its type, the room for its text when that stood on one line and grows `k` times.
+priv fn fnt_hold(mut t: Tree, b: u64, k: f32) {
+    let s = t.style_copy(b)
+    let most = t.bounds[b].max
+    if !(s.w.kind is .Px) || s.w.px < FNT_COLUMN || most > s.w.px || most * k <= s.w.px || t.styles.len() >= MAX_STYLES { return }
+    // What holds tables or pictures is as wide as they are.
+    for i in b + 1..t.boxes[b].end.to_u64() { if t.boxes[i].kind is .Table | .Picture { return } }
+    s.min_w = Len.fixed(greater(s.min_w.px, lesser(FNT_PAGE, most * k)))
+    t.boxes[b].style = t.styles.len().to_u32()
+    t.styles.push(s)
+}
+
+/// Whether every system of this kind has family `k`.
+priv fn fnt_always(k: u16) -> bool { k == FAMILY_SYSTEM || (std.os.macos() && (k <= 11 || k == FNT_MENLO)) }
+
+/// The families these stacks could need, one bit each: what `load_faces` is to be asked for before
+/// `cascade`. A name after one that is always here is never reached, and not asked for; a stack without such a name may
+/// come to Times.
+pub fn families_of(stacks: Vec<str>) -> u64 {
+    let bits: u64 = 0
+    for s in stacks {
+        let at: u64 = 0
+        let ends = s.len() == 0
+        while at < s.len() {
+            let (name, quoted, next) = fnt_name(s, at)
+            let k = fnt_family(name, quoted)
+            if k != 255 { bits |= 1u64 << family_of(k).to_u64() }
+            if fnt_always(k) {
+                ends = true
+                break
+            }
+            at = next
+        }
+        if !ends { bits |= 1u64 << FAMILY_TIMES.to_u64() }
+    }
+    bits
+}
+
+/// Where to look for a weight, nearest first, as CSS has it: under 400 the lighter first, up to 500 the regular ones,
+/// above them the bolder.
+priv const FNT_ORDER: [[u8; 6]; 6] = [
+    [0, 1, 2, 3, 4, 5], [1, 2, 0, 3, 4, 5], [2, 1, 0, 3, 4, 5], [3, 4, 5, 2, 1, 0], [4, 5, 3, 2, 1, 0], [5, 4, 3, 2, 1, 0]
+]
+
+/// The slot for a weight and slant of a family, as Chrome picks it: a weight between two is the lighter under 400 and
+/// the bolder over it. A name that says a bold weight has that one whatever is asked for, one that says a lighter weight
+/// unless bold is; to an italic neither means anything. No italic face means upright.
+pub fn face_slot(faces: Faces, family: u16, weight: u16, italic: bool) -> u8 {
+    if family == FNT_NARROW {
+        let k: u64 = if weight < 600 { 0 } else if weight <= 700 { 1 } else { 2 }
+        return faces.narrow[k]
+    }
+    let at = family_of(family).to_u64() * FACES_EACH
+    let said = (family >> 6).to_u64()
+    let step: u64 = if weight < 400 { 0 } else if weight == 400 { FNT_REGULAR } else if weight <= 500 { 2 } else if weight <= 600 { 3 } else if weight <= 700 { FNT_BOLD } else { 5 }
+    if said > 0 && !italic && (weight < 600 || (said > 3 && said != FNT_THIN.to_u64())) { step = if said == FNT_THIN.to_u64() { 0 } else { said - 1 } }
+    if italic {
+        for s in if step < 3 { [FNT_ITALIC, FNT_BOLD_ITALIC] } else { [FNT_BOLD_ITALIC, FNT_ITALIC] } {
+            let k = faces.slots[at + s]
+            if k != 0 { return k }
+        }
+    }
+    for i in 0..6u64 {
+        let s = FNT_ORDER[step][i].to_u64()
+        let k = faces.slots[at + s]
+        // The system's regular face is the toolkit's slot 0.
+        if k != 0 || (s == FNT_REGULAR && family_of(family) == FAMILY_SYSTEM) { return k }
+    }
+    0
+}
+
+/// Whether `slot` is a light face of a family that has a regular one besides: what light weights come to, but in Arial and
+/// Georgia, which have none.
+pub fn Faces.is_light(f: Faces, slot: u8) -> bool {
+    let at = family_of(f.family[slot.to_u64()].to_u16()).to_u64() * FACES_EACH
+    f.slots[at] == slot && f.slots[at + FNT_REGULAR] != slot
+}
+
+/// The name and the weight a window's slot was registered by, for a print view that sets its type itself: a family's or a
+/// PostScript name as `load_faces` tried them on a Mac, "" for the system's own face.
+pub fn Faces.spec(f: Faces, slot: u8) -> (str, u8) {
+    if slot < 24 { return ("", slot) }
+    for i in 0..3u64 { if f.narrow[i] == slot { return (FNT_NARROW_FACES[i].clone(), 0) } }
+    let of = f.family[slot.to_u64()]
+    let k = family_of(of.to_u16()).to_u64()
+    let step: u64 = 0
+    while step < FACES_EACH && f.slots[k * FACES_EACH + step] != slot { step += 1 }
+    if step == FNT_BOLD { return (if k == FNT_AVENIR.to_u64() { "Avenir-Black" } else { FAMILY_NAMES[k].clone() }, 3) }
+    let names = match step {
+        0 => FNT_FACES[k][0].clone()
+        2 | 3 => FNT_FACES[k][step - 1].clone()
+        5 | 6 | 7 => FNT_FACES[k][step - 2].clone()
+        _ => FAMILY_NAMES[k].clone()
+    }
+    let cut = std.text.find_byte_in(names, 0, names.len(), ',')
+    (if of >= FNT_STANDS { names[cut + 1..names.len()].clone() } else { names[0..cut].clone() }, 0)
+}
+
+/// Notes `spec`, once it is registered, as one face of family `k`.
+priv fn fnt_add(mut sh: ui.WindowShell, mut f: Faces, k: u64, step: u64, spec: str, weight: u8) -> bool needs { ui.WindowHost } {
+    let slot = fnt_register(mut sh, mut f, k, spec, weight)
+    if slot != 0 { f.slots[k * FACES_EACH + step] = slot }
+    slot != 0
+}
+
+/// Registers `spec`, or the name after its comma, in the next free slot, and says which: 0 when neither is to be had. A
+/// window has 232 slots for the faces of mail; a face past them is one the family lacks.
+priv fn fnt_register(mut sh: ui.WindowShell, mut f: Faces, k: u64, spec: str, weight: u8) -> u8 needs { ui.WindowHost } {
+    if spec.len() == 0 { return 0 }
+    let last: u8 = 23
+    for s in f.slots { if s > last { last = s } }
+    for s in f.narrow { if s > last { last = s } }
+    if last == 255 { return 0 }
+    let cut = std.text.find_byte_in(spec, 0, spec.len(), ',')
+    let first = sh.font(last + 1, spec[0..cut].clone(), weight)
+    if !first && (cut + 1 >= spec.len() || !sh.font(last + 1, spec[cut + 1..spec.len()].clone(), weight)) { return 0 }
+    f.family[last.to_u64() + 1] = k.to_u8() + if first { 0 } else { FNT_STANDS }
+    last + 1
+}
+
+/// Registers the families in `want` that have not been tried yet and notes what came of it. The
+/// system's are the faces the app itself is set in: the toolkit's own on a Mac, elsewhere the ones the app
+/// put in slots 16 to 22 when its window opened (fonts.blood of the client).
+pub fn load_faces(mut sh: ui.WindowShell, mut f: Faces, want: u64) needs { ui.WindowHost } {
+    for k in 0..FAMILIES {
+        let bit = 1u64 << k
+        if (want & bit) == 0 || (f.tried & bit) != 0 { continue }
+        f.tried |= bit
+        let name = FAMILY_NAMES[k].clone()
+        if k == 0 {
+            let own: [u8; 8] = if std.os.macos() { [ui.FACE_LIGHT, 0, ui.FACE_MEDIUM, ui.FACE_SEMIBOLD, ui.FACE_BOLD, 0, 0, 0] } else { [20, 16, 17, 18, 19, 0, 21, 22] }
+            for i in 0..FACES_EACH { f.slots[i] = own[i] }
+            if !std.os.macos() { continue }
+            for i in 0..3u64 {
+                f.narrow[i] = fnt_register(mut sh, mut f, k, FNT_NARROW_FACES[i], 0)
+                if f.narrow[i] == 0 { f.narrow[i] = f.narrow[0] }
+            }
+        } else {
+            if !fnt_add(mut sh, mut f, k, FNT_REGULAR, name, 0) {
+                name = fnt_stand_in(k)
+                if !fnt_add(mut sh, mut f, k, FNT_REGULAR, name, 0) { continue }
+            }
+            // Of Avenir's two bold faces macOS gives the lighter, and Chrome the other one up to 800.
+            let bold = if k == FNT_AVENIR.to_u64() && std.os.macos() { "Avenir-Black" } else { name.clone() }
+            let _ = fnt_add(mut sh, mut f, k, FNT_BOLD, bold, 3)
+        }
+        let here = name == FAMILY_NAMES[k]
+        for i in 0..6u64 {
+            let spec = if std.os.windows() { fnt_file(name, i) } else if here { FNT_FACES[k][i].clone() } else { fnt_free(name, i) }
+            let step: u64 = match i { 0 => 0, 1 => 2, 2 => 3, 3 => 5, 4 => FNT_ITALIC, _ => FNT_BOLD_ITALIC }
+            let _ = fnt_add(mut sh, mut f, k, step, spec, 0)
+        }
+    }
+}
+
+/// The PostScript name of an italic of one of Linux's stand-ins: all of them are made the same way.
+priv fn fnt_free(family: str, step: u64) -> str {
+    if step < 4 { return "" }
+    let slant = if family == "DejaVu Sans" { "Oblique" } else { "Italic" }
+    "${family.replace(" ", "")}-${if step == 5 { "Bold" } else { "" }}$slant"
+}
+
+/// Chrome's line box for a face: ascent and descent each rounded to whole pixels, and for the Mac's Times,
+/// Helvetica and Courier, whose own figures set too tight, 15% more above.
+pub fn face_metrics(family: u16, px: f32, ascent: f32, descent: f32, leading: f32) -> Metrics {
+    let a = std.f32.round(ascent)
+    let d = std.f32.round(descent)
+    let short = family == FAMILY_TIMES || family == FAMILY_HELVETICA || family == FAMILY_COURIER
+    if short && std.os.macos() { a += std.f32.floor((a + d) * 0.15 + 0.5) }
+    Metrics { ascent: a, descent: d, normal: a + d + std.f32.round(leading), x_height: FNT_X[family.to_u64()] * px, lean: (ascent - descent - a + d) / 2.0 }
+}
+
+/// The height of an x in one em of a family, for `ex`.
+pub fn x_ratio(family: u16) -> f32 { FNT_X[family_of(family).to_u64()] }
+
+/// The size the host is asked for: it sets type in sixteenths of a point, and nothing under 6. What it says is
+/// then scaled to the size that was meant, or a long paragraph would wrap a word early.
+priv fn fnt_asked(px: f32) -> f32 { if px < 6.0 { 16.0 } else { std.f32.floor(px * 16.0 + 0.5) / 16.0 } }
+
+/// The square a Mac's browsers set a colour emoji in, for type of `px` pixels: they round it, and what stands after it is
+/// where it is by that. The toolkit's own figure is a pixel to three more.
+priv fn fnt_emoji(px: f32) -> f32 { if px < 16.0 { px * 1.25 } else if px < 24.0 { px / 2.0 + 12.0 } else { px } }
+
+/// How far an emoji reaches above and below the baseline: what a line of no stated height makes room for.
+pub fn emoji_reach(px: f32) -> (f32, f32) {
+    if !std.os.macos() { return (0.0, 0.0) }
+    (std.f32.round(fnt_emoji(px)), std.f32.round(fnt_emoji(px) * 0.3125))
+}
+
+/// The families whose Chinese the Mac takes from Songti, or from a face of the system's own: Georgia, the two Times, Palatino, Cambria,
+/// Hoefler Text, PT Serif, Charter and Comic Sans, and the system's.
+priv const FNT_NO_PINGFANG: u64 = 1 | (7 << 4) | (1 << 24) | (1 << 29) | (1 << 34) | (1 << 36) | (3 << 39)
+
+/// How much wider Chrome sets the Chinese in `text` than the toolkit does. Both take PingFang, but only Chrome reads what
+/// that says of its spacing: a fiftieth more up to 16 pixels, and no more than a third of a pixel over that. Kana
+/// and Hangul come from other faces and are the same.
+pub fn han_air(text: [u8], family: u16, px: f32) -> f32 {
+    if !std.os.macos() || (FNT_NO_PINGFANG >> family_of(family).to_u64()) & 1 != 0 { return 0.0 }
+    let n: u32 = 0
+    for i in 0..text.len {
+        // By the first two bytes of three: signs, letters of the Extension A and the common ones, old and wide forms.
+        let b = text[i]
+        if b < 0xe3 || i + 1 >= text.len { continue }
+        if b == 0xe3 && (text[i + 1] == 0x80 || text[i + 1] >= 0x90) || b >= 0xe4 && b <= 0xe9 || b == 0xef && (text[i + 1] >= 0xa4 && text[i + 1] <= 0xab || text[i + 1] == 0xbc || text[i + 1] == 0xbd) { n += 1 }
+    }
+    n.to_f32() * lesser(px * 0.02, 0.32)
+}
+
+/// `Measure` by the window's own fonts: what is measured is what will be drawn. Colour emoji are drawn one by one
+/// (paint.blood), and are as wide as Chrome has them.
+@derive(Copy)
+pub struct HostMeasure { host: u64, faces: Faces }
+
+/// The measure of an open window, headless ones included.
+pub fn host_measure(sh: ui.WindowShell, faces: Faces) -> HostMeasure { HostMeasure { host: sh.host_handle(), faces } }
+
+/// The width of `text` as the toolkit has it, but in the weight that was asked for.
+priv fn HostMeasure.plain(m: HostMeasure, text: [u8], slot: u8, px: f32) -> f32 needs { ui.WindowHost } {
+    if text.len == 0 || !(px > 0.0) { return 0.0 }
+    let at = fnt_asked(px)
+    let w = ui.WindowHost.measure_text(m.host, text, at, slot.to_u64(), text[0..0])
+    if std.os.macos() {
+        let (next, part) = fnt_between(slot)
+        if part > 0.0 { w += part * (ui.WindowHost.measure_text(m.host, text, at, next.to_u64(), text[0..0]) - w) }
+    }
+    w * px / at
+}
+
+/// The system's face on a Mac has every weight, and Chrome sets the one that is asked for. The toolkit has the steps Apple names, which
+/// lie at 274, 510 and 590 where CSS has 300, 500 and 600: the face on the other side of what was asked, and how much of the way
+/// to it that is. A line then breaks where it does in Chrome; what is drawn is within three thousandths of it.
+priv fn fnt_between(slot: u8) -> (u8, f32) {
+    match slot {
+        ui.FACE_LIGHT => (0, 26.0 / 126.0)
+        ui.FACE_MEDIUM => (0, 10.0 / 110.0)
+        ui.FACE_SEMIBOLD => (ui.FACE_BOLD, 10.0 / 110.0)
+        _ => (0, 0.0)
+    }
+}
+
+impl Measure for HostMeasure {
+    fn width(m: HostMeasure, text: [u8], slot: u8, px: f32) -> f32 needs { ui.WindowHost } {
+        let high = false
+        for i in 0..text.len { if text[i] >= 0xe2 { high = true } }
+        if !high || !(px > 0.0) || !std.os.macos() { return m.plain(text, slot, px) }
+        let air = han_air(text, m.faces.family[slot.to_u64()].to_u16(), px)
+        let s: str = try { std.bytes.to_str_view(text)? } catch { std.Malformed { .. } => return m.plain(text, slot, px) + air }
+        if !has_emoji(s, 0, s.len()) { return m.plain(text, slot, px) + air }
+        let one = std.f32.round(fnt_emoji(px))
+        let sum: f32 = 0.0
+        let from: u64 = 0
+        let i: u64 = 0
+        while i < s.len() {
+            let next = std.num.min<u64>(std.text.next_grapheme(s, i), s.len())
+            if s.byte(i) != ' ' && has_emoji(s, i, next) {
+                // One the system has no picture of is set as the ones it is made of.
+                let n = greater(1.0, std.f32.round(m.plain(text[i..next], slot, px) / greater(one, 1.0)))
+                sum += m.plain(text[from..i], slot, px) + n * one
+                from = next
+            }
+            i = next
+        }
+        sum + m.plain(text[from..text.len], slot, px) + air
+    }
+
+    fn metrics(m: HostMeasure, slot: u8, px: f32) -> Metrics needs { ui.WindowHost } {
+        let out: [f32; 4] = [0.0; 4]
+        let at = fnt_asked(px)
+        if px > 0.0 { let _ = ui.WindowHost.font_metrics(m.host, at, slot.to_u64(), mut out) }
+        face_metrics(family_of(m.faces.family[slot.to_u64()].to_u16()), px, out[0] * px / at, out[1] * px / at, out[2] * px / at)
+    }
+}
+
+/// `Measure` for type that will be drawn `k` times as large, as on paper. The system's face is spaced wider the smaller it
+/// is set, so its text at 12 px is not four fifths of its text at 15, and a line measured so would not go into
+/// its place.
+@derive(Copy)
+pub struct Scaled<M> { m: M, k: f32 }
+
+impl<M: Measure> Measure for Scaled<M> {
+    fn width(s: Scaled<M>, text: [u8], slot: u8, px: f32) -> f32 { Measure.width(s.m, text, slot, px * s.k) / s.k }
+
+    fn metrics(s: Scaled<M>, slot: u8, px: f32) -> Metrics { Measure.metrics(s.m, slot, px) }
+}
+
+/// `Measure` without a window: every character by a few widths of Arial's. For checks that must not
+/// depend on the machine's fonts.
+@derive(Copy)
+pub struct TableMeasure { em: f32 = 1.0 }
+
+impl Measure for TableMeasure {
+    fn width(m: TableMeasure, text: [u8], _slot: u8, px: f32) -> f32 {
+        let units: f32 = 0.0
+        for i in 0..text.len {
+            let b = text[i]
+            if (b & 192) == 128 { continue }
+            units += if b == ' ' || b == 'i' || b == 'l' || b == 'j' || b == '.' || b == ',' || b == 't' || b == 'f' || b == 'I' { 0.278 }
+                else if b == 'm' || b == 'M' || b == 'W' || b == 'w' { 0.83 }
+                else if (b >= 'A' && b <= 'Z') || b >= 128 { 0.7 }
+                else { 0.556 }
+        }
+        units * m.em * px
+    }
+
+    fn metrics(_m: TableMeasure, _slot: u8, px: f32) -> Metrics { face_metrics(FAMILY_ARIAL, px, 0.905 * px, 0.212 * px, 0.033 * px) }
+}

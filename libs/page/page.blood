@@ -1,0 +1,167 @@
+/// `page`: a message's HTML laid out the way Gmail shows it, as native content. No web view, no script,
+/// nothing fetched: a small layout engine for the HTML and CSS that mail really uses.
+///
+///     let src = page.read(html)                                    // once per message, off the frame
+///     let made = page.make(src, pane, faces, mut widths, measure)  // once per width and appearance
+///     page.draw(mut v, made.page, band, press)                     // in `App.draw`
+///
+/// Each step is plain data to plain data, and each can be asked for again alone:
+///
+///     bytes -> Dom -> Rules             `read`       html, css_parse, defaults, links
+///     Source + View -> Styles -> Tree   `plan`       cascade, boxes, table (grids), measure
+///     Tree + width -> Layout -> Page    `set`        layout (block, inline, table, flex, picture), display
+///     Page -> verdict, colours          sheet
+///
+/// `read` never depends on the pane. A `Tree` depends on the media width and on light or dark, not on the
+/// width it is laid out at, so dragging the pane only repeats `set`. `paper` stays what it is: plain text
+/// mail, and text for search, hooks and import.
+namespace page
+
+/// Reads a message's HTML. Never fails; whatever the input, the result keeps the bounds of model.blood.
+/// Pictures whose size the host already knows get it in `Source.images` (`px_w`, `px_h`) before
+/// `plan`, so that a picture with no stated size is given its own from the first frame.
+pub fn read(html: str) -> Source {
+    let dom = parse(html)
+    let rules = read_rules(dom)
+    let (links, images) = collect(mut dom, mut rules)
+    Source { dom: move dom, rules: move rules, links: move links, images: move images }
+}
+
+/// Styles, boxes and measured text for one view. Asks the fonts, so on Windows and Linux it stays on the
+/// window's thread.
+pub fn plan<M: Measure>(src: Source, view: View, faces: Faces, mut widths: Widths, m: M) -> Tree {
+    let st = cascade(src, view, faces)
+    let t = build_boxes(src, st)
+    lay_grids(mut t, src, st)
+    measure(mut t, faces, mut widths, m)
+    t
+}
+
+/// The page a tree makes `view.w` wide. Arithmetic only: no fonts, any thread.
+pub fn set(src: Source, t: Tree, view: View) -> Page { compose(src, t, lay_out(t, view.w), view) }
+
+/// The pane a message is shown in: its width, and the app's appearance and colours.
+@derive(Copy)
+pub struct Pane { w: f32, dark: bool = false, pal: paper.Palette }
+
+/// A message as it is shown, with what a new width needs: `tree` is as it was before it was made to fit.
+pub struct Made {
+    tree: Tree
+    page: Page
+    view: View
+}
+
+/// The width media queries are told in a pane `w` wide: a desktop window's, as in Gmail, unless the pane is
+/// as narrow as a phone.
+pub fn media_width(w: f32) -> f32 { if w >= 480.0 { 1280.0 } else { w } }
+
+/// A message for a pane `view0.w` wide, before it is made to fit: as on a desktop, or by its narrow layout when that is
+/// much too wide and the narrow one is less so.
+priv fn pag_open<M: Measure>(src: Source, view0: View, faces: Faces, mut widths: Widths, m: M) -> (Tree, Page, View) {
+    let view = view0
+    let tree = plan(src, view, faces, mut widths, m)
+    let p = set(src, tree, view)
+    if p.reach * FIT_NEAR > view.w && view.media_w > view.w {
+        view.media_w = view.w
+        let narrow = plan(src, view, faces, mut widths, m)
+        let q = set(src, narrow, view)
+        if q.reach < p.reach {
+            tree = move narrow
+            p = move q
+        } else { view = view0 }
+    }
+    (move tree, move p, view)
+}
+
+/// Whose colours a message is shown in, asked of its page on a desktop, 720 wide, so that no pane changes the
+/// answer. `p` is its light page for `view`, as `pag_open` made it.
+priv fn pag_judge<M: Measure>(src: Source, tree: Tree, p: Page, view: View, faces: Faces, mut widths: Widths, m: M) -> Tone {
+    let desk = View { w: 720.0, media_w: 1280.0 }
+    if view.media_w == desk.media_w { return if view.w == desk.w { judge(tree, p) } else { judge(tree, set(src, tree, desk)) } }
+    let wide = plan(src, desk, faces, mut widths, m)
+    judge(wide, set(src, wide, desk))
+}
+
+/// Whether a sender's dark page reads well (`reads_dark`), asked of the same page as `pag_judge`. `p` is the page for
+/// `view`.
+priv fn pag_reads<M: Measure>(src: Source, tree: Tree, p: Page, view: View, faces: Faces, mut widths: Widths, m: M) -> bool {
+    let desk = View { w: 720.0, media_w: 1280.0, ..view }
+    if view.media_w == desk.media_w { return if view.w == desk.w { reads_dark(p) } else { reads_dark(set(src, tree, desk)) } }
+    reads_dark(set(src, plan(src, desk, faces, mut widths, m), desk))
+}
+
+/// A message as the pane should show it: laid out to fit, judged (sheet.blood), and in the app's colours and
+/// type when it has none of its own. In a dark app a sender's dark styles are tried first; when they do not
+/// read well, or there are none, the light page is judged, and `LightOnly` tells the host to turn the pane
+/// light.
+pub fn make<M: Measure>(src: Source, pane: Pane, faces: Faces, mut widths: Widths, m: M) -> Made {
+    let light = View { w: pane.w, media_w: media_width(pane.w) }
+    if pane.dark && src.rules.filtered.dark_rules > 0 {
+        let night = View { dark: true, gmail: false, canvas: pane.pal.page, ink: pane.pal.text, link: pane.pal.link, ..light }
+        let (tree, p, view) = pag_open(src, night, faces, mut widths, m)
+        if pag_reads(src, tree, p, view, faces, mut widths, m) {
+            let page = pag_true(src, tree, view, move p, false, faces, mut widths, m)
+            settle(mut page, .SenderDark, pane.pal)
+            return Made { tree: move tree, page: move page, view }
+        }
+    }
+    let (tree, p, view) = pag_open(src, light, faces, mut widths, m)
+    let tone = pag_judge(src, tree, p, view, faces, mut widths, m)
+    if tone is .Adaptive {
+        // Before it is made to fit: that depends on its type.
+        read_in(mut tree, src.rules.stacks, faces)
+        measure(mut tree, faces, mut widths, m)
+        p = set(src, tree, view)
+    }
+    let page = pag_true(src, tree, view, move p, tone is .Adaptive, faces, mut widths, m)
+    if tone is .Adaptive { adapt(mut page, pane.pal, pane.dark) } else { settle(mut page, if pane.dark { tone } else { .LightOnly }, pane.pal) }
+    Made { tree: move tree, page: move page, view }
+}
+
+/// Times a page is looked over for what is too wide; the last time it is made smaller as a whole. That is all that is
+/// done for one of more boxes than `PAG_LARGE`, many times what the largest real mail has.
+priv const PAG_ROUNDS: u64 = 4
+priv const PAG_LARGE: u64 = 30000
+
+/// `p`, the page of `tree` for `view`, made to fit (fit.blood), and the tree that was made for that; `None` when it fits
+/// as it is. `plain` says nobody designed it. What was held back by something else that was too wide is only seen once that
+/// is narrower, so it is looked over again.
+priv fn pag_fit(src: Source, tree: Tree, view: View, move p: Page, plain: bool) -> (Page, Option<Tree>) {
+    let made: Option<Tree> = .None
+    for i in (if tree.boxes.len() > PAG_LARGE { PAG_ROUNDS } else { 1 })..PAG_ROUNDS + 1 {
+        let next = if made is .Some(t) { fit(src, t, view.w, plain, i == PAG_ROUNDS) } else { fit(src, tree, view.w, plain, i == PAG_ROUNDS) }
+        if next is .None { break }
+        made = move next
+        if made is .Some(t) { p = set(src, t, view) }
+    }
+    (move p, move made)
+}
+
+/// The same, set once more by the widths type in the system's face has when it was made smaller: that face is spaced
+/// wider the smaller it is, so its text at 12 px is not four fifths of its text at 15.
+priv fn pag_true<M: Measure>(src: Source, tree: Tree, view: View, move p: Page, plain: bool, faces: Faces, mut widths: Widths, m: M) -> Page {
+    let (q, made) = pag_fit(src, tree, view, move p, plain)
+    let .Some(t) = move made else { return q }
+    let smaller = false
+    for b in 0..t.boxes.len() { if (t.boxes[b].kind is .Text) && family_of(t.style(b).family) == FAMILY_SYSTEM && t.style(b).size != tree.style(b).size { smaller = true } }
+    if !smaller { return q }
+    t.cuts.clear()
+    measure(mut t, faces, mut widths, m)
+    let again = set(src, t, view)
+    let (r, _) = pag_fit(src, t, view, move again, plain)
+    r
+}
+
+/// `made` again at another width, without reading or measuring anything: what a drag of the pane calls.
+/// False when the new width changes what the media queries say: `make` it anew then.
+pub fn reset(src: Source, mut made: Made, pane: Pane) -> bool {
+    if made.view.media_w != media_width(pane.w) { return false }
+    let sheet = made.page.sheet
+    made.view.w = pane.w
+    let p = set(src, made.tree, made.view)
+    if p.reach * FIT_NEAR > pane.w && made.view.media_w > pane.w { return false }
+    let (q, _) = pag_fit(src, made.tree, made.view, move p, sheet.tone is .Adaptive)
+    made.page = move q
+    if sheet.tone is .Adaptive { adapt(mut made.page, pane.pal, pane.dark) } else { settle(mut made.page, sheet.tone, pane.pal) }
+    true
+}

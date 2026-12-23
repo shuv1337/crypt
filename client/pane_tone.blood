@@ -1,0 +1,396 @@
+/// The reading pane's own light and dark (docs/style.md, Conversation). In a dark app a message its
+/// sender made for a light page, and for nothing else (`page.Tone.LightOnly`), turns the whole pane to
+/// the app's light look: everything `draw_reader` declares, and the ground under it. The list, the
+/// sidebar, the band, the menus and every sheet stay dark.
+///
+/// In a light app the pane is light as it is, but not the white of a page: a designed page would lie on it as
+/// a faint sheet. So the pane is that white for a conversation with one, and its own again for plain mail
+/// (`PaneTone.white`). That is all that changes, by 3 parts in 255 and together with the words on it, so
+/// it is not eased; the rest of this is the dark app's.
+///
+/// The pane has one tone, never one for each message. Any unfolded message that needs light turns it,
+/// and it stays light until that conversation is left, so folding one never flips it. Mail that reads
+/// in either takes the tone the pane has.
+///
+/// Stepping through mail never makes it flicker: the pane turns light only once a conversation has
+/// been on screen for a moment (its header shows meanwhile, its text waits unseen in its place), stays
+/// light from one to the next, and goes back only after resting on one that doesn't need it, or when
+/// the reader is left. One known to need light, because it was read before, has no such moment.
+///
+/// The ease is the client's own, by its clock, since the toolkit eases a fill but not the ink of words.
+/// Where the pane shows something new, in a conversation known to need light and wherever the reader was
+/// left for, that is in its own look from the start, under what is left of the old ground (`tone_veil`).
+/// Where what is on screen stays, each frame declares it in the colours between the two looks
+/// (`Shell.reader_look`), and a message's text goes into the ground and comes back in the other look
+/// (`tone_cover`). Nothing takes another place. Where motion is reduced the pane just has its new look.
+namespace crypt
+
+/// From one look to the other, in milliseconds.
+const TONE_MS: u64 = 220
+/// How long a conversation has been on screen before the pane turns light for it, and how long one
+/// that doesn't need light has before it goes back.
+const TONE_HOLD_MS: u64 = 120
+const TONE_REST_MS: u64 = 600
+/// Conversations it is remembered of whether they need light.
+const TONE_SEEN: u64 = 512
+
+@derive(Copy)
+struct ToneSeen { key: u64, light: bool }
+
+pub struct PaneTone {
+    /// The pane is light, or is on its way there; only ever in a dark app (`night`).
+    light: bool = false
+    night: bool = false
+    /// When the ease under way began, 0 at rest, and how far to light the pane was then.
+    from_ms: u64 = 0
+    from: f32 = 0.0
+    /// It eases as a veil of the old ground over something new, rather than what is there changing.
+    over: bool = false
+    /// The opening it was last asked about and when that was; whether it was already known to need
+    /// light then; and whether the one before it had been on screen for less than the hold.
+    epoch: u64 = 0
+    opened_ms: u64 = 0
+    known: bool = false
+    swift: bool = false
+    /// This conversation needs light, and keeps the pane so until it is left.
+    lit: bool = false
+    /// The reader was on screen when it was last asked: one that comes back is something new in its pane.
+    here: bool = false
+    /// Since when the pane rests on one that doesn't, 0 while it isn't known; and when the pane next
+    /// turns if nothing changes, 0 for never.
+    rest_ms: u64 = 0
+    due_ms: u64 = 0
+    /// A capture's: the pane never waits to turn, so the frame it takes is the one it comes to rest in.
+    prompt: bool = false
+    /// Where the pane stood when it was last on screen: what is left of it once it isn't.
+    at: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    split: bool = false
+    seen: Vec<ToneSeen> = []
+    /// In a light app: the pane has a page's white, and the opening that one was last seen in.
+    white: bool = false
+    white_for: u64 = 0
+}
+
+/// Whether the ease is under way: every frame is then declared anew.
+pub fn tone_moves(s: Shell) -> bool { s.tone.from_ms != 0 }
+
+/// Whether the reader is in another look than the app's.
+pub fn tone_own(s: Shell) -> bool { s.tone.white || (s.prefs.dark && (s.tone.light || (tone_moves(s) && !s.tone.over))) }
+
+/// How long the host may wait for an event before the pane has to be asked again.
+pub fn tone_wait(s: Shell, most: u64) -> u64 {
+    if s.tone.due_ms == 0 { return most }
+    if s.clock.now_ms >= s.tone.due_ms { return 1 }
+    std.num.min<u64>(most, s.tone.due_ms - s.clock.now_ms)
+}
+
+/// The appearance plain mail and the app's own colours are read in: the pane's, not the window's. What
+/// stays on screen changes in the middle of the ease, where it can't be seen.
+pub fn tone_dark(s: Shell) -> bool {
+    if !s.prefs.dark { return false }
+    if s.tone.from_ms == 0 || s.tone.over { !s.tone.light } else { tone_way(s) < 0.5 }
+}
+
+/// How far the pane is from its dark look, 0, to its light one, 1: even in time.
+fn tone_way(s: Shell) -> f32 {
+    let end: f32 = if s.tone.light { 1.0 } else { 0.0 }
+    if s.tone.from_ms == 0 || s.clock.now_ms < s.tone.from_ms { return if s.tone.from_ms == 0 { end } else { s.tone.from } }
+    let gone = (s.clock.now_ms - s.tone.from_ms).to_f32() / TONE_MS.to_f32()
+    if s.tone.light { std.num.min<f32>(1.0, s.tone.from + gone) } else { ui.nonneg_f32(s.tone.from - gone) }
+}
+
+fn tone_eased(x: f32) -> f32 { x * x * (3.0 - 2.0 * x) }
+
+/// How far the ground is on that way. What is there changes gently at both ends; something new is there at
+/// once, so the veil over it starts to go at once and only its end is gentle.
+fn tone_ground(s: Shell) -> f32 {
+    let x = tone_way(s)
+    if s.tone.from_ms == 0 || !s.tone.over { tone_eased(x) } else if s.tone.light { 1.0 - (1.0 - x) * (1.0 - x) } else { x * x }
+}
+
+/// Where on its way an ease has the ground `g` far: an ease that takes over from another starts there.
+fn tone_from(g: f32, light: bool, over: bool) -> f32 {
+    if over { return if light { 1.0 - std.f32.sqrt(1.0 - g) } else { std.f32.sqrt(g) } }
+    let lo: f32 = 0.0
+    let hi: f32 = 1.0
+    for _i in 0..16u64 {
+        let mid = (lo + hi) / 2.0
+        if tone_eased(mid) < g { lo = mid } else { hi = mid }
+    }
+    if g <= 0.0 { 0.0 } else if g >= 1.0 { 1.0 } else { (lo + hi) / 2.0 }
+}
+
+/// The ink's way: words cross from light to dark in the middle of the ground's ease, faster than it,
+/// so they are never long the grey of what they stand on.
+fn tone_ink(x: f32) -> f32 { tone_eased(ui.clamp01((x - 0.5) * 1.7 + 0.5)) }
+
+/// What lies over a message's text while the pane eases, none at rest. The old look's ground is over it
+/// as thinly as makes the new one's the colour the ease has reached, so a white page never shows an edge
+/// against the pane. One that needs the light pane (`lit`) comes with it so; any other goes into the
+/// ground by the middle of the ease, in the look it had, and comes out of it in the other.
+pub fn tone_cover(s: Shell, lit: bool) -> Option<ui.Color> {
+    if s.tone.from_ms == 0 || s.tone.over || !s.prefs.dark { return .None }
+    let x = tone_way(s)
+    let first = tone_film(s, lit || x >= 0.5)
+    if lit { return .Some(first) }
+    let ink = tone_ink(x)
+    let b = 1.0 - std.f32.abs(2.0 * ink - 1.0)
+    let ground = s.reader_look().tray
+    // The two films as one.
+    let under = (1.0 - b) * first.a
+    let a = b + under
+    if a <= 0.0 { return .None }
+    .Some(ui.Color { r: (ground.r * b + first.r * under) / a, g: (ground.g * b + first.g * under) / a, b: (ground.b * b + first.b * under) / a, a })
+}
+
+/// The ground a message stands on under that film: all of the light look's, or of the dark one's.
+pub fn tone_base(s: Shell, lit: bool) -> ui.Color { if lit || tone_way(s) >= 0.5 { tone_day(s).tray } else { s.look().tray } }
+
+/// The ground of the dark look over a light page, or of the light one over a dark page, as thin as it takes
+/// for the ground under it to be the colour the ease has reached.
+fn tone_film(s: Shell, dark: bool) -> ui.Color {
+    let night = s.look().tray
+    let day = tone_day(s).tray
+    let mid = tone_mix(night, day, tone_ground(s))
+    let to = if day.g > night.g { ui.clamp01((mid.g - night.g) / (day.g - night.g)) } else { tone_ground(s) }
+    if dark { ui.Color { a: 1.0 - to, ..night } } else { ui.Color { a: to, ..day } }
+}
+
+/// Whether a message that needs light waits unseen in its place: the pane is dark and hasn't turned.
+pub fn tone_holds(s: Shell) -> bool { s.prefs.dark && !s.tone.light && !tone_moves(s) }
+
+// ---- The look ----
+
+/// The light look the pane turns to: the app's own, on the white a light page is made for.
+fn tone_day(s: Shell) -> Look { Look { tray: rgb(0xffffff), tray_edge: rgb(0xffffff), ..look_of(s.prefs.theme, s.prefs.accent, false) } }
+
+/// The look of everything the reader declares: `let k = s.reader_look()` where it draws.
+pub fn Shell.reader_look(s: Shell) -> Look {
+    let night = s.look()
+    if !s.prefs.dark { return if s.tone.white { Look { tray: rgb(0xffffff), ..night } } else { night } }
+    let x = if s.tone.from_ms != 0 && s.tone.over { if s.tone.light { 1.0 } else { 0.0 } } else { tone_way(s) }
+    if x <= 0.0 { return night }
+    if x >= 1.0 { return tone_day(s) }
+    tone_between(night, tone_day(s), tone_eased(x), tone_ink(x))
+}
+
+/// Between two looks: the grounds and edges `t` of the way, the inks `i` of it.
+fn tone_between(a: Look, b: Look, t: f32, i: f32) -> Look {
+    Look {
+        dark: t < 0.5
+        canvas: tone_mix(a.canvas, b.canvas, t), tray: tone_mix(a.tray, b.tray, t), tray_edge: tone_mix(a.tray_edge, b.tray_edge, t)
+        float: tone_mix(a.float, b.float, t), float_edge: tone_mix(a.float_edge, b.float_edge, t)
+        sheet: tone_mix(a.sheet, b.sheet, t), sheet_edge: tone_mix(a.sheet_edge, b.sheet_edge, t)
+        scrim: tone_mix(a.scrim, b.scrim, t)
+        well_canvas: tone_mix(a.well_canvas, b.well_canvas, t), well_tray: tone_mix(a.well_tray, b.well_tray, t)
+        well_sheet: tone_mix(a.well_sheet, b.well_sheet, t), well_edge: tone_mix(a.well_edge, b.well_edge, t)
+        key: tone_mix(a.key, b.key, t), key_edge: tone_mix(a.key_edge, b.key_edge, t)
+        key_hover: tone_mix(a.key_hover, b.key_hover, t), key_press: tone_mix(a.key_press, b.key_press, t)
+        primary: tone_mix(a.primary, b.primary, t), on_primary: tone_mix(a.on_primary, b.on_primary, i)
+        lift: tone_mix(a.lift, b.lift, t), reading: tone_mix(a.reading, b.reading, t), sheet_lift: tone_mix(a.sheet_lift, b.sheet_lift, t)
+        picked: tone_mix(a.picked, b.picked, t), hair: tone_mix(a.hair, b.hair, t)
+        text: tone_mix(a.text, b.text, i), body: tone_mix(a.body, b.body, i), muted: tone_mix(a.muted, b.muted, i), faint: tone_mix(a.faint, b.faint, i)
+        accent: tone_mix(a.accent, b.accent, i), warn: tone_mix(a.warn, b.warn, i), bad: tone_mix(a.bad, b.bad, i)
+    }
+}
+
+/// A colour `t` of the way from `a` to `b` as the eye has it: the renderer's own colours are linear light,
+/// and half of that is nearly white.
+fn tone_mix(a: ui.Color, b: ui.Color, t: f32) -> ui.Color {
+    ui.Color { r: tone_part(a.r, b.r, t), g: tone_part(a.g, b.g, t), b: tone_part(a.b, b.b, t), a: a.a + (b.a - a.a) * t }
+}
+
+fn tone_part(a: f32, b: f32, t: f32) -> f32 {
+    if a == b { return a }
+    let from = tone_srgb(a)
+    rs_linear(from + (tone_srgb(b) - from) * t)
+}
+
+fn tone_srgb(v: f32) -> f32 { if v <= 0.0031308 { v * 12.92 } else { 1.055 * std.f32.pow(v, 1.0 / 2.4) - 0.055 } }
+
+// ---- When it turns ----
+
+/// Whether the reader itself is on screen: nothing has taken its pane.
+fn tone_here(s: Shell) -> bool { s.reader.open && !s.draft.open && !reader_preview_up(s) }
+
+/// Whether an unfolded message needs the light pane, or a page's white in a light app. None while one of them
+/// isn't here or laid out yet.
+fn tone_needs(s: Shell) -> Option<bool> {
+    if s.reader.messages.len() == 0 { return if s.reader.loading { .None } else { .Some(false) } }
+    let all = true
+    for msg in s.reader.messages {
+        if !msg.open { continue }
+        if msg.state == TextState.Fetching { all = false }
+        if msg.state != TextState.Here { continue }
+        if msg.page is .Some(p) {
+            if p.laid && (if s.prefs.dark { mp_lit(p) } else { mp_designed(p) }) { return .Some(true) }
+            if !p.laid || (s.prefs.dark && p.night is .None) { all = false }
+        }
+    }
+    if all { .Some(false) } else { .None }
+}
+
+fn tone_key(key: Key) -> u64 { std.hash.mix64(key.account.hash() ^ std.hash.mix64(key.id.hash())) }
+
+/// Remembers whether a conversation needs light, for the next time it is opened.
+fn tone_note(mut t: PaneTone, key: u64, light: bool) {
+    for i in 0..t.seen.len() {
+        if t.seen[i].key == key { t.seen[i].light = light; return }
+    }
+    if t.seen.len() >= TONE_SEEN { t.seen.truncate(0) }
+    t.seen.push(ToneSeen { key, light })
+}
+
+fn tone_recalled(t: PaneTone, key: u64) -> bool {
+    for one in t.seen { if one.key == key { return one.light } }
+    false
+}
+
+/// Turns the pane, from wherever the ease under way has it: `over` something new, or as it is.
+/// `still` turns it at once.
+fn tone_go(mut s: Shell, light: bool, over: bool, still: bool) {
+    let at = tone_ground(s)
+    s.tone.over = over
+    s.tone.light = light
+    s.tone.from = tone_from(at, light, over)
+    s.tone.from_ms = if still { 0 } else { s.clock.now_ms }
+    s.tone.due_ms = 0
+}
+
+/// Whether the pane of a light app is a page's white: for a conversation with a designed page until it is
+/// left, and between two conversations as it was, until the next one's messages are here.
+fn tone_white(mut s: Shell) -> bool {
+    if !tone_here(s) { return false }
+    let needs = tone_needs(s)
+    if needs is .Some(true) { s.tone.white_for = s.reader.epoch }
+    s.tone.white_for == s.reader.epoch || (needs is .None && s.tone.white)
+}
+
+/// Asks what the pane should be and turns it. Called before every frame, once the unfolded messages'
+/// pages are laid out (shell.blood `prepare`), and again whenever `tone_wait` runs out. True when it
+/// turned or came to rest.
+pub fn tone_turn(mut s: Shell, still: bool) -> bool {
+    if !s.prefs.dark {
+        let white = tone_white(mut s)
+        if !s.tone.night && s.tone.white == white { return false }
+        s.tone.white = white
+        s.tone.night = false
+        s.tone.light = false
+        s.tone.lit = false
+        s.tone.from_ms = 0
+        s.tone.due_ms = 0
+        page_unveil(mut s)
+        return true
+    }
+    s.tone.white = false
+    let now = s.clock.now_ms
+    // The system's clock may be set back: nothing then waits for the hour it left.
+    s.tone.from_ms = std.num.min<u64>(s.tone.from_ms, now)
+    s.tone.opened_ms = std.num.min<u64>(s.tone.opened_ms, now)
+    s.tone.rest_ms = std.num.min<u64>(s.tone.rest_ms, now)
+    let changed = false
+    let end: f32 = if s.tone.light { 1.0 } else { 0.0 }
+    if s.tone.from_ms != 0 && (still || tone_way(s) == end) {
+        s.tone.from_ms = 0
+        changed = true
+    }
+    s.tone.due_ms = 0
+    // The app itself just turned dark: the pane is what it has to be with it, at once.
+    let woke = !s.tone.night
+    s.tone.night = true
+    let back = !s.tone.here
+    s.tone.here = tone_here(s)
+    if !s.tone.here {
+        if !s.tone.light { return changed }
+        tone_go(mut s, false, true, still)
+        return true
+    }
+    let m = metrics(s)
+    s.tone.at = m.reader
+    s.tone.split = m.split
+    let key = tone_key(s.reader.key)
+    let fresh = back
+    if s.reader.epoch != s.tone.epoch {
+        s.tone.swift = s.tone.opened_ms != 0 && now < s.tone.opened_ms + TONE_HOLD_MS
+        s.tone.epoch = s.reader.epoch
+        s.tone.opened_ms = now
+        s.tone.known = tone_recalled(s.tone, key)
+        s.tone.lit = false
+        s.tone.rest_ms = 0
+        fresh = true
+    }
+    let needs = tone_needs(s)
+    if needs is .Some(light) {
+        if light { s.tone.lit = true }
+        tone_note(mut s.tone, key, s.tone.lit)
+    }
+    if s.tone.lit || (s.tone.known && needs is .None) {
+        s.tone.rest_ms = 0
+        if s.tone.light { return changed }
+        let from = if woke || s.tone.prompt || (s.tone.known && !s.tone.swift) { 0 } else { s.tone.opened_ms + TONE_HOLD_MS }
+        if now < from {
+            s.tone.due_ms = from
+            return changed
+        }
+        tone_go(mut s, true, fresh, still || woke)
+        return true
+    }
+    if needs is .None || !s.tone.light { return changed }
+    if s.tone.rest_ms == 0 { s.tone.rest_ms = now }
+    let from = if s.tone.prompt { 0 } else { s.tone.rest_ms + TONE_REST_MS }
+    if now < from {
+        s.tone.due_ms = from
+        return changed
+    }
+    tone_go(mut s, false, false, still)
+    true
+}
+
+/// Whether the control with the keys is one of the light pane's: what the toolkit draws itself round it
+/// (a field's selection, the keys' ring) is then the light look's (shell.blood `prepare`).
+pub fn tone_has_keys(s: Shell, w: ui.slab.Window<Act>) -> bool {
+    if !s.tone.light || !tone_here(s) || w.eph.focus.is_none() { return false }
+    let .Some(pane) = w.slab.v.decl.find(rd_opening_id(s, metrics(s))) else { return false }
+    let .Some(at) = w.slab.v.decl.find(w.eph.focus) else { return false }
+    at > pane && at < w.slab.v.decl.end[pane.to_u64()]
+}
+
+// ---- The ground ----
+
+/// The look the tray itself has: the reader's while a conversation covers it, else the app's.
+pub fn tone_tray(s: Shell, m: Metrics, k: Look) -> Look { if !m.split && tone_here(s) { s.reader_look() } else { k } }
+
+/// The tray's edge again over a light app's white pane, which reaches to the tray's sides and scrolls a page's
+/// ground under them. In a dark app the light pane has none.
+pub fn tone_edge(s: Shell, m: Metrics, k: Look, mut v: ui.slab.View<Act>) {
+    if !s.tone.white { return }
+    let edge = v.stack("edge", .Fill, .Fill)
+    v.decorative()
+    if s.prefs.layout == UiKind.Classic {
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, m.tray.w, 1.0), fill: k.hair })
+        if m.nav > 0.0 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 1.0, m.tray.h), fill: k.hair }) }
+    } else {
+        v.style(ui.slab.Style { border_w: 1.0, border_color: .Some(k.tray_edge), radius: if s.prefs.layout == UiKind.Mail { R_KEY } else { R_TRAY } })
+    }
+    v.end(move edge)
+}
+
+/// What is left of the old look over something new in the pane, or in its place (the list, a message being
+/// written, a file's look): its ground, going. It floats, so it is over words too, and nothing under it has
+/// to know of it.
+pub fn tone_veil(s: Shell, m: Metrics, mut v: ui.slab.View<Act>) {
+    if !tone_moves(s) || !s.tone.over || !s.prefs.dark { return }
+    let at = s.tone.at
+    let film = tone_film(s, s.tone.light)
+    if film.a <= 0.0 || at.w < 1.0 || at.h < 1.0 { return }
+    let pos = v.col("veil", .Fill, .Fill, 0.0)
+    v.decorative()
+    v.style(ui.slab.Style { overlay: true, blocks_input: false, fill_color: .Some(ui.Color.clear()) })
+    v.pad(insets(at.x, at.y, ui.nonneg_f32(m.width - at.x - at.w), ui.nonneg_f32(m.height - at.y - at.h)))
+    let ground = v.stack("ground", .Fill, .Fill)
+    let r: f32 = match s.prefs.layout { .Classic => 0.0, .Mail => R_KEY, .Zen => R_TRAY }
+    let left: f32 = if s.tone.split { 0.0 } else { r }
+    v.style(ui.slab.Style { fill_color: .Some(film), radii: .Some(ui.CornerRadii.new(left, r, r, left)) })
+    v.end(move ground)
+    v.end(move pos)
+}

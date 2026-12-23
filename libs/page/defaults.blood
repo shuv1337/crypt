@@ -1,0 +1,354 @@
+/// What a browser gives an element before the sender says anything: its own style sheet, and the
+/// attributes that style (`width`, `bgcolor`, `cellpadding`...), which rank between that sheet and the
+/// sender's rules.
+namespace page
+
+/// The browser's sheet, as Chrome's for a standards page, for the elements that reach a `Dom`. It is
+/// read by the same parser as a sender's; `-page-link` is the reader's link colour.
+///
+/// Not here, because a sheet cannot say it: a table sets `BoxCenter` and its kin back to `Start`
+/// (cascade.blood), and an element whose only family is `monospace` is set at 13/16 of its size.
+pub const OWN_CSS: str = "
+html,body,div,p,h1,h2,h3,h4,h5,h6,ul,ol,dl,dt,dd,menu,dir,pre,listing,plaintext,xmp,blockquote,center,address,article,aside,
+section,header,footer,figure,figcaption,hgroup,search,hr{display:block}
+p,ul,ol,menu,dir,dl,pre,listing,plaintext,xmp{margin:1em 0}
+blockquote,figure{margin:1em 40px}
+dd{margin-left:40px}
+ul,ol,menu,dir{padding-left:40px}
+ul,menu,dir{list-style-type:disc}
+ol{list-style-type:decimal}
+ul ul,ul ol,ol ul,ol ol{margin:0}
+ul ul,ol ul{list-style-type:circle}
+ul ul ul,ul ol ul,ol ul ul,ol ol ul{list-style-type:square}
+li{display:list-item}
+h1{font-size:2em;margin:.67em 0}
+h2{font-size:1.5em;margin:.83em 0}
+h3{font-size:1.17em;margin:1em 0}
+h4{margin:1.33em 0}
+h5{font-size:.83em;margin:1.67em 0}
+h6{font-size:.67em;margin:2.33em 0}
+h1,h2,h3,h4,h5,h6,th{font-weight:bold}
+b,strong{font-weight:bolder}
+i,em,cite,var,dfn,address{font-style:italic}
+u,ins,a:link{text-decoration:underline}
+a:link{color:-page-link}
+s,strike,del{text-decoration:line-through}
+small,sub,sup{font-size:smaller}
+big{font-size:larger}
+sub{vertical-align:sub}
+sup{vertical-align:super}
+code,kbd,samp,tt,pre,listing,plaintext,xmp{font-family:monospace}
+pre,listing,plaintext,xmp{white-space:pre}
+nobr{white-space:nowrap}
+center{text-align:-webkit-center}
+mark{background-color:yellow;color:black}
+hr{color:gray;margin:.5em auto;border:1px inset;overflow:hidden}
+table{display:table;border-collapse:separate;border-spacing:2px;box-sizing:border-box;text-indent:0}
+caption{display:table-caption;text-align:-webkit-center}
+colgroup{display:table-column-group}
+col{display:table-column}
+thead{display:table-header-group;vertical-align:middle}
+tbody{display:table-row-group;vertical-align:middle}
+tfoot{display:table-footer-group;vertical-align:middle}
+tr{display:table-row;vertical-align:inherit}
+td,th{display:table-cell;vertical-align:inherit;padding:1px}
+th{text-align:center}
+button{display:inline-block;padding:1px 6px;border:2px outset #767676;background-color:#efefef;color:black;font:13.333px Arial;text-align:center}
+"
+
+priv fn def_px(mut r: Rules, p: Prop, px: f32) {
+    let at = r.add_dim(Dim { px })
+    r.say(p, false, Value.Size { at })
+}
+
+priv fn def_word(mut r: Rules, p: Prop, w: Word) { r.say(p, false, Value.Word { w }) }
+
+/// An HTML dimension: a number, and whether a `%` follows it. Anything after that is ignored, and text
+/// that does not start with a digit is none.
+priv fn def_size(s: str) -> Option<Dim> {
+    let i: u64 = 0
+    while i < s.len() && paper.is_space(s.byte(i)) { i += 1 }
+    if i < s.len() && s.byte(i) == '+' { i += 1 }
+    let v: f32 = 0.0
+    let any = false
+    while i < s.len() && paper.is_digit(s.byte(i)) {
+        if v < 1000000.0 { v = v * 10.0 + (s.byte(i) - '0').to_f32() }
+        any = true
+        i += 1
+    }
+    if !any { return .None }
+    if i < s.len() && s.byte(i) == '.' {
+        i += 1
+        let part: f32 = 0.1
+        while i < s.len() && paper.is_digit(s.byte(i)) {
+            v += (s.byte(i) - '0').to_f32() * part
+            part *= 0.1
+            i += 1
+        }
+    }
+    .Some(if i < s.len() && s.byte(i) == '%' { Dim { pct: v } } else { Dim { px: v } })
+}
+
+/// A whole number attribute (`colspan`, `start`), `None` when it does not start with one.
+pub fn whole(s: str) -> Option<i32> {
+    let i: u64 = 0
+    while i < s.len() && paper.is_space(s.byte(i)) { i += 1 }
+    let minus = i < s.len() && s.byte(i) == '-'
+    if minus || (i < s.len() && s.byte(i) == '+') { i += 1 }
+    let v: i32 = 0
+    let any = false
+    while i < s.len() && paper.is_digit(s.byte(i)) {
+        if v < 100000000 { v = v * 10 + (s.byte(i) - '0').to_i32() }
+        any = true
+        i += 1
+    }
+    if !any { .None } else if minus { .Some(0 - v) } else { .Some(v) }
+}
+
+priv fn def_length(mut r: Rules, p: Prop, s: str, zero: bool) {
+    let .Some(d) = def_size(s) else { return }
+    if !zero && d.px == 0.0 && d.pct == 0.0 { return }
+    let at = r.add_dim(d)
+    r.say(p, false, Value.Size { at })
+}
+
+priv fn def_colour(mut r: Rules, p: Prop, s: str) {
+    if attribute_colour(s) is .Some(c) { r.say(p, false, Value.Color { c }) }
+}
+
+/// `align` on a block or a cell: it sets lines and places blocks.
+priv fn def_align(mut r: Rules, v: str) {
+    match v {
+        "left" => def_word(mut r, .TextAlign, .BoxLeft)
+        "center" | "middle" => def_word(mut r, .TextAlign, .BoxCenter)
+        "right" => def_word(mut r, .TextAlign, .BoxRight)
+        "justify" => def_word(mut r, .TextAlign, .Justify)
+        _ => ()
+    }
+}
+
+/// `align` on a picture: a side to float to, or a place on its line. Its words are not those of CSS: "middle" has its
+/// middle on the line's baseline, "bottom" its lower edge.
+priv fn def_picture(mut r: Rules, v: str) {
+    match v {
+        "left" | "right" => {
+            def_word(mut r, .Float, if v == "left" { .Left } else { .Right })
+            // For one that a style then keeps from floating, as many a template does.
+            def_word(mut r, .VerticalAlign, .Top)
+        }
+        "top" => def_word(mut r, .VerticalAlign, .Top)
+        "middle" | "center" => def_word(mut r, .VerticalAlign, .Center)
+        "absmiddle" | "abscenter" => def_word(mut r, .VerticalAlign, .Middle)
+        "absbottom" => def_word(mut r, .VerticalAlign, .Bottom)
+        "bottom" | "baseline" => def_word(mut r, .VerticalAlign, .Baseline)
+        "texttop" => def_word(mut r, .VerticalAlign, .TextTop)
+        _ => ()
+    }
+}
+
+priv const DEF_MARGINS: [Prop; 4] = [Prop.MarginTop, Prop.MarginRight, Prop.MarginBottom, Prop.MarginLeft]
+priv const DEF_PADDINGS: [Prop; 4] = [Prop.PaddingTop, Prop.PaddingRight, Prop.PaddingBottom, Prop.PaddingLeft]
+priv const DEF_WIDTHS: [Prop; 4] = [Prop.BorderTopWidth, Prop.BorderRightWidth, Prop.BorderBottomWidth, Prop.BorderLeftWidth]
+priv const DEF_STYLES: [Prop; 4] = [Prop.BorderTopStyle, Prop.BorderRightStyle, Prop.BorderBottomStyle, Prop.BorderLeftStyle]
+priv const DEF_INKS: [Prop; 4] = [Prop.BorderTopColor, Prop.BorderRightColor, Prop.BorderBottomColor, Prop.BorderLeftColor]
+
+priv fn def_border(mut r: Rules, px: f32, w: Word) {
+    for i in 0..4u64 {
+        def_px(mut r, DEF_WIDTHS[i], px)
+        def_word(mut r, DEF_STYLES[i], w)
+        def_word(mut r, DEF_INKS[i], .Current)
+    }
+}
+
+/// `border="0"`: no border, whatever style a rule then gives it.
+priv fn def_borderless(mut r: Rules) {
+    let at = r.add_dim(Dim {})
+    for p in DEF_WIDTHS { r.say(p, false, Value.Size { at }) }
+}
+
+/// How thick `border` makes a table's own border: 1 for a value that is no number.
+priv fn def_rule(dom: Dom, table: Node) -> f32 {
+    let .Some(v) = dom.attr(table, .Border) else { return 0.0 }
+    let n = whole(dom.words(v)) ?? 1
+    if n < 0 { 0.0 } else { n.to_f32() }
+}
+
+priv fn def_background(mut r: Rules, s: str) {
+    let url = s.trim_view()
+    if url.len() == 0 { return }
+    let at = r.text.len().to_u32()
+    r.text.push(url)
+    r.grounds.push(Ground { url: Span { at, len: url.len().to_u32() } })
+    let g = (r.grounds.len() - 1).to_u32()
+    r.say(.BackgroundImage, false, Value.Ground { at: g })
+}
+
+/// Nodes and stretches of text looked through for what `dir="auto"` means.
+priv const DEF_LETTERS: u64 = 64
+
+/// Whether the first letter in node `at` that has a direction runs from right to left: `dir="auto"`, which phones put
+/// on the whole message. What has a `dir` of its own does not count.
+priv fn def_turned(dom: Dom, at: u64) -> bool {
+    let i = at + 1
+    let left = DEF_LETTERS
+    while i < dom.nodes[at].end.to_u64() && left > 0 {
+        let n = dom.nodes[i]
+        left -= 1
+        if n.tag is .Text {
+            let s = dom.words(n.text)
+            if first_way(s[0..std.text.floor_char_boundary(s, 256)]) is .Some(turned) { return turned }
+        }
+        i = if dom.attr(n, .Dir) is .Some(_) { n.end.to_u64() } else { i + 1 }
+    }
+    false
+}
+
+/// `at` is the index of `n`.
+priv fn def_node(dom: Dom, mut r: Rules, n: Node, at: u64) {
+    let t = n.tag
+    let cell = t is .Td | .Th
+    let table = t is .Table
+    let part = t.is_part()
+    if cell {
+        // What the table around it says of all its cells.
+        let up = n.parent
+        while up != NONE && !(dom.nodes[up.to_u64()].tag is .Table) { up = dom.nodes[up.to_u64()].parent }
+        if up != NONE {
+            let owner = dom.nodes[up.to_u64()]
+            if dom.attr(owner, .Cellpadding) is .Some(v) && dom.words(v).len() > 0 {
+                // A whole number of pixels, whatever follows it; what is no number is none ("o").
+                let px = whole(dom.words(v)) ?? 0
+                for p in DEF_PADDINGS { def_px(mut r, p, if px > 0 { px.to_f32() } else { 0.0 }) }
+            }
+            if def_rule(dom, owner) > 0.0 { def_border(mut r, 1.0, .Inset) }
+        }
+    }
+    let from = n.attrs.at.to_u64()
+    for i in from..from + n.attrs.n.to_u64() {
+        let a = dom.attrs[i]
+        let raw = dom.words(a.value)
+        match a.key {
+            .Width => if table || cell || (t is .Img | .Hr | .Col | .Colgroup | .Pre) { def_length(mut r, .Width, raw, t is .Img) }
+            .Height => if table || cell || (t is .Img | .Tr | .Thead | .Tbody | .Tfoot) { def_length(mut r, .Height, raw, t is .Img) }
+            .Align => {
+                let v = raw.trim_view().lower()
+                if t is .Img { def_picture(mut r, v) } else if table || (t is .Hr) {
+                    if table && v == "left" { def_word(mut r, .Float, .Left) }
+                    else if table && v == "right" { def_word(mut r, .Float, .Right) }
+                    else {
+                        if v == "center" || v == "right" { def_word(mut r, .MarginLeft, .Auto) }
+                        if v == "center" || v == "left" { def_word(mut r, .MarginRight, .Auto) }
+                        if v == "left" { def_px(mut r, .MarginLeft, 0.0) }
+                        if v == "right" { def_px(mut r, .MarginRight, 0.0) }
+                    }
+                } else if t.is_heading() {
+                    // On a heading it is `text-align` and no more.
+                    match v {
+                        "left" => def_word(mut r, .TextAlign, .Left)
+                        "center" => def_word(mut r, .TextAlign, .Center)
+                        "right" => def_word(mut r, .TextAlign, .Right)
+                        "justify" => def_word(mut r, .TextAlign, .Justify)
+                        _ => ()
+                    }
+                } else if part || (t is .Div | .P) { def_align(mut r, v) }
+            }
+            .Valign => if table || part || (t is .Img) {
+                // The word is CSS's own: "center" is none, and leaves what the row says.
+                match raw.trim_view().lower() {
+                    "top" => def_word(mut r, .VerticalAlign, .Top)
+                    "middle" => def_word(mut r, .VerticalAlign, .Middle)
+                    "bottom" => def_word(mut r, .VerticalAlign, .Bottom)
+                    "baseline" => def_word(mut r, .VerticalAlign, .Baseline)
+                    _ => ()
+                }
+            }
+            .Bgcolor => if table || part || (t is .Body) { def_colour(mut r, .BackgroundColor, raw) }
+            .Background => if table || part || (t is .Body) { def_background(mut r, raw) }
+            .Text => if t is .Body { def_colour(mut r, .Color, raw) }
+            .Color => if t is .Font { def_colour(mut r, .Color, raw) } else if t is .Hr {
+                for p in DEF_STYLES { def_word(mut r, p, .Solid) }
+                for p in DEF_INKS { def_colour(mut r, p, raw) }
+                def_colour(mut r, .BackgroundColor, raw)
+            }
+            .Face => if t is .Font && is_stack(raw) {
+                let at = r.add_stack(raw.trim())
+                r.say(.FontFamily, false, Value.Stack { at })
+            }
+            .Size => if t is .Font {
+                let v = raw.trim_view()
+                let k = whole(v) ?? 0
+                if v.starts_with("+") || v.starts_with("-") { k += 3 }
+                if v.len() > 0 && (k != 0 || v.starts_with("-")) {
+                    let step = if k < 1 { 1 } else if k > 7 { 7 } else { k }
+                    let px: f32 = match step { 1 => 10.0, 2 => 13.0, 3 => 16.0, 4 => 18.0, 5 => 24.0, 6 => 32.0, _ => 48.0 }
+                    def_px(mut r, .FontSize, px)
+                }
+            } else if t is .Hr {
+                // Its two lines are part of how thick it is.
+                let px = whole(raw) ?? 0
+                if px > 1 { def_px(mut r, .Height, px.to_f32() - 2.0) } else { def_px(mut r, .BorderBottomWidth, 0.0) }
+            }
+            .Border => if table {
+                let px = def_rule(dom, n)
+                if px > 0.0 { def_border(mut r, px, .Outset) } else { def_borderless(mut r) }
+            } else if t is .Img {
+                let px = whole(raw) ?? 0
+                if px > 0 { def_border(mut r, px.to_f32(), .Solid) } else { def_borderless(mut r) }
+            }
+            .Cellspacing => if table && def_size(raw) is .Some(d) {
+                def_px(mut r, .SpacingX, d.px)
+                def_px(mut r, .SpacingY, d.px)
+            }
+            .Nowrap => if cell { def_word(mut r, .WhiteSpace, .NoWrap) }
+            .Hspace => if t is .Img && def_size(raw) is .Some(d) {
+                def_px(mut r, .MarginLeft, d.px)
+                def_px(mut r, .MarginRight, d.px)
+            }
+            .Vspace => if t is .Img && def_size(raw) is .Some(d) {
+                def_px(mut r, .MarginTop, d.px)
+                def_px(mut r, .MarginBottom, d.px)
+            }
+            .Clear => if t is .Br {
+                match raw.trim_view().lower() {
+                    "left" => def_word(mut r, .Clear, .Left)
+                    "right" => def_word(mut r, .Clear, .Right)
+                    "all" | "both" => def_word(mut r, .Clear, .Both)
+                    _ => ()
+                }
+            }
+            .Dir => match raw.trim_view().lower() {
+                "rtl" => def_word(mut r, .Direction, .Rtl)
+                "ltr" => def_word(mut r, .Direction, .Ltr)
+                "auto" => def_word(mut r, .Direction, if def_turned(dom, at) { .Rtl } else { .Ltr })
+                _ => ()
+            }
+            .Type => if t is .Ul | .Ol | .Li {
+                match raw.trim() {
+                    "disc" => def_word(mut r, .ListStyleType, .Disc)
+                    "circle" => def_word(mut r, .ListStyleType, .Circle)
+                    "square" => def_word(mut r, .ListStyleType, .Square)
+                    "1" => def_word(mut r, .ListStyleType, .Decimal)
+                    "a" => def_word(mut r, .ListStyleType, .LowerAlpha)
+                    "A" => def_word(mut r, .ListStyleType, .UpperAlpha)
+                    "i" => def_word(mut r, .ListStyleType, .LowerRoman)
+                    "I" => def_word(mut r, .ListStyleType, .UpperRoman)
+                    _ => ()
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+/// Fills `Rules.hints`, one entry per node: what its attributes mean, with what a table's `cellpadding`
+/// and `border` mean for each of its cells. Values are read as HTML reads them, not as CSS: `600`,
+/// `600px` and `600 ` are the same width, `ffffff` is a colour.
+pub fn read_hints(dom: Dom, mut r: Rules) {
+    r.hints.reserve(dom.nodes.len())
+    for i in 0..dom.nodes.len() {
+        let n = dom.nodes[i]
+        let from = r.decls.len()
+        if !(n.tag is .Text) && (n.attrs.n > 0 || (n.tag is .Td | .Th)) { def_node(dom, mut r, n, i) }
+        r.hints.push(Slice { at: from.to_u32(), n: (r.decls.len() - from).to_u32() })
+    }
+}

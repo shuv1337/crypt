@@ -72,7 +72,7 @@ priv fn link_pick_any(s: Shell) -> bool {
         // A message past the link slots reads with links that take no press (reader.blood `rd_doc`).
         if slot >= RICH_OPEN_MAX { break }
         slot += 1
-        if link_pick_shows(s.reader.messages[i]) && lpr_live(s.reader.messages[i].doc, 1).len() > 0 { return true }
+        if link_pick_shows(s.reader.messages[i]) && msg_live(s.reader.messages[i], 1).len() > 0 { return true }
     }
     false
 }
@@ -111,13 +111,13 @@ pub fn link_pick_menu(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hit
         if slot >= RICH_OPEN_MAX { break }
         slot += 1
         if !link_pick_shows(s.reader.messages[i]) { continue }
-        for at in lpr_live(s.reader.messages[i].doc, paper.MAX_LINKS) {
+        for at in msg_live(s.reader.messages[i], paper.MAX_LINKS) {
             if table.len() >= LINK_PICK_MOST { return }
             let l = s.reader.messages[i].doc.links[at.to_u64()]
             if seen.contains(l.href) { continue }
             seen.insert(l.href.clone(), true)
             // Its own words as its card would have them (reduce.blood `red_link`).
-            let words = lnk_flat(red_link_label(s.reader.messages[i].doc.text, l.start.to_u64(), l.end.to_u64()))
+            let words = lnk_flat(msg_link_label(s.reader.messages[i], at.to_u64()))
             if !lpr_match(std.text.lower("${words} ${l.host} ${l.href}"), typed) { continue }
             let (title, detail) = link_pick_says(l, words, room)
             if query.len() > 0 { hits.push(PalHit { score: 0, at: table.len() }) }
@@ -268,7 +268,7 @@ priv fn link_pick_slot(s: Shell, key: Key, reader: u64, message: str, link: u32,
             if !link_pick_shows(s.reader.messages[i]) { return .None }
             let at = link.to_u64()
             if at >= s.reader.messages[i].doc.links.len() || s.reader.messages[i].doc.links[at].href != href { return .None }
-            for live in lpr_live(s.reader.messages[i].doc, paper.MAX_LINKS) {
+            for live in msg_live(s.reader.messages[i], paper.MAX_LINKS) {
                 if live == link { return .Some(slot) }
             }
             return .None

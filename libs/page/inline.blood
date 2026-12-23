@@ -1,0 +1,775 @@
+/// Lines: the content of a `Lines` box broken where it no longer fits and set on baselines. The pieces
+/// already have their widths, so breaking a paragraph is adding numbers; the heights come from each
+/// style's `Strut`.
+///
+/// The content is first laid out in one flat row of items (`inl_gather`), then lines are taken from it one
+/// after another. A line always starts from the box's own strut: that is what leaves the few pixels under
+/// a picture alone in a cell. A line with anything on it that runs from right to left is turned
+/// (`inl_turn`) once it is known what stands on it, and set from left to right like any other.
+namespace page
+
+@derive(Copy, Eq)
+priv enum InlKind { Text, Atom, Open, Close, Break, Float }
+
+@derive(Copy)
+priv struct InlItem {
+    kind: InlKind
+    box: u32
+    /// `Text`: its piece, and how much of it is gone to the line before. Of no length: room and nothing drawn.
+    piece: u32 = 0
+    from: u32 = 0
+    len: u32 = 0
+    w: f32 = 0.0
+    gap: f32 = 0.0
+    /// A line may end after it; a line must.
+    ends: bool = false
+    hard: bool = false
+    /// A line may end after it, but what a box asks for is worked out as if none did.
+    parts: bool = false
+    /// It is a tab: `w` wide where a line starts, elsewhere what is left up to the next multiple of that.
+    tab: bool = false
+    /// `Open`, `Close`: the box goes on beyond this side of the stretch, which is not its own edge.
+    cut: bool = false
+    /// Three dots follow in place of what did not fit.
+    dots: bool = false
+}
+
+/// An inline box open where a line starts, and where its part of the line begins.
+@derive(Copy)
+priv struct InlOpen { box: u32, x: f32, first: bool }
+
+/// Something set against the top or the bottom of its line, which has its height first: how far it reaches
+/// above and below its own baseline, and how far that came to be above the line's.
+@derive(Copy)
+priv struct InlEdge { box: u64, above: f32, below: f32, up: f32 = 0.0 }
+
+/// More of those on one line than this stand on the baseline.
+priv const INL_EDGES: u64 = 64
+
+/// Lets a line end between the last thing in `out` and box `c`, which comes next, when one of them is an atom and the
+/// nearest box round both wraps. Whatever character stands there, as in Chrome; but one that holds on to what follows
+/// it (a no-break space, a quote, an opening bracket) still does where the least width is worked out.
+priv fn inl_part(t: Tree, mut out: Vec<InlItem>, c: u64) {
+    let k = out.len()
+    while k > 0 && (out[k - 1].kind is .Open | .Close | .Float) { k -= 1 }
+    if k == 0 || out[k - 1].hard { return }
+    let it = out[k - 1]
+    let text = it.kind is .Text
+    if text && (t.boxes[c].kind is .Text) { return }
+    let up = t.boxes[c].parent.to_u64()
+    while up > it.box.to_u64() { up = t.boxes[up].parent.to_u64() }
+    if !wraps(t.style(up)) { return }
+    if text {
+        let stop = (t.pieces[it.piece.to_u64()].at + t.pieces[it.piece.to_u64()].len).to_u64()
+        // A space is its own text's to end a line at.
+        if stop < t.boxes[it.box.to_u64()].stop.to_u64() && t.text.byte(stop) == ' ' { return }
+        out[k - 1].parts = true
+        if stop > 0 && holds_next(t.text, stop) { return }
+    }
+    out[k - 1].ends = true
+}
+
+/// The left or right margin, border and padding of an inline box.
+priv fn inl_edge(t: Tree, b: u64, base: f32, left: bool) -> f32 {
+    let s = t.style(b)
+    let i = insets(s, base, .None)
+    let m = margins(s, base)
+    if left { i.left + m.left } else { i.right + m.right }
+}
+
+/// Everything on the lines of box `b` in order, atoms and floats as one item each. Says whether anything of it
+/// runs from right to left.
+priv fn inl_gather(t: Tree, b: u64, base: f32, mut out: Vec<InlItem>) -> bool {
+    let turned = t.style(b).rtl
+    let open: Vec<u32> = []
+    let c = b + 1
+    let stop = t.boxes[b].end.to_u64()
+    while c <= stop {
+        while open.len() > 0 && t.boxes[open[open.len() - 1].to_u64()].end.to_u64() <= c {
+            let k = open[open.len() - 1]
+            open.truncate(open.len() - 1)
+            let cut = (t.boxes[k.to_u64()].num & SPLIT_AFTER) != 0
+            out.push(InlItem { kind: .Close, box: k, w: if cut { 0.0 } else { inl_edge(t, k.to_u64(), base, t.style(k.to_u64()).rtl) }, cut })
+        }
+        if c == stop { break }
+        let x = t.boxes[c]
+        let ix = c.to_u32()
+        match x.kind {
+            .Text => {
+                inl_part(t, mut out, c)
+                for i in x.pieces.at..x.pieces.at + x.pieces.n {
+                    let p = t.pieces[i.to_u64()]
+                    let tab = (p.flags & PIECE_HANG) != 0 && t.text.byte(p.at.to_u64()) == '\t'
+                    if p.level() > 0 { turned = true }
+                    // A narrow space alone in a piece is one its font does not have.
+                    let room = tab || (p.len == 3 && t.text[p.at.to_u64()..(p.at + 3).to_u64()] == "\u{202f}" && no_narrow_space(t.style(c).family))
+                    out.push(InlItem { kind: .Text, box: ix, piece: i, len: if room { 0 } else { p.len }, w: p.w, gap: p.gap, ends: (p.flags & PIECE_END) != 0, hard: (p.flags & PIECE_HARD) != 0, tab })
+                }
+                c += 1
+            }
+            .Break => {
+                out.push(InlItem { kind: .Break, box: ix, hard: true })
+                c += 1
+            }
+            .Inline => {
+                let cut = (x.num & SPLIT_BEFORE) != 0
+                out.push(InlItem { kind: .Open, box: ix, w: if cut { 0.0 } else { inl_edge(t, c, base, !t.style(c).rtl) }, cut })
+                open.push(ix)
+                c += 1
+            }
+            _ => {
+                if x.stand is .Left | .Right { out.push(InlItem { kind: .Float, box: ix }) }
+                else {
+                    inl_part(t, mut out, c)
+                    out.push(InlItem { kind: .Atom, box: ix })
+                }
+                c = x.end.to_u64()
+            }
+        }
+    }
+    turned
+}
+
+/// How much of a tab `w` wide is left where `x` pixels of the line are taken: never next to nothing.
+priv fn inl_tab(w: f32, x: f32) -> f32 {
+    if !(w > 0.0) { return 0.0 }
+    let left = w - (x - std.f32.floor(x / w) * w)
+    if left < 1.0 { left + w } else { left }
+}
+
+/// What a box of lines asks for: its widest unbreakable stretch, and its longest line if none wrapped.
+pub fn lines_bounds(t: Tree, b: u64) -> Bounds {
+    let items: Vec<InlItem> = []
+    let _ = inl_gather(t, b, 0.0, mut items)
+    let out = Bounds {}
+    let word: f32 = 0.0
+    let line: f32 = greater(0.0, t.style(b).indent.of(0.0)) + marker_room(t, b)
+    let gap: f32 = 0.0
+    // The space after the last word when no line may end there (`nowrap`): it holds that word to the next.
+    let held: f32 = 0.0
+    let i: u64 = 0
+    while i < items.len() {
+        let it = items[i]
+        i += 1
+        match it.kind {
+            .Text => {
+                let p = t.pieces[it.piece.to_u64()]
+                if (p.flags & PIECE_SOFT) != 0 && p.len > 0 {
+                    out.min = greater(out.min, word)
+                    word = p.w / p.len.to_f32()
+                } else if (p.flags & PIECE_HANG) == 0 || !it.ends { word += held + it.w }
+                line += gap + if it.tab { inl_tab(it.w, line + gap) } else { it.w }
+                gap = it.gap
+                held = gap
+            }
+            .Atom => {
+                let k = outer_bounds(t, it.box.to_u64())
+                word += held + k.min
+                line += gap + k.max
+                gap = 0.0
+                held = 0.0
+            }
+            .Float => {
+                let k = outer_bounds(t, it.box.to_u64())
+                out.min = greater(out.min, k.min)
+                line += k.max
+            }
+            .Open | .Close => {
+                word += it.w
+                line += it.w
+            }
+            .Break => ()
+        }
+        if it.ends || it.hard {
+            // What closes here is part of the word before it.
+            while i < items.len() && (items[i].kind is .Close) {
+                word += items[i].w
+                line += items[i].w
+                i += 1
+            }
+            out.min = greater(out.min, word)
+            word = 0.0
+            held = 0.0
+        }
+        if it.hard {
+            out.max = greater(out.max, line)
+            line = 0.0
+            gap = 0.0
+        }
+    }
+    Bounds { min: greater(out.min, word), max: greater(out.max, line) }
+}
+
+/// How far the baseline of what stands straight in box `c` is above the line's: what the `vertical-align` of
+/// `c` and of the inline boxes round it, up to the box `b` that holds the lines, comes to. One of those that
+/// is set against an edge of the line ends the count and is the second answer; else that is `b`.
+priv fn inl_raise(t: Tree, b: u64, c: u64) -> (f32, u64) {
+    let up: f32 = 0.0
+    let k = c
+    while k > b {
+        let s = t.style(k)
+        if s.valign is .Top | .Bottom { return (up, k) }
+        let p = t.boxes[k].parent.to_u64()
+        let around = t.strut(p)
+        let own = t.strut(k)
+        up += match s.valign {
+            .Sub => 0.0 - t.style(p).size / 5.0 - 1.0
+            .Super => t.style(p).size / 3.0 + 1.0
+            .By => s.raise.of(own.above + own.below)
+            .Middle => around.x_height / 2.0 - (own.above - own.below) / 2.0
+            .Center => (own.below - own.above) / 2.0
+            .TextTop => around.ascent - own.above
+            .TextBottom => own.below - around.descent
+            _ => 0.0
+        }
+        k = p
+    }
+    (up, b)
+}
+
+/// How far an atom reaches above and below the baseline of the line, margins included, and what it is set
+/// against, as `inl_raise` has it.
+priv fn inl_atom(t: Tree, l: Layout, b: u64, c: u64, base: f32) -> (f32, f32, u64) {
+    let s = t.style(c)
+    let m = margins(s, base)
+    let g = l.geo[c]
+    let h = g.h + m.down()
+    if s.valign is .Top | .Bottom { return (h, 0.0, c) }
+    let around = t.strut(t.boxes[c].parent.to_u64())
+    let (up, root) = inl_raise(t, b, t.boxes[c].parent.to_u64())
+    // Its own baseline: its last line's, a table's first row's, or its bottom edge when it has none to show.
+    let line = if t.boxes[c].kind is .Table { g.first } else { g.last }
+    let own = if (t.boxes[c].kind is .Picture) || s.clip || line < 0.0 { h } else { m.top + line }
+    let size = t.style(t.boxes[c].parent.to_u64()).size
+    let above = match s.valign {
+        .Middle => h / 2.0 + around.x_height / 2.0
+        .Center => h / 2.0
+        .TextTop => around.ascent
+        .TextBottom => h - around.descent
+        .Sub => own - size / 5.0 - 1.0
+        .Super => own + size / 3.0 + 1.0
+        .By => own + s.raise.of(t.strut(c).above + t.strut(c).below)
+        _ => own
+    }
+    (above + up, h - above - up, root)
+}
+
+/// Makes room on a line for what reaches `a` above and `d` below its baseline, or notes it for later when it is
+/// set against an edge (`root` is not the line's own box).
+priv fn inl_grow(mut above: f32, mut below: f32, mut edges: Vec<InlEdge>, b: u64, root: u64, a: f32, d: f32) {
+    if root != b {
+        for i in 0..edges.len() {
+            if edges[i].box != root { continue }
+            edges[i].above = greater(edges[i].above, a)
+            edges[i].below = greater(edges[i].below, d)
+            return
+        }
+        if edges.len() < INL_EDGES {
+            edges.push(InlEdge { box: root, above: a, below: d })
+            return
+        }
+    }
+    above = greater(above, a)
+    below = greater(below, d)
+}
+
+priv fn inl_up(edges: Vec<InlEdge>, root: u64) -> f32 {
+    for k in edges { if k.box == root { return k.up } }
+    0.0
+}
+
+/// The height of a line above and below its baseline, and whether anything on it is seen: a line of nothing
+/// takes no room.
+priv fn inl_tall(t: Tree, l: Layout, b: u64, items: Vec<InlItem>, open: Vec<InlOpen>, base: f32, mut edges: Vec<InlEdge>) -> (f32, f32, bool) {
+    let above = t.strut(b).above
+    let below = t.strut(b).below
+    let seen = false
+    // An inline box asks for its own line height wherever a part of it stands, with text of its own or not.
+    for o in open {
+        let k = t.strut(o.box.to_u64())
+        let (up, root) = inl_raise(t, b, o.box.to_u64())
+        inl_grow(mut above, mut below, mut edges, b, root, k.above + up, k.below - up)
+    }
+    for it in items {
+        let c = it.box.to_u64()
+        match it.kind {
+            .Text | .Open => {
+                let k = t.strut(c)
+                let (up, root) = inl_raise(t, b, if it.kind is .Open { c } else { t.boxes[c].parent.to_u64() })
+                inl_grow(mut above, mut below, mut edges, b, root, k.above + up, k.below - up)
+                if (it.kind is .Text) && it.len > 0 && (t.style(c).line is .Normal) {
+                    // A line of no stated height is as high as every font on it asks for.
+                    let at = (t.pieces[it.piece.to_u64()].at + it.from).to_u64()
+                    if has_emoji(t.text, at, at + it.len.to_u64()) {
+                        let (a, d) = emoji_reach(t.style(c).size)
+                        inl_grow(mut above, mut below, mut edges, b, root, a + up, d - up)
+                    }
+                }
+                if it.kind is .Open { if it.w != 0.0 { seen = true } } else if it.len > 0 || it.gap > 0.0 || it.tab || it.hard { seen = true }
+            }
+            .Atom => {
+                seen = true
+                let (a, d, root) = inl_atom(t, l, b, c, base)
+                inl_grow(mut above, mut below, mut edges, b, root, a, d)
+            }
+            .Break => { seen = true }
+            .Close => { if it.w != 0.0 { seen = true } }
+            .Float => ()
+        }
+    }
+    // Then what stands against an edge: a line too low for it grows on the other side.
+    for k in edges {
+        let tall = k.above + k.below
+        if t.style(k.box).valign is .Top { below = greater(below, tall - above) } else { above = greater(above, tall - below) }
+    }
+    for i in 0..edges.len() {
+        let k = edges[i]
+        edges[i].up = if t.style(k.box).valign is .Top { above - k.above } else { k.below - below }
+    }
+    (above, below, seen)
+}
+
+/// How far in a line starts when `left` pixels of its row stay free. One that does not fit sticks out on the
+/// side it runs to.
+priv fn inl_start(s: Style, left: f32) -> f32 {
+    if left <= 0.0 { return if s.rtl { left } else { 0.0 } }
+    match s.align {
+        .Center | .BoxCenter => left / 2.0
+        .Right | .BoxRight => left
+        .Left | .BoxLeft => 0.0
+        .Start | .Justify => if s.rtl { left } else { 0.0 }
+        .End => if s.rtl { 0.0 } else { left }
+    }
+}
+
+/// Sets one line: its height, then its items. `y` is its top in the content box, `x0` and `free` what floats
+/// leave of it, `w` what its items take. Returns its height.
+priv fn inl_place(mut l: Layout, t: Tree, b: u64, room: Room, items: Vec<InlItem>, mut open: Vec<InlOpen>, y: f32, x0: f32, free: f32, w: f32, last: bool, turned: bool) -> f32 {
+    let s = t.style(b)
+    let edges: Vec<InlEdge> = []
+    let (above, below, seen) = inl_tall(t, l, b, items, open, room.w, mut edges)
+    let inset = l.geo[b].inset
+    let first = l.runs.len()
+    let strips = l.strips.len()
+    let base = y + above
+    // Justified: what is free goes between the words, except on the last line.
+    let gaps: u64 = 0
+    if (s.align is .Justify) && !last && free > w { for it in items { if it.gap > 0.0 { gaps += 1 } } }
+    let wide = if gaps > 0 { (free - w) / gaps.to_f32() } else { 0.0 }
+    let x = x0 + if gaps > 0 { 0.0 } else { inl_start(s, free - w) }
+    if turned {
+        let none: Vec<InlOpen> = []
+        let row = inl_turn(t, b, items, mut open, room.w, wide)
+        inl_set(mut l, t, b, room, row, mut none, edges, x, base, 0.0)
+    } else { inl_set(mut l, t, b, room, items, mut open, edges, x, base, wide) }
+    let h = if seen { above + below } else { 0.0 }
+    l.lines.push(Line { box: b.to_u32(), y: inset.top + y, h, base: inset.top + base, runs: Slice { at: first.to_u32(), n: (l.runs.len() - first).to_u32() }, strips: Slice { at: strips.to_u32(), n: (l.strips.len() - strips).to_u32() } })
+    if seen {
+        if l.geo[b].first < 0.0 { l.geo[b].first = inset.top + base }
+        l.geo[b].last = inset.top + base
+    }
+    h
+}
+
+/// Sets `items` side by side from `x` on the baseline `base`, every space `wide` wider than it is. What is still open at
+/// the end stays in `open` for the next line.
+priv fn inl_set(mut l: Layout, t: Tree, b: u64, room: Room, items: Vec<InlItem>, mut open: Vec<InlOpen>, edges: Vec<InlEdge>, x0: f32, base: f32, wide: f32) {
+    let inset = l.geo[b].inset
+    let line = l.lines.len().to_u32()
+    let first = l.runs.len()
+    let x = x0
+    let gap: f32 = 0.0
+    for k in 0..open.len() { open[k].x = x }
+    for it in items {
+        let c = it.box.to_u64()
+        if !(it.kind is .Break | .Float) {
+            x += gap
+            gap = 0.0
+        }
+        match it.kind {
+            .Text => {
+                if it.len > 0 {
+                    let at = t.pieces[it.piece.to_u64()].at + it.from
+                    let (up, root) = inl_raise(t, b, t.boxes[c].parent.to_u64())
+                    let n = l.runs.len()
+                    // One run with the word before it when nothing but a space, or nothing, parts them.
+                    if n > first && wide == 0.0 && !l.runs[n - 1].dots && l.runs[n - 1].box == it.box && inl_follows(t, l.runs[n - 1].stop, at) {
+                        l.runs[n - 1].stop = at + it.len
+                        l.runs[n - 1].w = x + it.w - (l.runs[n - 1].x - inset.left)
+                        l.runs[n - 1].dots = it.dots
+                    } else { l.runs.push(Run { box: it.box, line, at, stop: at + it.len, x: inset.left + x, w: it.w, base: inset.top + base - up - inl_up(edges, root), dots: it.dots }) }
+                }
+                x += it.w
+                gap = if it.gap > 0.0 { it.gap + wide } else { it.gap }
+            }
+            .Atom => {
+                let m = margins(t.style(c), room.w)
+                let (a, _, root) = inl_atom(t, l, b, c, room.w)
+                l.geo[c].x = inset.left + x + m.left
+                l.geo[c].y = inset.top + base - a - inl_up(edges, root) + m.top
+                x += l.geo[c].w + m.across()
+            }
+            .Open => {
+                open.push(InlOpen { box: it.box, x: x + if it.cut { 0.0 } else { margins(t.style(c), room.w).left }, first: !it.cut })
+                x += it.w
+            }
+            .Close => {
+                x += it.w
+                let k = open.len()
+                if k > 0 {
+                    let o = open[k - 1]
+                    open.truncate(k - 1)
+                    inl_strip(mut l, t, b, line, o, edges, x - if it.cut { 0.0 } else { margins(t.style(c), room.w).right }, base, !it.cut)
+                }
+            }
+            _ => ()
+        }
+    }
+    for k in 0..open.len() {
+        inl_strip(mut l, t, b, line, open[k], edges, x, base, false)
+        open[k].first = false
+    }
+}
+
+priv fn inl_follows(t: Tree, stop: u32, at: u32) -> bool { at == stop || (at == stop + 1 && t.text.byte(stop.to_u64()) == ' ') }
+
+/// The part of an inline box on one line, from `o.x` to `x`: its font box with its padding and border round
+/// it, which never moves a line.
+priv fn inl_strip(mut l: Layout, t: Tree, b: u64, line: u32, o: InlOpen, edges: Vec<InlEdge>, x: f32, base: f32, closes: bool) {
+    let c = o.box.to_u64()
+    let s = t.style(c)
+    if s.fill == 0 && s.back == 0 && pens(s) == (Quad {}) { return }
+    let k = t.strut(c)
+    let i = insets(s, l.geo[b].w, .None)
+    let inset = l.geo[b].inset
+    let (up, root) = inl_raise(t, b, c)
+    let top = base - up - inl_up(edges, root) - k.ascent - i.top
+    l.strips.push(Strip { box: o.box, line, at: Rect { x: inset.left + o.x, y: inset.top + top, w: greater(0.0, x - o.x), h: k.ascent + k.descent + i.down() }, opens: o.first, closes })
+}
+
+// ---- Right to left ----
+
+@derive(Copy)
+priv struct InlUnit { item: InlItem, level: u8 }
+
+/// An inline box on a line that is turned: the first and the last unit in it as they stand, and whether it
+/// starts and ends on this line.
+@derive(Copy)
+priv struct InlSpan { box: u32, lo: u64 = MAX_PIECES, hi: u64 = 0, opens: bool = false, closes: bool = false }
+
+/// Which of `spans`, in the order of their boxes, is that of box `c`.
+priv fn inl_span(spans: Vec<InlSpan>, c: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = spans.len()
+    while lo + 1 < hi {
+        let m = (lo + hi) / 2
+        if spans[m].box <= c { lo = m } else { hi = m }
+    }
+    lo
+}
+
+/// The `items` of a line as they stand from left to right, by the levels of bidi.blood. An inline box is opened
+/// and closed round every stretch of it, and has its own sides only where it starts and ends, which is on the
+/// right first when it runs from right to left. `open` is what was open before the line and becomes what is
+/// after it.
+priv fn inl_turn(t: Tree, b: u64, items: Vec<InlItem>, mut open: Vec<InlOpen>, base: f32, wide: f32) -> Vec<InlItem> {
+    let floor: u8 = if t.style(b).rtl { 1 } else { 0 }
+    let units: Vec<InlUnit> = []
+    let spans: Vec<InlSpan> = []
+    for o in open { spans.push(InlSpan { box: o.box }) }
+    let top: u8 = 0
+    let from: Option<InlItem> = .None
+    for i in 0..items.len() {
+        let it = items[i]
+        match it.kind {
+            .Text | .Atom => {
+                let own = if it.kind is .Text { it.piece } else { t.boxes[it.box.to_u64()].pieces.at }
+                let level = if (it.kind is .Text) || t.boxes[it.box.to_u64()].pieces.n > 0 { t.pieces[own.to_u64()].level() } else { floor }
+                if from is .Some(p) {
+                    // The space before it, a thing of its own here.
+                    let w = if p.gap > 0.0 { p.gap + wide } else { p.gap }
+                    if w != 0.0 { units.push(InlUnit { item: InlItem { kind: .Text, box: p.box, w }, level: t.pieces[p.piece.to_u64()].level_after(level) }) }
+                }
+                from = if it.kind is .Text { .Some(it) } else { .None }
+                units.push(InlUnit { item: InlItem { gap: 0.0, ..it }, level })
+                top = std.num.max<u8>(top, level)
+            }
+            .Open => {
+                spans.push(InlSpan { box: it.box, opens: !it.cut })
+                // With nothing in it, it is itself what stands there.
+                if i + 1 < items.len() && (items[i + 1].kind is .Close) { units.push(InlUnit { item: it, level: floor }) }
+            }
+            .Close => { if spans.len() > 0 { spans[inl_span(spans, it.box)].closes = !it.cut } }
+            _ => ()
+        }
+    }
+    // Every stretch on a level or above it is turned round, from the highest level down.
+    while top > 0 {
+        let i: u64 = 0
+        while i < units.len() {
+            let e = i
+            while e < units.len() && units[e].level >= top { e += 1 }
+            for k in 0..(e - i) / 2 {
+                let u = units[i + k]
+                units[i + k] = units[e - 1 - k]
+                units[e - 1 - k] = u
+            }
+            i = e + 1
+        }
+        top -= 1
+    }
+    for v in 0..units.len() {
+        let k = units[v].item.box.to_u64()
+        while k > b {
+            if t.boxes[k].kind is .Inline {
+                let q = inl_span(spans, k.to_u32())
+                spans[q].lo = std.num.min<u64>(spans[q].lo, v)
+                spans[q].hi = v
+            }
+            k = t.boxes[k].parent.to_u64()
+        }
+    }
+    let out: Vec<InlItem> = []
+    let stack: Vec<u64> = []
+    let chain: Vec<u64> = []
+    for v in 0..units.len() {
+        let it = units[v].item
+        let c = it.box.to_u64()
+        while stack.len() > 0 && !(stack[stack.len() - 1] <= c && c < t.boxes[stack[stack.len() - 1]].end.to_u64()) { inl_shut(t, spans, base, v - 1, mut stack, mut out) }
+        chain.clear()
+        let k = if it.kind is .Open { c } else { t.boxes[c].parent.to_u64() }
+        while k > b && (stack.len() == 0 || k != stack[stack.len() - 1]) {
+            chain.push(k)
+            k = t.boxes[k].parent.to_u64()
+        }
+        while chain.len() > 0 {
+            let q = chain[chain.len() - 1]
+            chain.truncate(chain.len() - 1)
+            stack.push(q)
+            let s = spans[inl_span(spans, q.to_u32())]
+            let real = s.lo == v && (if t.style(q).rtl { s.closes } else { s.opens })
+            out.push(InlItem { kind: .Open, box: q.to_u32(), w: if real { inl_edge(t, q, base, true) } else { 0.0 }, cut: !real })
+        }
+        if !(it.kind is .Open) { out.push(it) }
+    }
+    while stack.len() > 0 { inl_shut(t, spans, base, units.len() - 1, mut stack, mut out) }
+    open.clear()
+    for s in spans { if !s.closes { open.push(InlOpen { box: s.box, x: 0.0, first: false }) } }
+    out
+}
+
+/// Closes the innermost box of `stack` after unit `v`.
+priv fn inl_shut(t: Tree, spans: Vec<InlSpan>, base: f32, v: u64, mut stack: Vec<u64>, mut out: Vec<InlItem>) {
+    let q = stack[stack.len() - 1]
+    stack.truncate(stack.len() - 1)
+    let s = spans[inl_span(spans, q.to_u32())]
+    let real = s.hi == v && (if t.style(q).rtl { s.opens } else { s.closes })
+    out.push(InlItem { kind: .Close, box: q.to_u32(), w: if real { inl_edge(t, q, base, false) } else { 0.0 }, cut: !real })
+}
+
+// ---- Breaking ----
+
+/// `text-overflow: ellipsis`: ends the text of a line in what fits into `room` before three dots `dots` wide. What
+/// comes after them is set outside the room, where its box cuts it off.
+priv fn inl_shorten(t: Tree, mut line: Vec<InlItem>, room: f32, dots: f32) {
+    let w: f32 = 0.0
+    let gap: f32 = 0.0
+    let last = NONE.to_u64()
+    for i in 0..line.len() {
+        let it = line[i]
+        let text = (it.kind is .Text) && it.len > 0
+        if text || (it.kind is .Atom) {
+            let left = room - dots - w - gap
+            if !fits(it.w, left) {
+                let at = i
+                let cut = if text { piece_cut(t, t.pieces[it.piece.to_u64()], it.from, greater(0.0, left)) } else { Cut { len: 0, w: MAX_PX } }
+                if last != NONE.to_u64() && !fits(cut.w, left) { at = last }
+                else if text {
+                    line[i].len = cut.len
+                    line[i].w = cut.w
+                } else { return }
+                line[at].dots = true
+                line[at].gap = room
+                return
+            }
+            if text { last = i }
+        }
+        w += it.w
+        if !(it.kind is .Open | .Close) {
+            w += gap
+            gap = it.gap
+        }
+    }
+}
+
+/// Breaks the content of `Lines` box `b` into lines in `room` and returns their height. Writes
+/// `Layout.lines`, `runs` and `strips`, the places of its atoms and floats, and its first and last
+/// baseline.
+pub fn lay_lines(mut l: Layout, t: Tree, b: u64, room: Room) -> f32 {
+    let s = t.style(b)
+    let items: Vec<InlItem> = []
+    let turned = inl_gather(t, b, room.w, mut items)
+    // Atoms and floats first: what stands in them writes its own lines, and this box's are to be in one piece.
+    for i in 0..items.len() {
+        let c = items[i].box.to_u64()
+        if items[i].kind is .Float { lay_float(mut l, t, c, room) }
+        if !(items[i].kind is .Atom) { continue }
+        lay(mut l, t, c, Room { w: room.w, h: room.h, shrink: true })
+        items[i].w = l.geo[c].w + margins(t.style(c), room.w).across()
+    }
+    let first = l.lines.len()
+    // Floats of items before this one have their places.
+    let placed: u64 = 0
+    let strut = t.strut(b)
+    let least = strut.above + strut.below
+    let line: Vec<InlItem> = []
+    let open: Vec<InlOpen> = []
+    let y: f32 = 0.0
+    let i: u64 = 0
+    let indent = s.indent.of(room.w) + marker_room(t, b)
+    while i < items.len() {
+        line.clear()
+        let top = room.y + y
+        let (a, e) = inl_row(l, s, top, least, room, indent)
+        // How much of the row is on the line, and where it could end: the next item, the items on the line,
+        // and their width. The space after a word counts once something follows it.
+        let w: f32 = 0.0
+        let gap: f32 = 0.0
+        let end = NONE.to_u64()
+        let end_n: u64 = 0
+        let end_w: f32 = 0.0
+        let k = i
+        let hard = false
+        // Whether something stands on the line, and the first float that has no room left beside it.
+        let some = false
+        let late = NONE.to_u64()
+        while k < items.len() {
+            let it = items[k]
+            if it.kind is .Float {
+                if k >= placed && late == NONE.to_u64() {
+                    let c = it.box.to_u64()
+                    if some && !fits(w + gap + l.geo[c].w + margins(t.style(c), room.w).across(), e - a) { late = k }
+                    else {
+                        placed = k + 1
+                        place_float(mut l, t, c, b, room, y)
+                        let (a2, e2) = inl_row(l, s, top, least, room, indent)
+                        a = a2
+                        e = e2
+                    }
+                }
+                k += 1
+                continue
+            }
+            let text = it.kind is .Text
+            let stands = (text && (it.len > 0 || it.w > 0.0)) || (it.kind is .Atom)
+            if it.tab { it.w = inl_tab(it.w, w + gap) }
+            let need = w + it.w + if stands { gap } else { 0.0 }
+            // Spaces hang over the end of a line: they always fit, and never start one.
+            let hangs = text && !it.hard && (!stands || (t.pieces[it.piece.to_u64()].flags & PIECE_HANG) != 0)
+            if stands && !hangs {
+                // What closes after it has to fit with it.
+                let tail: f32 = 0.0
+                let j = k + 1
+                while j < items.len() && (items[j].kind is .Close) {
+                    tail += items[j].w
+                    j += 1
+                }
+                if !fits(need + tail, e - a) {
+                    if end != NONE.to_u64() { break }
+                    if !some && l.floats.any() {
+                        // Alone on a line beside a float it does not fit: go under the float.
+                        let down = l.floats.room_at(top, least, need + tail, room.x, room.x + room.w)
+                        if down > top + HAIR {
+                            y = down - room.y
+                            top = down
+                            let (a2, e2) = inl_row(l, s, top, least, room, indent)
+                            a = a2
+                            e = e2
+                            continue
+                        }
+                    }
+                    let p = if text { t.pieces[it.piece.to_u64()] } else { Piece { at: 0, len: 0 } }
+                    if (p.flags & PIECE_CUT) != 0 && it.len > 0 {
+                        let left = e - a - w - gap
+                        let cut = piece_cut(t, p, it.from, greater(0.0, left))
+                        if some && !fits(cut.w, left) {
+                            // Not one character of it: it goes down, with what opens just before it.
+                            end = k
+                            end_n = line.len()
+                            end_w = w
+                            while end > i && (items[end - 1].kind is .Open) {
+                                end -= 1
+                                end_n -= 1
+                                end_w -= items[end].w
+                            }
+                            break
+                        }
+                        if cut.len < it.len {
+                            line.push(InlItem { len: cut.len, w: cut.w, gap: 0.0, ..it })
+                            items[k].from = it.from + cut.len
+                            items[k].len = it.len - cut.len
+                            items[k].w = greater(0.0, it.w - cut.w)
+                            end = k
+                            end_n = line.len()
+                            end_w = w + gap + cut.w
+                            break
+                        }
+                    }
+                }
+            }
+            w = need
+            if stands { gap = it.gap } else if text && it.gap != 0.0 { gap = it.gap }
+            if stands && !hangs { some = true }
+            line.push(it)
+            k += 1
+            if it.ends || it.parts || it.hard {
+                // What closes here closes on this line.
+                while k < items.len() && (items[k].kind is .Close) {
+                    line.push(items[k])
+                    w += items[k].w
+                    k += 1
+                }
+                end = k
+                end_n = line.len()
+                end_w = if hangs { w - it.w } else { w }
+                if it.hard {
+                    hard = true
+                    break
+                }
+            }
+        }
+        if k >= items.len() && !hard {
+            end = k
+            end_n = line.len()
+            end_w = w
+        }
+        line.truncate(end_n)
+        // The space the line ends with is not there.
+        let j = end_n
+        while j > 0 {
+            j -= 1
+            if line[j].kind is .Text { line[j].gap = 0.0 }
+            if (line[j].kind is .Atom) || ((line[j].kind is .Text) && line[j].len > 0) { break }
+        }
+        if s.dots && s.clip && !turned && !fits(end_w, e - a) && t.boxes[b].pieces.n > 0 { inl_shorten(t, mut line, e - a, t.pieces[t.boxes[b].pieces.at.to_u64()].w) }
+        let last = hard || end >= items.len()
+        y += inl_place(mut l, t, b, room, line, mut open, y, a - room.x, e - a, end_w, last, turned)
+        // Floats met on this line that it had no room for go under it.
+        for q in late..end {
+            if !(items[q].kind is .Float) { continue }
+            place_float(mut l, t, items[q].box.to_u64(), b, room, y)
+            placed = q + 1
+        }
+        if y > MAX_PX { break }
+        indent = 0.0
+        i = end
+    }
+    l.geo[b].made = Slice { at: first.to_u32(), n: (l.lines.len() - first).to_u32() }
+    y
+}
+
+/// The stretch of the row at `top` that floats leave, less the first line's indent.
+priv fn inl_row(l: Layout, s: Style, top: f32, least: f32, room: Room, indent: f32) -> (f32, f32) {
+    let (a, e) = l.floats.free(top, least, room.x, room.x + room.w)
+    if s.rtl { (a, e - indent) } else { (a + indent, e) }
+}

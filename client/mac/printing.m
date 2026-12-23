@@ -1,9 +1,11 @@
 // Print…: the conversation being read, on paper. Blood hands over a plan
 // (client/printing_wire.blood): paragraphs of text runs with their type, ink and
-// spacing. This file lays the plan out with the system's own text layout, breaks it
-// into pages and draws them in a view made for the job. The plan's words are only
-// ever drawn: nothing here reads a file, loads a picture, follows an address or
-// writes anything.
+// spacing, and messages that are pages, laid out as wide as the paper has room. So
+// Blood is asked for it (`PrintRelay`) once the paper is known, and again when the
+// panel changes that width. This file lays the plan out with the system's own text
+// layout, breaks it into pages and draws them in a view made for the job;
+// printing_page.m draws a message's page. The plan's words are only ever drawn:
+// nothing here reads a file, loads a picture, follows an address or writes anything.
 //
 // blood_crypt_print shows the system's print panel, and only over a real window the
 // person is in. blood_crypt_print_pages lays the same pages out for a stated paper
@@ -16,10 +18,21 @@
 // The window behind a host handle; NULL for an offscreen host (pkg/ui).
 extern void *blood_mac_nswindow(uint64_t host);
 
-enum { kText = 0, kRule = 1, kCell = 2 };
+// A message's page (printing_page.m).
+extern id crypt_page_read(const uint8_t *bytes, uint64_t length);
+extern CGSize crypt_page_size(id page);
+extern NSData *crypt_page_bands(id page, CGFloat room);
+extern BOOL crypt_page_plain(id page, CGFloat from, CGFloat to);
+extern void crypt_page_draw(id page, CGContextRef to, CGRect rect, CGFloat scale);
+
+// Blood's answer to "the plan for a column `width` points wide": it hands the plan to
+// blood_crypt_print_take before it returns; 0 when there is none.
+typedef uint64_t (*PrintRelay)(uint64_t context, uint64_t width);
+
+enum { kText = 0, kRule = 1, kCell = 2, kPage = 3 };
 enum { kKeep = 1, kOneLine = 2, kJoin = 4 };
 enum { kItalic = 1, kUnder = 2, kStrike = 4, kRaised = 8, kLowered = 16 };
-enum { kPlanBytes = 33554432, kPlanParagraphs = 100000, kPlanTitle = 1024, kPlanPages = 20000 };
+enum { kPlanBytes = 67108864, kPlanParagraphs = 100000, kPlanTitle = 1024, kPlanPages = 20000 };
 
 // The least margins of a page: 18 mm above and below, 16 mm beside.
 static const CGFloat kMarginX = 16.0 * 72.0 / 25.4;
@@ -35,6 +48,8 @@ typedef struct {
     uint32_t fill;
     // `skip`: the height of the empty line it opens with, under a table; 0 for any other.
     CGFloat indent, tail, skip, after, pad;
+    // A page: 1 + its place in `_sheets`; 0 for any other.
+    NSUInteger sheet;
     // Its characters in the text, the line end that closes it included.
     NSUInteger start, length;
 } PrintParagraph;
@@ -163,6 +178,7 @@ static void plan_store(uint8_t *out, CGFloat value) {
 @property(nonatomic, readonly) NSString *title;
 @property(nonatomic, readonly) NSUInteger pageCount;
 @property(nonatomic, readonly) NSSize size;
+@property(nonatomic, readonly) CGFloat width;
 - (instancetype)initWithPlan:(const uint8_t *)plan length:(uint64_t)length;
 - (void)layoutWidth:(CGFloat)width pageHeight:(CGFloat)height;
 - (PrintPage)page:(NSUInteger)index;
@@ -177,6 +193,9 @@ static void plan_store(uint8_t *out, CGFloat value) {
     NSUInteger _count;
     NSData *_pages;
     NSData *_marks;
+    // The messages' pages, and how high in the column each one starts.
+    NSMutableArray *_sheets;
+    NSMutableArray<NSNumber *> *_tops;
     CGFloat _bar;
     uint32_t _barColor;
     uint32_t _gridColor;
@@ -208,6 +227,8 @@ static void plan_store(uint8_t *out, CGFloat value) {
     PrintParagraph *out = paragraphs.mutableBytes;
     NSMutableDictionary<NSNumber *, NSFont *> *fonts = [NSMutableDictionary dictionary];
     NSMutableDictionary<NSNumber *, NSTextTable *> *tables = [NSMutableDictionary dictionary];
+    _sheets = [NSMutableArray array];
+    _tops = [NSMutableArray array];
     // A cell's own spacing would only grow its row: the space under a table is an
     // empty line of exactly that height, opening the paragraph after it.
     CGFloat carried = 0;
@@ -228,7 +249,22 @@ static void plan_store(uint8_t *out, CGFloat value) {
         uint32_t fill = plan_u32(&r);
         uint16_t runs = plan_u16(&r);
         CGFloat pad = plan_points(&r);
-        if (r.bad || kind > kCell || align > 2 || quote > 6) return nil;
+        if (r.bad || kind > kPage || align > 2 || quote > 6) return nil;
+        NSUInteger sheet = 0;
+        if (kind == kPage) {
+            uint32_t byteCount = plan_u32(&r);
+            const uint8_t *bytes = plan_take(&r, byteCount);
+            if (r.bad) return nil;
+            id page = byteCount ? crypt_page_read(bytes, byteCount) : nil;
+            if (byteCount && !page) return nil;
+            if (page) {
+                [_sheets addObject:page];
+                [_tops addObject:@0];
+                sheet = _sheets.count;
+            } else {
+                kind = kText;
+            }
+        }
         if (kind == kCell && (!table || !cols || col >= cols)) kind = kText;
 
         NSMutableParagraphStyle *style = [NSMutableParagraphStyle new];
@@ -285,6 +321,8 @@ static void plan_store(uint8_t *out, CGFloat value) {
             style.minimumLineHeight = 1.0;
             style.maximumLineHeight = 1.0;
         }
+        // So is a page, as high as it comes out in the column (`layoutWidth:`).
+        if (kind == kPage) style.lineSpacing = 0;
 
         NSFont *last = nil;
         for (uint16_t k = 0; k < runs; k++) {
@@ -301,7 +339,7 @@ static void plan_store(uint8_t *out, CGFloat value) {
             if (r.bad || face > 5) return nil;
             NSString *words = plan_text(bytes, byteCount);
             if (!words) return nil;
-            if (!words.length || kind == kRule) continue;
+            if (!words.length || kind == kRule || kind == kPage) continue;
             NSFont *font = plan_font(fonts, face, size, (marks & kItalic) != 0);
             NSMutableDictionary<NSAttributedStringKey, id> *look = [NSMutableDictionary dictionaryWithCapacity:6];
             look[NSFontAttributeName] = font;
@@ -317,11 +355,11 @@ static void plan_store(uint8_t *out, CGFloat value) {
         }
         if (text.length > kPlanBytes) return nil;
         // The paragraph's end, in the type of its last words.
-        NSFont *closing = last ?: plan_font(fonts, 0, kind == kRule ? 1.0 : 10.5, NO);
+        NSFont *closing = last ?: plan_font(fonts, 0, kind == kRule || kind == kPage ? 1.0 : 10.5, NO);
         [text appendAttributedString:[[NSAttributedString alloc] initWithString:@"\n"
                                                                      attributes:@{NSFontAttributeName: closing, NSParagraphStyleAttributeName: style}]];
         out[i] = (PrintParagraph){ .kind = kind, .flags = flags, .quote = quote, .fill = fill, .indent = indent, .tail = tail,
-                                   .skip = skip, .after = after, .pad = pad, .start = start, .length = text.length - start };
+                                   .skip = skip, .after = after, .pad = pad, .sheet = sheet, .start = start, .length = text.length - start };
     }
     // A plan ends with its last run: anything after it is not one.
     if (r.at != r.length) return nil;
@@ -350,11 +388,17 @@ static void plan_store(uint8_t *out, CGFloat value) {
     return ((const PrintPage *)_pages.bytes)[index];
 }
 
+// How much smaller than its own pixels a message's page is set to fill the column.
+- (CGFloat)scaleOf:(NSUInteger)sheet {
+    return _width / crypt_page_size(_sheets[sheet - 1]).width;
+}
+
 // Sets the text `width` points wide and cuts it into pages at most `height` high.
 // A page ends between lines, never through one. It does not end right under a
 // paragraph that keeps what follows (a header's rows, a heading, a rule), and a
 // paragraph of four lines or more leaves neither its first line nor its last
-// alone. Only a single line or row taller than a page is cut through.
+// alone. A message's page is cut where its own lines, pictures and boxes let it.
+// Only a single line, row or picture taller than a page is cut through.
 - (void)layoutWidth:(CGFloat)width pageHeight:(CGFloat)height {
     width = floor(MAX(width, 72.0));
     height = floor(MAX(height, 72.0));
@@ -362,10 +406,20 @@ static void plan_store(uint8_t *out, CGFloat value) {
     _width = width;
     _pageHeight = height;
     _container.size = NSMakeSize(width, 1.0e7);
-    [_layout ensureLayoutForTextContainer:_container];
-
     const PrintParagraph *paragraphs = _paragraphs.bytes;
     NSUInteger count = _count;
+    for (NSUInteger p = 0; p < count; p++) {
+        if (!paragraphs[p].sheet) continue;
+        // The line that closes it, after the gap a table over it may have left.
+        NSRange line = NSMakeRange(paragraphs[p].start + paragraphs[p].length - 1, 1);
+        NSMutableParagraphStyle *style = [[_storage attribute:NSParagraphStyleAttributeName atIndex:line.location effectiveRange:NULL] mutableCopy];
+        CGFloat tall = MAX(crypt_page_size(_sheets[paragraphs[p].sheet - 1]).height * [self scaleOf:paragraphs[p].sheet], 1.0);
+        style.minimumLineHeight = tall;
+        style.maximumLineHeight = tall;
+        [_storage addAttribute:NSParagraphStyleAttributeName value:style range:line];
+    }
+    [_layout ensureLayoutForTextContainer:_container];
+
     NSLayoutManager *layout = _layout;
     NSMutableData *found = [NSMutableData data];
     __block NSUInteger owner = 0;
@@ -416,6 +470,25 @@ static void plan_store(uint8_t *out, CGFloat value) {
         BOOL last = i + 1 == span[2 * p + 1];
         // The space under a paragraph is no part of its last line: it may fall off a page.
         CGFloat ink = last ? foot[p] : lines[i].bottom;
+        if (paragraphs[p].sheet && last) {
+            // A message's page is as many parts as it has places to cut it at; one that ends in a
+            // heading (1) keeps the next.
+            CGFloat top = lines[i].top;
+            CGFloat scale = [self scaleOf:paragraphs[p].sheet];
+            _tops[paragraphs[p].sheet - 1] = @(top);
+            NSData *parts = crypt_page_bands(_sheets[paragraphs[p].sheet - 1], height / scale);
+            const CGFloat *part = parts.bytes;
+            for (NSUInteger k = 0; k + 2 < parts.length / sizeof(CGFloat); k += 3) {
+                BOOL held = k > 0 ? part[k - 1] == 1.0 : i > 0 && (paragraphs[lines[i - 1].paragraph].flags & kKeep) != 0;
+                PrintBand band = { .top = top + part[k] * scale, .ink = top + part[k + 1] * scale, .line = i, .held = held };
+                [bandData appendBytes:&band length:sizeof band];
+                end = MAX(end, band.ink);
+            }
+            // Its own ground runs on under the last of them.
+            end = MAX(end, lines[i].bottom);
+            reach = MAX(reach, lines[i].bottom);
+            continue;
+        }
         if (i == 0 || lines[i].top >= reach - 0.01) {
             BOOL held = NO;
             if (i > 0) {
@@ -438,6 +511,15 @@ static void plan_store(uint8_t *out, CGFloat value) {
     NSMutableData *pages = [NSMutableData data];
     NSUInteger i = 0;
     CGFloat top = 0;
+    // Where the page after one that ends at `foot` starts, when band `k` is the first on it: there. The
+    // space over it may fall off, but no part of a picture that stands in it.
+    CGFloat (^after)(CGFloat, NSUInteger) = ^CGFloat(CGFloat foot, NSUInteger k) {
+        NSUInteger sheet = paragraphs[lines[bands[k].line].paragraph].sheet;
+        CGFloat start = sheet ? self->_tops[sheet - 1].doubleValue : foot;
+        if (!sheet || bands[k].top <= foot || start > foot) return bands[k].top;
+        CGFloat scale = [self scaleOf:sheet];
+        return crypt_page_plain(self->_sheets[sheet - 1], (foot - start) / scale, (bands[k].top - start) / scale) ? bands[k].top : foot;
+    };
     while (i < bandCount && pages.length / sizeof(PrintPage) < kPlanPages) {
         CGFloat limit = top + height + 0.01;
         NSUInteger j = i;
@@ -447,6 +529,13 @@ static void plan_store(uint8_t *out, CGFloat value) {
             page.height = MIN(height, MAX(end - top, 1.0));
             [pages appendBytes:&page length:sizeof page];
             break;
+        }
+        if (j == i && bands[i].top > top + 0.01) {
+            // The rest of a picture, and no room for what stands under it.
+            page.height = MIN(height, bands[i].top - top);
+            [pages appendBytes:&page length:sizeof page];
+            top = after(top + page.height, i);
+            continue;
         }
         if (j == i) {
             // Taller than a page by itself: cut where the page ends, and gone on with over the next.
@@ -461,7 +550,7 @@ static void plan_store(uint8_t *out, CGFloat value) {
         if (k == i) k = j;
         page.height = MIN(height, bands[k].top - top);
         [pages appendBytes:&page length:sizeof page];
-        top = bands[k].top;
+        top = after(top + page.height, k);
         i = k;
     }
     _pages = pages;
@@ -533,12 +622,46 @@ static void plan_store(uint8_t *out, CGFloat value) {
         if (!(marks[i].round & 1)) NSRectFill(NSMakeRect(NSMinX(at), NSMinY(at), NSWidth(at), corner));
         if (!(marks[i].round & 2)) NSRectFill(NSMakeRect(NSMinX(at), NSMaxY(at) - corner, NSWidth(at), corner));
     }
+    CGContextRef to = NSGraphicsContext.currentContext.CGContext;
+    for (NSUInteger i = 0; to && i < _sheets.count; i++) {
+        CGFloat top = _tops[i].doubleValue;
+        CGFloat scale = [self scaleOf:i + 1];
+        NSRect own = NSMakeRect(0, top, _width, crypt_page_size(_sheets[i]).height * scale);
+        if (!NSIntersectsRect(own, rect)) continue;
+        CGContextSaveGState(to);
+        CGContextClipToRect(to, NSIntersectionRect(own, rect));
+        CGContextTranslateCTM(to, 0, top);
+        CGContextScaleCTM(to, scale, scale);
+        crypt_page_draw(_sheets[i], to, CGRectMake(0, (NSMinY(rect) - top) / scale, _width / scale, NSHeight(rect) / scale), scale);
+        CGContextRestoreGState(to);
+    }
     NSRange glyphs = [_layout glyphRangeForBoundingRect:rect inTextContainer:_container];
     if (!glyphs.length) return;
     [_layout drawBackgroundForGlyphRange:glyphs atPoint:NSZeroPoint];
     [_layout drawGlyphsForGlyphRange:glyphs atPoint:NSZeroPoint];
 }
 @end
+
+// The plan Blood handed over last, until the call that asked for it takes it.
+static NSData *taken;
+
+uint64_t blood_crypt_print_take(const uint8_t *plan, uint64_t length) {
+    taken = plan && length <= kPlanBytes ? [NSData dataWithBytes:plan length:length] : nil;
+    return taken ? 1 : 0;
+}
+
+// The pages for a column `width` points wide, asked of Blood; `now` when they are that wide
+// already or there are no others.
+static CryptPrintPages *crypt_print_ask(CryptPrintPages *now, PrintRelay relay, uint64_t context, CGFloat width) {
+    width = floor(MAX(width, 72.0));
+    if (!relay || (now && now.width == width)) return now;
+    taken = nil;
+    uint64_t made = relay(context, (uint64_t)width);
+    NSData *plan = taken;
+    taken = nil;
+    CryptPrintPages *pages = made && plan ? [[CryptPrintPages alloc] initWithPlan:plan.bytes length:plan.length] : nil;
+    return pages ?: now;
+}
 
 // Always one page a sheet, on one side of it, whatever a preset or the panel says.
 static void crypt_print_one_sheet(NSPrintInfo *info) {
@@ -557,6 +680,8 @@ static void crypt_print_one_sheet(NSPrintInfo *info) {
 // turn or its scale changes, and it lays the text out again for what it is told.
 @interface CryptPrintView : NSView
 @property(nonatomic) CryptPrintPages *pages;
+@property(nonatomic) PrintRelay relay;
+@property(nonatomic) uint64_t context;
 @property(nonatomic, weak) NSPrintOperation *job;
 - (void)fit:(NSPrintInfo *)info;
 @end
@@ -570,7 +695,9 @@ static void crypt_print_one_sheet(NSPrintInfo *info) {
     CGFloat scale = info.scalingFactor;
     if (!(scale >= 0.1)) scale = 1.0;
     if (scale > 10.0) scale = 10.0;
-    [self.pages layoutWidth:(paper.width - info.leftMargin - info.rightMargin) / scale
+    CGFloat width = (paper.width - info.leftMargin - info.rightMargin) / scale;
+    self.pages = crypt_print_ask(self.pages, self.relay, self.context, width);
+    [self.pages layoutWidth:width
                  pageHeight:(paper.height - info.topMargin - info.bottomMargin) / scale];
     [self setFrameSize:self.pages.size];
 }
@@ -591,6 +718,12 @@ static void crypt_print_one_sheet(NSPrintInfo *info) {
     return NSMakeRect(0, at.top, self.pages.size.width, at.height);
 }
 - (void)drawRect:(NSRect)dirtyRect {
+    // A job asks for whole points: nothing of the page over or under this one shows in the last.
+    NSInteger page = NSPrintOperation.currentOperation.currentPage;
+    if (page > 0) {
+        dirtyRect = NSIntersectionRect(dirtyRect, [self rectForPage:page]);
+        NSRectClip(dirtyRect);
+    }
     [self.pages drawIn:dirtyRect];
 }
 @end
@@ -620,11 +753,11 @@ static NSPrintInfo *crypt_print_info(void) {
     return info;
 }
 
-// Shows the system's print panel for a plan, over the window behind `host`, and
-// prints what the person asks it to. 1: printed or saved. 2: the person put the
+// Shows the system's print panel for the plan `relay` answers with, over the window behind
+// `host`, and prints what the person asks it to. 1: printed or saved. 2: the person put the
 // panel away. 0: not shown (no real window the person is in, another panel up,
 // not a plan) or the job failed.
-uint64_t blood_crypt_print(uint64_t host, const uint8_t *plan, uint64_t length) {
+uint64_t blood_crypt_print(uint64_t host, PrintRelay relay, uint64_t context) {
     @autoreleasepool {
         if (!host || !NSThread.isMainThread) return 0;
         NSWindow *window = (__bridge NSWindow *)blood_mac_nswindow(host);
@@ -632,18 +765,17 @@ uint64_t blood_crypt_print(uint64_t host, const uint8_t *plan, uint64_t length) 
         if (!NSApp.isActive || NSApp.modalWindow) return 0;
         if (NSApp.keyWindow != window && NSApp.mainWindow != window) return 0;
         if (NSPrintOperation.currentOperation) return 0;
-        CryptPrintPages *pages = [[CryptPrintPages alloc] initWithPlan:plan length:length];
-        if (!pages) return 0;
         NSPrintInfo *info = crypt_print_info();
         CryptPrintView *view = [[CryptPrintView alloc] initWithFrame:NSMakeRect(0, 0, 468.0, 648.0)];
         // Paper is light, whatever the window's appearance.
         view.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
-        view.pages = pages;
+        view.relay = relay;
+        view.context = context;
         [view fit:info];
-        if (!pages.pageCount) return 0;
+        if (!view.pages.pageCount) return 0;
         NSPrintOperation *job = [NSPrintOperation printOperationWithView:view printInfo:info];
         view.job = job;
-        job.jobTitle = pages.title.length ? pages.title : @"Crypt";
+        job.jobTitle = view.pages.title.length ? view.pages.title : @"Crypt";
         job.showsPrintPanel = YES;
         job.showsProgressPanel = YES;
         job.canSpawnSeparateThread = NO;
@@ -653,18 +785,18 @@ uint64_t blood_crypt_print(uint64_t host, const uint8_t *plan, uint64_t length) 
     }
 }
 
-// Lays a plan out for paper `paper_w` by `paper_h` points (0: US Letter) inside the
-// page's least margins, and says how many pages it makes; 0 when it is not a plan.
+// Lays the plan `relay` answers with out for paper `paper_w` by `paper_h` points (0: US
+// Letter) inside the page's least margins, and says how many pages it makes; 0 for no plan.
 // For each page that fits, 16 bytes go to `out`: four little-endian u32s, its top
 // and its height in the column (quarter points), then the plan's paragraph and the
 // line its first line is. No print job, panel, window or file is involved.
-uint64_t blood_crypt_print_pages(const uint8_t *plan, uint64_t length, uint64_t paper_w, uint64_t paper_h,
+uint64_t blood_crypt_print_pages(PrintRelay relay, uint64_t context, uint64_t paper_w, uint64_t paper_h,
                                  uint8_t *out, uint64_t capacity) {
     @autoreleasepool {
         CGFloat width = paper_w ? (CGFloat)paper_w : 612.0;
         CGFloat height = paper_h ? (CGFloat)paper_h : 792.0;
         if (width < 144.0 || width > 14400.0 || height < 144.0 || height > 14400.0) return 0;
-        CryptPrintPages *pages = [[CryptPrintPages alloc] initWithPlan:plan length:length];
+        CryptPrintPages *pages = crypt_print_ask(nil, relay, context, width - 2.0 * kMarginX);
         if (!pages) return 0;
         [pages layoutWidth:width - 2.0 * kMarginX pageHeight:height - 2.0 * kMarginY];
         NSUInteger count = pages.pageCount;

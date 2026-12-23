@@ -1,0 +1,487 @@
+/// Whose colours a message is shown in, and the recolouring of the one kind that takes the app's.
+///
+/// A message nobody designed (white, nearly white or no ground, neutral text, the odd coloured word, photos, a
+/// signature) takes the app's colours, so ordinary mail looks like the app in light and dark. One whose
+/// sender ships dark styles that really read is shown in them when the app is dark, and so is one that is
+/// dark whatever the app is. Everything else was designed for a light page and stays exactly so; the pane
+/// turns light for it. Nothing is ever half inverted.
+namespace page
+
+priv fn sht_spread(c: u32) -> u32 {
+    let r = (c >> 16) & 255
+    let g = (c >> 8) & 255
+    let b = c & 255
+    let hi = if r > g { if r > b { r } else { b } } else if g > b { g } else { b }
+    let lo = if r < g { if r < b { r } else { b } } else if g < b { g } else { b }
+    hi - lo
+}
+
+/// Red, green and blue close enough together to be a grey (at most 24 of 255 apart).
+pub fn is_neutral(c: u32) -> bool { sht_spread(c) <= 24 }
+
+/// The same of text, where a slate grey and a black with a tint in it mean no colour either.
+priv fn sht_plain_ink(c: u32) -> bool { sht_spread(c) <= 40 || paper.luma(c) < 0.03 }
+
+// ---- The verdict ----
+
+priv const SHT_COLS: u64 = 24
+priv const SHT_ROWS: u64 = 64
+priv const SHT_FIELDS: f32 = 1536.0
+/// Fields painted, or marks looked through for the words on a page, before a page built to be slow is let be.
+priv const SHT_STEPS: u64 = 2000000
+/// A ground lighter than this is light in a dark page.
+priv const SHT_LIGHT: f32 = 0.35
+
+/// The page seen from far away: the colour on top at the middle of each of 24 by 64 fields down to `h`, 0 under a
+/// picture. Shares of the page are counted here, where nothing is counted twice.
+priv struct ShtMap { ink: [u32; 1536] }
+
+/// Of `n` fields that share `room`, those whose middle lies between `from` and `to`.
+priv fn sht_span(from: f32, to: f32, room: f32, n: u64) -> (u64, u64) {
+    let each = room / n.to_f32()
+    let a = std.f32.ceil(between(0.0, from / each - 0.5, n.to_f32())).to_u64()
+    let b = std.f32.ceil(between(0.0, to / each - 0.5, n.to_f32())).to_u64()
+    (a, b)
+}
+
+/// With `dark` it is the page `settle` would leave: what is bare, or only has a light page under it, is dark. And it
+/// is as wide as what stands on it, or a wider pane would be another answer.
+priv fn sht_map(p: Page, h: f32, dark: bool) -> ShtMap {
+    let map = ShtMap { ink: [if dark { 0xff000000 } else { 0xffffffff }; 1536] }
+    let left: f32 = if dark { p.w } else { 0.0 }
+    let right: f32 = if dark { 0.0 } else { p.w }
+    if dark {
+        for f in p.frags {
+            left = lesser(left, f.x)
+            right = greater(right, f.x + f.w)
+        }
+        for m in p.marks {
+            if m.at.w > p.w - 1.0 { continue }
+            left = lesser(left, m.at.x)
+            right = greater(right, m.at.x + m.at.w)
+        }
+    }
+    if !(h > 0.0) || !(right > left) { return map }
+    let steps: u64 = 0
+    let gone: Vec<bool> = if dark { sht_forgotten(p) } else { [] }
+    for k in 0..p.marks.len() {
+        let m = p.marks[k]
+        if steps > SHT_STEPS { break }
+        let picture = m.kind is .Picture | .Backdrop
+        if !picture && !(m.kind is .Fill) { continue }
+        if dark && gone[k] { continue }
+        let (x0, x1) = sht_span(m.at.x - left, m.at.x + m.at.w - left, right - left, SHT_COLS)
+        let (y0, y1) = sht_span(m.at.y, m.at.y + m.at.h, h, SHT_ROWS)
+        steps += (y1 - y0) * (x1 - x0)
+        for y in y0..y1 { for x in x0..x1 {
+            let i = y * SHT_COLS + x
+            map.ink[i] = if picture { 0 } else { lay_over(m.ink, map.ink[i] | 0xff000000, m.alpha) }
+        } }
+    }
+    map
+}
+
+/// The width of a designed page's column.
+priv fn sht_column(l: Len) -> bool { (l.kind is .Px) && l.px >= 320.0 && l.px <= 900.0 }
+
+/// The share of the characters before byte `stop` that stand in a centred column of a set width: what every template
+/// has, and no mail a person wrote.
+priv fn sht_in_column(t: Tree, stop: u32) -> f32 {
+    let held: Vec<bool> = std.Vec.filled<bool>(t.boxes.len(), false)
+    let all: f32 = 0.0
+    let in: f32 = 0.0
+    for b in 1..t.boxes.len() {
+        let x = t.boxes[b]
+        if x.at >= stop { break }
+        let up = x.parent.to_u64()
+        if x.kind is .Text {
+            let n = (x.stop - x.at).to_f32()
+            all += n
+            if held[up] { in += n }
+            continue
+        }
+        // A sheet of pictures says nothing, and is judged by where they stand.
+        if x.kind is .Picture {
+            all += 1.0
+            if held[up] { in += 1.0 }
+            continue
+        }
+        let s = t.style(b)
+        let middle = (s.margin.left.is_auto() && s.margin.right.is_auto()) || (t.style(up).align is .BoxCenter)
+        held[b] = held[up] || (middle && !(x.kind is .Inline) && (sht_column(s.w) || sht_column(s.max_w)))
+    }
+    if all > 0.0 { in / all } else { 0.0 }
+}
+
+/// The verdict on a message by the page it makes on a desktop in light. `Adaptive` when nothing in it was designed;
+/// `SenderDark` when it is dark by design; else `LightOnly`. A reply is judged by what is said above the
+/// history it quotes. Only what is seen counts, and pictures count by the size the sender gave them, so the
+/// answer never changes when one arrives.
+pub fn judge(t: Tree, p: Page) -> Tone {
+    let said = false
+    if p.fold_y > 0.0 { for f in p.frags { if f.start < p.fold_at { said = true } } }
+    let to = if said { p.fold_y } else { p.h }
+    let grey: f32 = 0.0
+    let dark: f32 = 0.0
+    let pictures: f32 = 0.0
+    let sole = sht_sole(p, to)
+    for c in sht_map(p, to, false).ink {
+        if c == 0 {
+            pictures += 1.0
+            continue
+        }
+        let l = paper.luma(c)
+        if l < 0.2 { dark += 1.0 } else if l < 0.98 && is_neutral(c) && c != sole { grey += 1.0 }
+    }
+    if dark > 0.0 && dark >= 0.9 * (SHT_FIELDS - pictures) && sht_on_dark(p).1 >= 0.7 { return .SenderDark }
+    // A word over a picture or a gradient cannot be recoloured, wherever it stands.
+    for f in p.frags { if p.looks[f.look.to_u64()].over != 0 { return .LightOnly } }
+    let solid: f32 = 0.0
+    let large: u64 = 0
+    // Of those, the ones to press.
+    let linked: u64 = 0
+    let pressed: f32 = 0.0
+    for m in p.marks {
+        if m.at.y >= to { continue }
+        let size = m.at.w * m.at.h
+        match m.kind {
+            // A button, a badge or a band in a colour or in black; not a rule, and not a stripe under a heading.
+            .Fill => if alpha(m.ink) > 25 && size >= 400.0 && m.at.h > 8.0 && m.at.w > 8.0 && (!is_neutral(m.ink) || paper.luma(m.ink) < 0.2) { solid += size }
+            .Blend | .Backdrop => if size >= 400.0 { return .LightOnly }
+            .Picture => if m.at.w > 64.0 && m.at.h > 64.0 {
+                large += 1
+                if m.link != 0 {
+                    linked += 1
+                    pressed += size
+                }
+            }
+            _ => ()
+        }
+    }
+    // Outside a template's column pictures are photos and logos, unless the page is made of pictures to press, and one
+    // small button is a signature's. One picture to press is a video somebody sent.
+    let designed = if sht_in_column(t, if said { p.fold_at } else { NONE }) > 0.25 {
+        solid > 0.0 || grey > 0.2 * SHT_FIELDS || pictures > 0.2 * SHT_FIELDS || large > 3
+    } else { solid > 12000.0 || grey > 0.25 * SHT_FIELDS || (linked > 2 && pressed > 0.25 * p.w * to) }
+    if designed { .LightOnly } else { .Adaptive }
+}
+
+/// The one near-white ground a whole page lies on, with nothing white on it: that is the sender's page, not a design. 0
+/// when there is none.
+priv fn sht_sole(p: Page, h: f32) -> u32 {
+    for m in p.marks {
+        if !sht_under_all(p, m) || !is_neutral(m.ink) || paper.luma(m.ink) < 0.88 { continue }
+        let on: f32 = 0.0
+        let all: f32 = 0.0
+        for c in sht_map(p, h, false).ink {
+            if c != 0 { all += 1.0 }
+            if c == m.ink { on += 1.0 }
+        }
+        return if on > 0.0 && on >= 0.9 * all { m.ink } else { 0 }
+    }
+    0
+}
+
+/// Whether a page laid out with the sender's dark styles is one to show. At least 70% of its characters stand on a
+/// dark ground, and as many have a contrast of 3 or more with it: `settle` mends the rest, and more would mean that
+/// nobody looked at it. And it is dark where it is seen first: white bands and cards on black, over a long dark
+/// footer, are better on the light page they were made for.
+pub fn reads_dark(p: Page) -> bool {
+    let (clear, dark) = sht_on_dark(p)
+    if clear < 0.7 || dark < 0.7 { return false }
+    let map = sht_map(p, p.h, true)
+    let half = SHT_COLS * SHT_ROWS / 2
+    let light: f32 = 0.0
+    let all: f32 = 0.0
+    for i in 0..half {
+        let c = map.ink[i]
+        if c == 0 { continue }
+        all += 1.0
+        if paper.luma(c) > SHT_LIGHT { light += 1.0 }
+    }
+    // Of what is no picture; and where all but a little is pictures, that little says nothing.
+    light * 3.0 <= all || light < 0.1 * half.to_f32()
+}
+
+/// Of the characters of a page, those that read and those on a dark ground.
+priv fn sht_on_dark(p: Page) -> (f32, f32) {
+    let all: f32 = 0.0
+    let dark: f32 = 0.0
+    let clear: f32 = 0.0
+    for f in p.frags {
+        let k = p.looks[f.look.to_u64()]
+        let n = (f.end - f.start).to_f32()
+        all += n
+        if paper.luma(k.ground) < 0.2 { dark += n }
+        if k.over != 0 || paper.contrast(k.ink, k.ground) >= 3.0 { clear += n }
+    }
+    if all > 0.0 { (clear / all, dark / all) } else { (0.0, 0.0) }
+}
+
+// ---- Colours ----
+
+/// Text in the very colour of its ground is hidden on purpose, and stays so.
+priv fn sht_hidden(k: Look) -> bool { k.over == 0 && paper.contrast(k.ink, k.ground) < 1.05 }
+
+/// Whether mark `m` lies under the whole page: the sender's own page, not something on it.
+priv fn sht_under_all(p: Page, m: Mark) -> bool {
+    (m.kind is .Fill) && alpha(m.ink) == 255 && m.alpha >= 1.0 && m.at.x < 1.0 && m.at.x + m.at.w > p.w - 1.0 && m.at.h > 0.8 * p.h
+}
+
+/// The light grounds of a dark page that its sender forgot: one under the whole page, or a band across it on which nothing
+/// stands but a dark column as high as the band, of one piece or of several, one under another.
+priv fn sht_forgotten(p: Page) -> Vec<bool> {
+    let out: Vec<bool> = std.Vec.filled<bool>(p.marks.len(), false)
+    let steps: u64 = 0
+    for i in 0..p.marks.len() {
+        let m = p.marks[i]
+        if !(m.kind is .Fill) || alpha(m.ink) < 255 || m.alpha < 1.0 || paper.luma(m.ink) <= SHT_LIGHT { continue }
+        if sht_under_all(p, m) {
+            out[i] = true
+            continue
+        }
+        if m.at.x >= 1.0 || m.at.x + m.at.w <= p.w - 1.0 { continue }
+        // How far down the column goes so far.
+        let low = m.at.y
+        let end = m.at.y + m.at.h
+        let j = i + 1
+        while j < p.marks.len() && steps < SHT_STEPS && low < end - 1.0 {
+            let c = p.marks[j]
+            j += 1
+            steps += 1
+            if !(c.kind is .Fill) || alpha(c.ink) < 255 || c.alpha < 1.0 || paper.luma(c.ink) >= 0.2 || c.at.w < m.at.w / 2.0 { continue }
+            if c.at.y < low + 1.0 { low = greater(low, c.at.y + c.at.h) }
+        }
+        out[i] = low >= end - 1.0
+    }
+    out
+}
+
+/// The least contrast coloured text is lightened or darkened to: large type reads at less, and its colour is the brand's.
+priv fn sht_least(k: Look) -> f32 { if k.size >= 24.0 || (k.size >= 18.5 && k.weight >= 700) { 3.0 } else { 4.5 } }
+
+/// Finishes a page that keeps the sender's colours, and says what the pane around it takes: the colour under the
+/// whole page. A page designed for light is not touched. Of a dark one, two things its sender overlooked are
+/// mended: a page or a band left light behind dark content becomes the app's, and a word nobody can read is lightened.
+pub fn settle(mut p: Page, tone: Tone, pal: paper.Palette) {
+    p.sheet.tone = tone
+    p.sheet.dark = tone is .SenderDark
+    if p.sheet.dark { sht_darken(mut p, pal) }
+    for m in p.marks {
+        // The pane never turns dark for a message that is not.
+        if sht_under_all(p, m) && (p.sheet.dark || paper.luma(m.ink) > 0.5) {
+            p.sheet.paper = m.ink
+            break
+        }
+    }
+    if !p.sheet.dark { return }
+    for i in 0..p.looks.len() {
+        let k = p.looks[i]
+        if k.over != 0 || sht_hidden(k) || paper.contrast(k.ink, k.ground) >= (if is_neutral(k.ink) { 3.0 } else { sht_least(k) }) { continue }
+        k.ink = paper.readable(k.ink, k.ground, sht_least(k))
+        if k.deco != 0 { k.deco_ink = k.ink }
+        p.looks[i] = k
+    }
+}
+
+/// Takes a light page from behind dark content, and gives the words that stood on it the app's text colour.
+priv fn sht_darken(mut p: Page, pal: paper.Palette) {
+    let light = sht_forgotten(p)
+    let any = false
+    for i in 0..light.len() { any = any || light[i] }
+    if !any { return }
+    p.sheet.paper = pal.page
+    // Per look, 1 + the one its words on the bare page wear.
+    let bare: Vec<u32> = std.Vec.filled<u32>(p.looks.len(), 0)
+    let steps: u64 = 0
+    for i in 0..p.frags.len() {
+        let f = p.frags[i]
+        p.frags[i].look = sht_bare(mut p, light, mut bare, Rect { x: f.x, y: f.y, w: f.w, h: f.h }, f.look, mut steps, pal)
+    }
+    // The bullets and numbers of lists are marks, and so are pictures, whose descriptions stand in for them.
+    for i in 0..p.marks.len() {
+        let m = p.marks[i]
+        if (m.kind is .Bullet) || ((m.kind is .Picture) && p.images[m.of.to_u64()].alt != "") { p.marks[i].look = sht_bare(mut p, light, mut bare, m.at, m.look, mut steps, pal) }
+    }
+    for i in 0..p.marks.len() { if light[i] { p.marks[i].ink = 0 } }
+}
+
+/// The look of what stands at `r` in `look` once the marks in `light` are gone: its own when it stands on another.
+priv fn sht_bare(mut p: Page, light: Vec<bool>, mut bare: Vec<u32>, r: Rect, look: u32, mut steps: u64, pal: paper.Palette) -> u32 {
+    let at = look.to_u64()
+    let k = p.looks[at]
+    // A look made here stands on the app's page already.
+    if at >= bare.len() || k.over != 0 || paper.luma(k.ground) <= SHT_LIGHT || steps > SHT_STEPS { return look }
+    let x = r.x + r.w / 2.0
+    let y = r.y + r.h / 2.0
+    let j = p.marks.len()
+    while j > 0 {
+        j -= 1
+        steps += 1
+        let m = p.marks[j]
+        if (m.kind is .Fill) && alpha(m.ink) > 0 && m.at.x <= x && m.at.y <= y && m.at.x + m.at.w >= x && m.at.y + m.at.h >= y { break }
+    }
+    if p.marks.len() == 0 || !light[j] { return look }
+    if bare[at] == 0 {
+        let ink = if sht_hidden(k) { pal.page } else if sht_plain_ink(k.ink) { sht_level(paper.contrast(k.ink, k.ground), pal) } else { paper.readable(k.ink, pal.page, sht_least(k)) }
+        p.looks.push(Look { ink, deco_ink: if k.deco != 0 { ink } else { 0 }, ground: pal.page, ..k })
+        bare[at] = p.looks.len().to_u32()
+    }
+    bare[at] - 1
+}
+
+/// What the app has for a ground the sender painted. White is the page and grey a raised panel; in the dark
+/// black, which would sink into the page, stands out of it instead and a pale colour becomes a dark tint of itself.
+/// Vivid colours stay.
+priv fn sht_ground(c: u32, pal: paper.Palette, dark: bool) -> u32 {
+    let l = paper.luma(c)
+    if !is_neutral(c) { return paper.band(c, dark) }
+    if l > 0.96 { return pal.page }
+    if l > (if dark { 0.2 } else { 0.8 }) { return pal.well }
+    if dark { pal.bar } else { c }
+}
+
+/// How far neutral text stood from its ground, at its usual strength in this message: text, quieter, or faint.
+priv fn sht_level(c: f32, pal: paper.Palette) -> u32 { if c >= 6.9 { pal.text } else if c >= 3.9 { pal.muted } else { pal.faint } }
+
+/// The contrast a message's plain text has: that of the first neutral words as large as its main text, or what a quarter
+/// of such text has at least, whichever is more. Small print is not asked, nor is a heading. A sender whose every
+/// word is grey means it as plain text; one who has black for the message and grey for what stands under it does
+/// not.
+priv fn sht_usual(p: Page) -> f32 {
+    let sizes: [f32; 81] = [0.0; 81]
+    let at: [f32; 22] = [0.0; 22]
+    let all: f32 = 0.0
+    let first: f32 = 0.0
+    let main: f32 = 0.0
+    for round in 0..2u64 {
+        for f in p.frags {
+            let k = p.looks[f.look.to_u64()]
+            if !sht_plain_ink(k.ink) || sht_hidden(k) || (round == 1 && k.size < main) { continue }
+            let n = (f.end - f.start).to_f32()
+            let c = paper.contrast(k.ink, k.ground)
+            all += n
+            if round == 0 {
+                let i = size_step(k.size)
+                sizes[i] = sizes[i] + n
+                continue
+            }
+            at[c.to_u64()] = at[c.to_u64()] + n
+            if first == 0.0 && k.size <= main * 1.3 { first = c }
+        }
+        if round == 0 {
+            main = main_size(sizes, all) - 0.25
+            all = 0.0
+        }
+    }
+    let sum: f32 = 0.0
+    let i: u64 = 21
+    while i > 1 {
+        sum += at[i]
+        if sum * 4.0 >= all { break }
+        i -= 1
+    }
+    greater(first, i.to_f32())
+}
+
+/// Whether frame `m` is the outline of a button: dark on all four sides, small, and round something to press.
+priv fn sht_button(p: Page, m: Mark, mut steps: u64) -> bool {
+    let b = p.frames[m.of.to_u64()].border
+    for s in [b.top, b.right, b.bottom, b.left] { if s.w == 0.0 || alpha(s.ink) < 255 || !is_neutral(s.ink) || paper.luma(s.ink) > 0.1 { return false } }
+    if m.at.h < 20.0 || m.at.h > 72.0 || m.at.w > 400.0 { return false }
+    if m.link != 0 { return true }
+    for f in p.frags {
+        steps += 1
+        if steps > SHT_STEPS { return false }
+        if f.link != 0 && f.x >= m.at.x && f.y >= m.at.y && f.x + f.w <= m.at.x + m.at.w && f.y + f.h <= m.at.y + m.at.h { return true }
+    }
+    false
+}
+
+/// One side of a border: a hairline of the app's for a grey one, stronger for a dark one, a colour as it is
+/// where it shows.
+priv fn sht_pen(p: Pen, pal: paper.Palette, alone: bool) -> Pen {
+    if p.w == 0.0 || alpha(p.ink) == 0 { return p }
+    let c = lay_over(p.ink, 0xffffffff, 1.0)
+    let l = paper.luma(c)
+    if !is_neutral(c) { return Pen { ink: paper.readable(c, pal.page, 2.0), ..p } }
+    // The app's lines are flat.
+    let kind = if p.kind is .Inset | .Outset | .Groove | .Ridge { PenKind.Solid } else { p.kind }
+    Pen { ink: if l > 0.96 { 0 } else if alone || l < 0.3 { pal.bar } else { pal.rule }, kind, ..p }
+}
+
+/// Puts an `Adaptive` page into the app's colours. Grounds become the app's (`sht_ground`), neutral text its
+/// text, muted and faint inks by how strong it was, links its link colour, and any other coloured word keeps
+/// its hue, lightened or darkened only as far as it takes to read.
+pub fn adapt(mut p: Page, pal: paper.Palette, dark: bool) {
+    let usual = sht_usual(p)
+    let gain = if usual < 7.0 { 7.0 / greater(1.0, usual) } else { 1.0 }
+    let sole = sht_sole(p, p.h)
+    // What was painted and stays, for white to cover.
+    let kept: Vec<Rect> = []
+    for i in 0..p.marks.len() {
+        let m = p.marks[i]
+        if !(m.kind is .Fill) || alpha(m.ink) == 0 { continue }
+        let ink = if m.ink == sole { pal.page } else { sht_ground(lay_over(m.ink, 0xffffffff, 1.0), pal, dark) }
+        let rule = m.at.h <= 3.0 || m.at.w <= 3.0
+        if ink == pal.page {
+            let under = false
+            for r in kept { if r.x < m.at.x + m.at.w && m.at.x < r.x + r.w && r.y < m.at.y + m.at.h && m.at.y < r.y + r.h { under = true } }
+            if !under { ink = 0 }
+        } else if rule && is_neutral(m.ink) { ink = pal.rule } else if kept.len() < 256 { kept.push(m.at) }
+        p.marks[i].ink = ink
+    }
+    let steps: u64 = 0
+    for m in p.marks {
+        if !(m.kind is .Frame) { continue }
+        let i = m.of.to_u64()
+        let b = p.frames[i].border
+        if sht_button(p, m, mut steps) {
+            let ink = pal.muted
+            p.frames[i].border = Border { top: Pen { ink, ..b.top }, right: Pen { ink, ..b.right }, bottom: Pen { ink, ..b.bottom }, left: Pen { ink, ..b.left } }
+            continue
+        }
+        // The bar beside a quotation; a line between two cells is a left side too, and all there is of its box.
+        let alone = b.top.w == 0.0 && b.right.w == 0.0 && b.bottom.w == 0.0 && m.at.w > b.left.w
+        p.frames[i].border = Border { top: sht_pen(b.top, pal, false), right: sht_pen(b.right, pal, false), bottom: sht_pen(b.bottom, pal, false), left: sht_pen(b.left, pal, alone) }
+    }
+    let linked: Vec<bool> = std.Vec.filled<bool>(p.looks.len(), false)
+    for f in p.frags { if f.link != 0 { linked[f.look.to_u64()] = true } }
+    for i in 0..p.looks.len() {
+        let k = p.looks[i]
+        let ground = if k.ground == sole { pal.page } else { sht_ground(k.ground, pal, dark) }
+        let plain = ground != k.ground || ground == pal.page || ground == pal.well
+        let c = paper.contrast(k.ink, k.ground)
+        let blue = (k.ink & 255) > ((k.ink >> 16) & 255) + 40 && (k.ink & 255) > ((k.ink >> 8) & 255) + 20
+        let quiet = sht_plain_ink(k.ink)
+        let deco = k.deco_ink == k.ink || is_neutral(k.deco_ink)
+        k.ink = if sht_hidden(k) { ground }
+            else if plain && linked[i] && blue { pal.link }
+            else if plain && quiet { sht_level(c * gain, pal) }
+            else { paper.readable(k.ink, ground, if plain { sht_least(k) } else { 3.0 }) }
+        if k.deco != 0 { k.deco_ink = if deco { k.ink } else { paper.readable(k.deco_ink, ground, 3.0) } }
+        k.ground = ground
+        p.looks[i] = k
+    }
+    p.sheet = Sheet { tone: .Adaptive, dark, paper: pal.page, ink: pal.text, link: pal.link }
+}
+
+/// The light plate picture mark `i` needs under it: its ink is dark on a clear ground (`Image.plate`, which the
+/// host sets with its texels) and it stands on a dark one.
+pub fn plate_under(p: Page, i: u64) -> Option<Mark> {
+    let m = p.marks[i]
+    if !(m.kind is .Picture) || !p.sheet.dark || !p.images[m.of.to_u64()].plate { return .None }
+    let ground = p.sheet.paper
+    let x = m.at.x + m.at.w / 2.0
+    let y = m.at.y + m.at.h / 2.0
+    for k in 0..i {
+        let q = p.marks[k]
+        if (q.kind is .Fill) && alpha(q.ink) > 0 && q.at.x < x && q.at.y < y && q.at.x + q.at.w > x && q.at.y + q.at.h > y { ground = lay_over(q.ink, ground, q.alpha) }
+    }
+    if paper.luma(ground) >= 0.35 { return .None }
+    let out: f32 = if m.at.w <= 24.0 && m.at.h <= 24.0 { 2.0 } else { 6.0 }
+    .Some(Mark {
+        kind: .Fill, at: Rect { x: m.at.x - out, y: m.at.y - out, w: m.at.w + 2.0 * out, h: m.at.h + 2.0 * out }
+        radii: Radii { tl: 6.0, tr: 6.0, br: 6.0, bl: 6.0 }, ink: 0xffececec, clip: m.clip
+    })
+}

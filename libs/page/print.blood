@@ -1,0 +1,297 @@
+/// A `Page` for a printer: all it paints as one list of bytes, back to front, which the host's print view draws with
+/// the system's own shapes and type (on the Mac client/mac/printing_page.m). Nothing is laid out here, and
+/// what the window's painter has to go round about (paint.blood) is said plainly: a paper can draw a line over a
+/// picture.
+///
+/// Integers and `f32`s are little-endian, lengths are the page's pixels, colours `0xAARRGGBB`. An item is its kind
+/// (u8); for all but the first and the last the rectangle it paints in (4 f32) and, but for text, its corners (4 f32,
+/// from the top left round); then:
+///
+///   1 clip      u8 count, then for each the rectangle and corners that all after it is cut to; none ends the last
+///   2 fill      u32 ink
+///   3 border    top, right, bottom and left: f32 width, u32 ink, u8 0 solid, 1 dashed or 2 dotted
+///   4 gradient  f32 degrees clockwise from upward, u8 round, u32 count, then for each stop f32 place, u32 ink
+///   5 picture   u32 number, or all ones for one that is not here; 4 f32 where one copy stands; u8 1 repeats across
+///               + 2 down + 4 behind a box, f32 opacity
+///   6 text      u8 1 a heading, u8 face, u32 ink, f32 baseline, f32 size, f32 letter spacing, f32 width or 0,
+///               u32 bytes, UTF-8
+///   7 face      u8 face, u8 weight, u8 bytes, the name the window looked it up by, empty for the system's own
+namespace page
+
+priv const PRT_CLIP: u8 = 1
+priv const PRT_FILL: u8 = 2
+priv const PRT_BORDER: u8 = 3
+priv const PRT_BLEND: u8 = 4
+priv const PRT_PICTURE: u8 = 5
+priv const PRT_TEXT: u8 = 6
+priv const PRT_FACE: u8 = 7
+
+/// Type this large is a heading, whatever its sender wrote it as: a sheet does not end under one.
+priv const PRT_HEAD: f32 = 19.0
+
+/// A picture that is not here is missed when neither side is under this: smaller ones only hold others apart.
+priv const PRT_SEEN: f32 = 8.0
+
+/// The ink of what a picture that is not here says it shows.
+priv const PRT_QUIET: u32 = 0xff6e6e73
+
+/// The list being written: the clip in force, and the faces it has named.
+priv struct PrtList { bytes: std.bytes.Bytes, clip: u32 = 0, named: [bool; 256] = [false; 256] }
+
+priv fn PrtList.px(mut o: PrtList, v: f32) { o.bytes.push_u32_le(v.to_bits()) }
+
+priv fn PrtList.rect(mut o: PrtList, r: Rect) {
+    o.px(r.x)
+    o.px(r.y)
+    o.px(r.w)
+    o.px(r.h)
+}
+
+priv fn PrtList.turns(mut o: PrtList, q: Radii) {
+    o.px(q.tl)
+    o.px(q.tr)
+    o.px(q.br)
+    o.px(q.bl)
+}
+
+/// Cuts what follows to clip `k` of the page and those around it.
+priv fn PrtList.cut(mut o: PrtList, p: Page, k: u32) {
+    if o.clip == k { return }
+    o.clip = k
+    let n: u64 = 0
+    let i = k
+    while i != 0 && n < 255 {
+        n += 1
+        i = p.clips[(i - 1).to_u64()].under
+    }
+    o.bytes.push_byte(PRT_CLIP)
+    o.bytes.push_byte(n.to_u8())
+    i = k
+    for _ in 0..n {
+        let c = p.clips[(i - 1).to_u64()]
+        o.rect(c.at)
+        o.turns(c.radii)
+        i = c.under
+    }
+}
+
+/// `c` at `opacity`.
+priv fn prt_ink(c: u32, opacity: f32) -> u32 { ((alpha(c).to_f32() * between(0.0, opacity, 1.0) + 0.5).to_u32() << 24) | (c & 0xffffff) }
+
+priv fn PrtList.fill(mut o: PrtList, r: Rect, q: Radii, ink: u32) {
+    if alpha(ink) == 0 || !(r.w > 0.0) || !(r.h > 0.0) { return }
+    o.bytes.push_byte(PRT_FILL)
+    o.rect(r)
+    o.turns(q)
+    o.bytes.push_u32_le(ink)
+}
+
+priv fn PrtList.border(mut o: PrtList, b: Border, r: Rect, q: Radii, opacity: f32) {
+    o.bytes.push_byte(PRT_BORDER)
+    o.rect(r)
+    o.turns(q)
+    for p in [b.top, b.right, b.bottom, b.left] {
+        o.px(p.w)
+        o.bytes.push_u32_le(prt_ink(p.ink, opacity))
+        o.bytes.push_byte(match p.kind { .Dashed => 1, .Dotted => 2, _ => 0 })
+    }
+}
+
+/// A border round `r`: one of two lines is two borders, one inside the other.
+priv fn PrtList.frame(mut o: PrtList, b: Border, r: Rect, q: Radii, opacity: f32) {
+    o.border(pnt_all_plain(b, false), r, q, opacity)
+    if !(pnt_two(b.top) || pnt_two(b.right) || pnt_two(b.bottom) || pnt_two(b.left)) { return }
+    let c = pnt_all_plain(b, true)
+    let x = b.left.w - c.left.w
+    let y = b.top.w - c.top.w
+    let at = Rect { x: r.x + x, y: r.y + y, w: greater(0.0, r.w - x - b.right.w + c.right.w), h: greater(0.0, r.h - y - b.bottom.w + c.bottom.w) }
+    o.border(c, at, Radii { tl: greater(0.0, q.tl - x), tr: greater(0.0, q.tr - y), br: greater(0.0, q.br - y), bl: greater(0.0, q.bl - x) }, opacity)
+}
+
+priv fn PrtList.blend(mut o: PrtList, p: Page, m: Mark, r: Rect, q: Radii) {
+    let b = p.blends[m.of.to_u64()]
+    let stops = p.stops_of(b)
+    if stops.len() == 0 { return }
+    o.bytes.push_byte(PRT_BLEND)
+    o.rect(r)
+    o.turns(q)
+    o.px(b.angle)
+    o.bytes.push_byte(if b.radial { 1 } else { 0 })
+    o.bytes.push_u32_le(stops.len().to_u32())
+    for s in stops {
+        o.px(s.at)
+        o.bytes.push_u32_le(prt_ink(s.ink, m.alpha))
+    }
+}
+
+/// How a stretch of text is set: `w` is how wide it was laid out, 0 when it is as wide as its font makes it.
+@derive(Copy)
+priv struct PrtType { slot: u8, ink: u32, size: f32, letter: f32 = 0.0, w: f32 = 0.0, head: bool = false }
+
+/// `text` in the font box `r`, its pen at the left end of the baseline `base`.
+priv fn PrtList.text(mut o: PrtList, faces: Faces, text: str, r: Rect, base: f32, t: PrtType) {
+    let slot = t.slot
+    if text.len() == 0 { return }
+    if !o.named[slot.to_u64()] {
+        o.named[slot.to_u64()] = true
+        let (spec, weight) = faces.spec(slot)
+        o.bytes.push_byte(PRT_FACE)
+        o.bytes.push_byte(slot)
+        o.bytes.push_byte(weight)
+        o.bytes.push_byte(spec.len().to_u8())
+        o.bytes.push_str(spec)
+    }
+    o.bytes.push_byte(PRT_TEXT)
+    o.rect(r)
+    o.bytes.push_byte(if t.head { 1 } else { 0 })
+    o.bytes.push_byte(slot)
+    o.bytes.push_u32_le(t.ink)
+    o.px(base)
+    o.px(t.size)
+    o.px(t.letter)
+    o.px(t.w)
+    o.bytes.push_u32_le(text.len().to_u32())
+    o.bytes.push_str(text)
+}
+
+priv fn PrtList.picture(mut o: PrtList, k: Mark, r: Rect, q: Radii, t: Tile, number: u32) {
+    o.bytes.push_byte(PRT_PICTURE)
+    o.rect(r)
+    o.turns(q)
+    o.bytes.push_u32_le(number)
+    o.rect(t.at)
+    let ways: u8 = match t.repeat { .None => 0, .X => 1, .Y => 2, .Both => 3 }
+    o.bytes.push_byte(if k.kind is .Backdrop { ways | 4 } else { ways })
+    o.px(k.alpha)
+}
+
+/// The room of picture `i`, which is not here, with as much of what its sender says it shows as goes on one line.
+priv fn PrtList.missing<M: Measure>(mut o: PrtList, p: Page, faces: Faces, m: M, i: u64) {
+    let k = p.marks[i]
+    o.picture(k, k.at, k.radii, Tile { at: k.at, repeat: .None }, NONE)
+    let alt = p.images[k.of.to_u64()].alt
+    let size: f32 = 11.0
+    let air: f32 = 4.0
+    let font = Measure.metrics(m, 0, size)
+    let tall = font.ascent + font.descent
+    if alt == "" || k.at.h < tall || k.at.w < 8.0 * size { return }
+    let at: u64 = 0
+    let line = alt.clone()
+    while Measure.width(m, line, 0, size) > k.at.w - 2.0 * air {
+        // From more letters than ever go on such a line, one by one.
+        at = std.text.floor_char_boundary(alt, if at == 0 { std.num.min<u64>(alt.len() - 1, (k.at.w / size * 4.0).to_u64()) } else { at - 1 })
+        if at == 0 { return }
+        line = "${alt[0..at].trim_end()}\u{2026}"
+    }
+    let y = k.at.y + lesser(air, (k.at.h - tall) / 2.0)
+    // The solid colour it stands on.
+    let ground: u32 = 0xffffffff
+    let j = i
+    while j > 0 {
+        j -= 1
+        let g = p.marks[j]
+        if !(g.kind is .Fill) || alpha(g.ink) < 255 || g.at.x > k.at.x + 1.0 || g.at.y > y || g.at.x + g.at.w < k.at.x + k.at.w - 1.0 || g.at.y + g.at.h < y + tall { continue }
+        ground = g.ink
+        break
+    }
+    o.text(faces, line, Rect { x: k.at.x + air, y, w: k.at.w - 2.0 * air, h: tall }, y + font.ascent, PrtType { slot: 0, ink: paper.readable(PRT_QUIET, ground, 4.5) | 0xff000000, size })
+}
+
+/// The marker of a list item, as paint.blood sets it: a number ends where the item's text starts.
+priv fn PrtList.bullet<M: Measure>(mut o: PrtList, p: Page, faces: Faces, m: M, k: Mark) {
+    let s = p.looks[k.look.to_u64()]
+    let ink = prt_ink(s.ink, k.alpha)
+    let turn = k.at.w / 2.0
+    match k.bullet {
+        .Disc => o.fill(k.at, Radii { tl: turn, tr: turn, br: turn, bl: turn }, ink)
+        .Square => o.fill(k.at, Radii {}, ink)
+        .Circle => {
+            let pen = Pen { w: 1.0, ink, kind: .Solid }
+            o.border(Border { top: pen, right: pen, bottom: pen, left: pen }, k.at, Radii { tl: turn, tr: turn, br: turn, bl: turn }, 1.0)
+        }
+        .None => ()
+        _ => {
+            let text = marker_text(k.bullet, k.of)
+            let x = if k.fit is .None { k.at.x } else { k.at.x + k.at.w - Measure.width(m, text, s.slot, s.size) }
+            let base = k.at.y + Measure.metrics(m, s.slot, s.size).ascent
+            o.text(faces, text, Rect { x, ..k.at }, base, PrtType { slot: s.slot, ink, size: s.size })
+        }
+    }
+}
+
+/// The lines under, over and through frag `i`: where paint.blood has them, but not moved to whole pixels.
+priv fn PrtList.lines(mut o: PrtList, p: Page, i: u64) {
+    let f = p.frags[i]
+    let s = p.looks[f.look.to_u64()]
+    let w = f.w
+    // On through the space to the next stretch that wears the same ones.
+    if i + 1 < p.frags.len() {
+        let g = p.frags[i + 1]
+        let q = p.looks[g.look.to_u64()]
+        if g.line == f.line && q.deco == s.deco && q.deco_ink == s.deco_ink && g.link == f.link && g.x > f.x && g.x - f.x - f.w < s.size { w = g.x - f.x }
+    }
+    let thick = greater(1.0, s.size / 14.0)
+    if (s.deco & DECO_UNDER) != 0 { o.fill(Rect { x: f.x, y: f.base + thick, w, h: thick }, Radii {}, s.deco_ink) }
+    if (s.deco & DECO_STRIKE) != 0 { o.fill(Rect { x: f.x, y: f.base - (f.base - f.y) / 3.0, w, h: thick }, Radii {}, s.deco_ink) }
+    if (s.deco & DECO_OVER) != 0 { o.fill(Rect { x: f.x, y: f.y, w, h: thick }, Radii {}, s.deco_ink) }
+}
+
+/// Whether anything of `text` can be seen: senders hold lines open with spaces that never break.
+priv fn prt_seen(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        let (c, n) = paper.char_at(text, i)
+        if c > 32 && c != 0xa0 && !paper.unseen(c) { return true }
+        i += n
+    }
+    false
+}
+
+/// Everything `p` paints, and how many of its pictures are missing from it. `here` says for each of `Page.images`
+/// which of the host's pictures it is, counted from 1, 0 for one it does not have: its room is then left with what its
+/// sender says it shows.
+pub fn Page.print<M: Measure>(p: Page, faces: Faces, m: M, here: Vec<u32>) -> (std.bytes.Bytes, u64) {
+    let o = PrtList { bytes: std.bytes.Bytes.new() }
+    let gone = std.Vec.filled<bool>(p.images.len(), false)
+    let left: u64 = 0
+    for i in 0..p.marks.len() {
+        let k = p.marks[i]
+        let (hole, turns) = p.hole_of(i)
+        o.cut(p, k.clip)
+        match k.kind {
+            .Fill => o.fill(k.at, k.radii, prt_ink(k.ink, k.alpha))
+            .Frame => o.frame(p.frames[k.of.to_u64()].border, k.at, k.radii, k.alpha)
+            .Blend => o.blend(p, k, hole, turns)
+            .Picture | .Backdrop => {
+                let own = here[k.of.to_u64()]
+                if own == 0 && (k.kind is .Backdrop) { o.fill(hole, turns, prt_ink(k.ink, k.alpha)) }
+                if own != 0 { o.picture(k, hole, turns, p.copy_of(k), own - 1) }
+                else if lesser(k.at.w, k.at.h) >= PRT_SEEN {
+                    if !gone[k.of.to_u64()] { left += 1 }
+                    gone[k.of.to_u64()] = true
+                    if k.kind is .Picture { o.missing(p, faces, m, i) }
+                }
+            }
+            .Bullet => o.bullet(p, faces, m, k)
+        }
+    }
+    for i in 0..p.frags.len() {
+        if p.looks[p.frags[i].look.to_u64()].deco == 0 { continue }
+        o.cut(p, p.frags[i].clip)
+        o.lines(p, i)
+    }
+    for f in p.frags {
+        if !prt_seen(p.text[f.start.to_u64()..f.end.to_u64()]) { continue }
+        let s = p.looks[f.look.to_u64()]
+        o.cut(p, f.clip)
+        // Spaced text the page does not cut in parts is Arabic and its like, which stays joined.
+        let spaced = f.chips.n > 0 && s.letter != 0.0
+        let wide = if f.chips.n > 0 || s.letter == 0.0 { f.w } else { 0.0 }
+        let r = Rect { x: f.x, y: f.y, w: f.w, h: f.h }
+        let head = (p.blocks[f.block.to_u64()].kind is .Heading { level: _ }) || s.size >= PRT_HEAD
+        o.text(faces, p.text[f.start.to_u64()..f.end.to_u64()], r, f.base, PrtType { slot: s.slot, ink: s.ink, size: s.size, letter: if spaced { s.letter } else { 0.0 }, w: wide, head })
+        if f.dots { o.text(faces, "\u{2026}", Rect { x: f.x + f.w, y: f.y, w: s.size, h: f.h }, f.base, PrtType { slot: s.slot, ink: s.ink, size: s.size }) }
+    }
+    let PrtList { bytes, .. } = move o
+    (move bytes, left)
+}

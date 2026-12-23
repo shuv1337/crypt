@@ -391,8 +391,28 @@ fn cs_service(subject: str, sender: str) -> str {
 pub fn code_extract_msg(subject: str, msg: Message) -> CodeInfo {
     if msg.from_me || msg.state != TextState.Here || !(msg.impostor is .None) { return CodeInfo {} }
     let body = if msg.text.len() > 0 { msg.text.clone() }
-        else if msg.doc_ready && msg.doc.text.len() > 0 { msg.doc.text.clone() }
+        else if msg.doc_ready && msg.doc.text.len() > 0 { msg_words(msg) }
         else { msg.preview.clone() }
+    let info = cs_read(subject, msg, body)
+    // The plain twin of a page also has what the page hides: a code that is not to be seen is none for the person.
+    if info.code != "" && msg.text.len() > 0 && (msg.page is .Some(p)) && p.laid && !cs_shows(subject, info.code) {
+        let shown = msg_words(msg)
+        if !cs_shows(shown, info.code) { return cs_read(subject, msg, shown) }
+    }
+    info
+}
+
+/// Whether `text` has the letters and digits of `code`, whatever stands between them.
+fn cs_shows(text: str, code: str) -> bool {
+    let want = std.bytes.Bytes.new()
+    for i in 0..code.len() { if cs_alnum(code.byte(i)) { want.push_byte(code.byte(i)) } }
+    let have = std.bytes.Bytes.new()
+    for i in 0..std.num.min<u64>(text.len(), CS_TEXT_MAX) { if cs_alnum(text.byte(i)) { have.push_byte(text.byte(i)) } }
+    gl_low(have.to_str() ?? "").contains(gl_low(want.to_str() ?? ""))
+}
+
+/// What `body`, words of `msg`, says.
+fn cs_read(subject: str, msg: Message, body: str) -> CodeInfo {
     if !post.detail_signin_code(subject, body) { return CodeInfo {} }
     let code = cs_device_code(subject, body)
     if code.len() == 0 { code = cs_numeric_code(cs_cut(subject, 512)) }
@@ -468,12 +488,12 @@ pub fn draw_code_strip(s: Shell, k: Look, measure: f32, mut v: ui.slab.View<Act>
     }
     let show_caps = measure >= (if both { 580.0 } else { 420.0 })
     if info.code.len() > 0 {
-        let _ = key_button_caps(mut v, "copy_code", "Copy code ${info.code}", CS_BTN_H, 12.0,
-            if show_caps { "⇧ ⌘ C" } else { "" }, s, Act.Code { act: CodeAct.Copy })
+        let _ = key_button_caps_in(mut v, "copy_code", "Copy code ${info.code}", CS_BTN_H, 12.0,
+            if show_caps { "⇧ ⌘ C" } else { "" }, s, k, Act.Code { act: CodeAct.Copy })
     }
     if info.link.len() > 0 {
-        let _ = key_button_caps(mut v, "open_link", "Open sign-in link", CS_BTN_H, 12.0,
-            if show_caps { "⇧ ⌘ O" } else { "" }, s, Act.Code { act: CodeAct.OpenLink })
+        let _ = key_button_caps_in(mut v, "open_link", "Open sign-in link", CS_BTN_H, 12.0,
+            if show_caps { "⇧ ⌘ O" } else { "" }, s, k, Act.Code { act: CodeAct.OpenLink })
     }
     v.end(move bar)
     v.end(move wrap)

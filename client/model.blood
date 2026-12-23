@@ -221,12 +221,15 @@ pub struct Message {
     preview: str = ""
     /// The message's plain text as the service gave it, line breaks kept.
     text: str = ""
-    /// The sender's HTML when the service sent it: read through `doc`, never shown raw.
+    /// The sender's HTML when the service sent it: read through `page`, never shown raw.
     html: str = ""
-    /// What is read (rich.blood `rich_render`): `html` as native content, else `text` set the
-    /// same way (its quotations, its addresses as links). Rendered once, when the message is
-    /// first unfolded with its text here (`doc_ready`), and kept across re-reads of the
-    /// conversation; `doc.blocks` holds only what is shown.
+    /// `html` as the page its sender made (mail_page.blood), when that is what is read. It is read
+    /// once, when the message is first unfolded with its text here, laid out again for another
+    /// width, and kept across re-reads of the conversation.
+    page: Option<MailPage> = .None
+    /// What is read: the outline of `page` (its text, blocks, links and pictures), or `text` as
+    /// native content (rich.blood `rich_render`: its quotations, its addresses as links).
+    /// Rendered once as the page is (`doc_ready`); `doc.blocks` holds only what is shown.
     doc: paper.Document = paper.Document.new()
     /// `doc` is this text's document. A folded message's waits until it is unfolded.
     doc_ready: bool = false
@@ -276,6 +279,8 @@ pub struct Reader {
     open: bool = false
     key: Key = Key {}
     title: str = ""
+    /// The lines of a title with emoji in it (emoji.blood).
+    heading: Heading = Heading {}
     loading: bool = false
     fault: str = ""
     total: u64 = 0
@@ -306,6 +311,10 @@ pub struct Reader {
     first_new: i64 = -1
     /// Scroll `msg_cursor` into view on the next `prepare`.
     msg_reveal: bool = false
+    /// When a message's page was last laid out (mail_page.blood `page_sync`), by the clock.
+    laid_ms: u64 = 0
+    /// How far down the conversation the last frame showed it from (mail_page.blood `page_step`).
+    seen_y: f32 = 0.0
     /// Read-only message details/headers card state (reader_headers.blood).
     headers_open: bool = false
     headers_index: u64 = 0
@@ -982,6 +991,14 @@ pub struct Shell {
     /// loaded (pictures.blood): the host's loop is their only writer besides their answers.
     photos: Photos = Photos {}
     pictures: Pictures = Pictures {}
+    /// The faces mail names, registered when the window opens and as messages name more, and the
+    /// widths of the words already measured in them (mail_page.blood).
+    faces: page.Faces = page.Faces {}
+    widths: page.Widths = page.Widths.new()
+    /// The letters the Mac's text cache was filled with since it was last empty (glyphs.blood).
+    glyphs: Glyphs = Glyphs {}
+    /// The reading pane's own light or dark in a dark app (pane_tone.blood).
+    tone: PaneTone = PaneTone {}
     /// Web addresses the person chose to open, oldest first: the host takes them with `pop_url`
     /// and opens them itself. Only `LinkOpen` adds one, only http and https, at most `URLS_MAX`.
     urls: Vec<str> = []

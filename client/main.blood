@@ -17,6 +17,10 @@ priv fn run_client(l: Launch, b: Backend, logins: Vec<SignIn>, mut sh: ui.Window
     let loaded = std.sync.Channel.new<PhotoReply>(1)
     let fetch = photos.sink()
     let delivered = loaded.sink()
+    let looks = std.sync.Channel.new<PhotoLook>(4)
+    let known = std.sync.Channel.new<PhotoKnown>(4)
+    let look = looks.sink()
+    let told = known.sink()
     let commands = std.sync.Channel.new<Work>(16)
     let ro_commands = std.sync.Channel.new<Work>(4)
     let events = std.sync.Channel.new<MailEvent>(32)
@@ -62,6 +66,7 @@ priv fn run_client(l: Launch, b: Backend, logins: Vec<SignIn>, mut sh: ui.Window
     }
     if ro_path.len() == 0 { ro_tx.close() }
     let cache = if l.mode is .Window | .Capture { photo_file(b) } else { "" }
+    let mail_path = if b is .Local { path, .. } && cache != "" { path.clone() } else { "" }
     let code: u8 = scope(max_concurrency = 8) {
         let reader_worker = fork {
             if ro_path.len() > 0 {
@@ -71,6 +76,7 @@ priv fn run_client(l: Launch, b: Backend, logins: Vec<SignIn>, mut sh: ui.Window
         let pictures = fork {
             provide { provider.NativeMailWire } { photo_worker(photos, delivered, host, cache) }
         }
+        let looker = fork { photo_looker(looks, told, host, cache, mail_path) }
         let worker = fork {
             provide { provider.NativeMailWire } {
                 serve_mail_with_idle(b, logins, auto_online, commands, replies, host, mode, ro, idle_ctl_tx, idle_ev_ch, embed_svc, svc_ans_tx)
@@ -101,7 +107,7 @@ priv fn run_client(l: Launch, b: Backend, logins: Vec<SignIn>, mut sh: ui.Window
             }
         }
         let result = if l.mode is .Window | .Capture {
-            desktop(l, preferences_for(l.profile.clone(), b), authorized, incoming, writable, mut sh, tx, ro_tx, events, fetch, loaded, ntx, nreplies)
+            desktop(l, preferences_for(l.profile.clone(), b), authorized, incoming, writable, mut sh, tx, ro_tx, events, fetch, loaded, look, known, ntx, nreplies)
         } else {
             let initial = try { events.recv()? } catch { std.sync.ChannelClosed {} => MailEvent.Stopped { fault: "Closed" } }
             if initial is .Ready { control(l, tx, events) } else {
@@ -120,6 +126,8 @@ priv fn run_client(l: Launch, b: Backend, logins: Vec<SignIn>, mut sh: ui.Window
         events.close()
         fetch.close()
         loaded.close()
+        look.close()
+        known.close()
         ntx.close()
         nreplies.close()
         provider.NativeMail.cancel_all()
@@ -128,14 +136,19 @@ priv fn run_client(l: Launch, b: Backend, logins: Vec<SignIn>, mut sh: ui.Window
         let _ = svc_fwd.join()
         let _ = svc_task.join()
         let _ = pictures.join()
+        let _ = looker.join()
         let _ = idler.join()
         let _ = bg.join()
         result
     }
     fetch.release()
     delivered.release()
+    look.release()
+    told.release()
     let _ = std.sync.Channel.into_vec(move photos)
     let _ = std.sync.Channel.into_vec(move loaded)
+    let _ = std.sync.Channel.into_vec(move looks)
+    let _ = std.sync.Channel.into_vec(move known)
     ro_tx.release()
     ro_fb_tx.release()
     ro_mail_tx.release()
@@ -164,7 +177,7 @@ priv fn run_client(l: Launch, b: Backend, logins: Vec<SignIn>, mut sh: ui.Window
     code
 }
 
-priv fn start_client(l: Launch, b: Backend) -> u8
+fn start_client(l: Launch, b: Backend) -> u8
     needs { provider.NativeMail, provider.MailWire, ui.WindowHost, NativeDesktop, NativeKeychain, NativeBg, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Env, std.sys.Net, std.sys.Poll,
             std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Zone, std.sys.Dns, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Sleep, std.sys.Signals } {
     if l.mode is .Pull | .Flush {

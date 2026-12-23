@@ -1,0 +1,1122 @@
+/// HTML to a `Dom`: a tokenizer that never backtracks, and the tree building browsers do, as far as
+/// mail needs it: implied ends, tables that lost their rows, content that strayed out of its cell,
+/// formatting closed in the wrong order.
+///
+/// The reference is what Gmail shows: the message is parsed, cleaned and parsed again as a
+/// standards page. So a `table` always closes an open `p`, what Gmail drops is dropped with
+/// everything in it, and what it unwraps leaves its children. `Dom` says what is kept.
+///
+/// Nodes are built linked, because recovery puts things in front of what is already there, and
+/// written out in document order at the end.
+namespace page
+
+@derive(Copy)
+priv struct HtmAttr { key: Key, value: Span }
+
+@derive(Copy)
+priv struct HtmToken { name: Span, stop: u64, closing: bool, single: bool }
+
+@derive(Copy)
+priv struct HtmDraft {
+    tag: Tag = Tag.Other
+    name: u32 = 0
+    id: u32 = 0
+    parent: u32 = NONE
+    first: u32 = NONE
+    last: u32 = NONE
+    next: u32 = NONE
+    before: u32 = NONE
+    classes: Slice = Slice {}
+    attrs: Slice = Slice {}
+    text: Span = Span {}
+    /// Formatting only: its start tag as one number, the same for tags written alike.
+    said: u64 = 0
+    /// A block, a table or a part of one: what the end tag of a phrase inside it does not reach past.
+    firm: bool = false
+}
+
+priv struct HtmState {
+    dom: Dom = Dom {}
+    drafts: Vec<HtmDraft> = []
+    /// Open elements, outermost first: drafts, never fewer than `html` and `body`.
+    open: Vec<u32> = []
+    /// Formatting (`b`, `a`, `font`...) that goes on until its own end tag, whatever ends around it, in the order
+    /// it was opened; `NONE` where a cell began, which it does not go into.
+    format: Vec<u32> = []
+    /// Children moved so far by `htm_adopt`.
+    moved: u64 = 0
+    out: std.bytes.Bytes
+    /// Elements that were too deep to open.
+    excess: u64 = 0
+    /// Something has opened the body: later `<style>` is not in the head.
+    begun: bool = false
+}
+
+priv fn htm_span(a: u64, b: u64) -> Span { Span { at: a.to_u32(), len: (b - a).to_u32() } }
+
+// ---- Tokens ----
+
+priv fn htm_space(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && paper.is_space(s.byte(i)) { i += 1 }
+    i
+}
+
+// Starts inside the comment. The short, abruptly closed forms close it too.
+priv fn htm_comment(s: str, at: u64) -> u64 {
+    if paper.word_at(s, at, ">") { return at + 1 }
+    if paper.word_at(s, at, "->") { return at + 2 }
+    let i = at
+    while i < s.len() {
+        i = std.bytes.find_byte(s, i, s.len(), '-')
+        if i >= s.len() { break }
+        if paper.word_at(s, i, "-->") { return i + 3 }
+        if paper.word_at(s, i, "--!>") { return i + 4 }
+        i += 1
+    }
+    s.len()
+}
+
+priv fn htm_markup(s: str, at: u64) -> bool {
+    if at + 1 >= s.len() { return false }
+    let b = s.byte(at + 1)
+    paper.is_alpha(b) || b == '!' || b == '?' || b == '/'
+}
+
+/// The attribute a lower-case name is, `None` for one that is not kept.
+pub fn key_of(name: str) -> Option<Key> {
+    match name {
+        "style" => .Some(.Style)
+        "class" => .Some(.Class)
+        "id" => .Some(.Id)
+        "href" => .Some(.Href)
+        "src" => .Some(.Src)
+        "alt" => .Some(.Alt)
+        "title" => .Some(.Title)
+        "width" => .Some(.Width)
+        "height" => .Some(.Height)
+        "align" => .Some(.Align)
+        "valign" => .Some(.Valign)
+        "bgcolor" => .Some(.Bgcolor)
+        "background" => .Some(.Background)
+        "border" => .Some(.Border)
+        "cellpadding" => .Some(.Cellpadding)
+        "cellspacing" => .Some(.Cellspacing)
+        "colspan" => .Some(.Colspan)
+        "rowspan" => .Some(.Rowspan)
+        "nowrap" => .Some(.Nowrap)
+        "color" => .Some(.Color)
+        "face" => .Some(.Face)
+        "size" => .Some(.Size)
+        "text" => .Some(.Text)
+        "dir" => .Some(.Dir)
+        "hspace" => .Some(.Hspace)
+        "vspace" => .Some(.Vspace)
+        "clear" => .Some(.Clear)
+        "start" => .Some(.Start)
+        "value" => .Some(.Value)
+        "type" => .Some(.Type)
+        "span" => .Some(.Span)
+        "lang" => .Some(.Lang)
+        "name" => .Some(.Name)
+        "role" => .Some(.Role)
+        "hidden" => .Some(.Hidden)
+        _ => .None
+    }
+}
+
+// The first of two attributes with one name wins. The list is bounded by the vocabulary.
+priv fn htm_attr(s: str, mut attrs: Vec<HtmAttr>, name: Span, value: Span) {
+    if name.len > 11 { return }
+    let low = s[name.at.to_u64()..name.stop()].lower()
+    let .Some(key) = key_of(low) else { return }
+    for a in attrs { if a.key == key { return } }
+    attrs.push(HtmAttr { key, value })
+}
+
+// A quote is special only right after an attribute's equals sign. An unfinished token takes the rest.
+priv fn htm_token(s: str, at: u64, mut attrs: Vec<HtmAttr>) -> Option<HtmToken> {
+    attrs.clear()
+    let closing = s.byte(at + 1) == '/'
+    let start = at + if closing { 2 } else { 1 }
+    let i = start
+    while i < s.len() && !paper.is_space(s.byte(i)) && s.byte(i) != '>' && s.byte(i) != '/' { i += 1 }
+    let name = htm_span(start, i)
+    while i < s.len() {
+        i = htm_space(s, i)
+        if i == s.len() { break }
+        let b = s.byte(i)
+        if b == '>' || (b == '/' && paper.word_at(s, i, "/>")) {
+            return .Some(HtmToken { name, stop: i + if b == '>' { 1 } else { 2 }, closing, single: b == '/' })
+        }
+        if b == '/' || b == '=' {
+            i += 1
+            continue
+        }
+        let a = i
+        while i < s.len() {
+            let k = s.byte(i)
+            if paper.is_space(k) || k == '=' || k == '>' || k == '/' { break }
+            i += 1
+        }
+        let key = htm_span(a, i)
+        i = htm_space(s, i)
+        let value = Span {}
+        if i < s.len() && s.byte(i) == '=' {
+            i = htm_space(s, i + 1)
+            if i == s.len() { break }
+            let q = s.byte(i)
+            if q == '"' || q == 39 {
+                let from = i + 1
+                i = std.bytes.find_byte(s, from, s.len(), q)
+                if i == s.len() { break }
+                value = htm_span(from, i)
+                i += 1
+            } else {
+                let from = i
+                while i < s.len() && !paper.is_space(s.byte(i)) && s.byte(i) != '>' { i += 1 }
+                value = htm_span(from, i)
+            }
+        }
+        if !closing { htm_attr(s, mut attrs, key, value) }
+    }
+    .None
+}
+
+// ---- Vocabulary ----
+
+@derive(Copy, Eq)
+priv enum HtmKind {
+    Keep
+    /// Dropped with everything in it.
+    Kill
+    /// The same, and its content is not markup.
+    Raw
+    /// Dropped, and never has content.
+    Void
+    /// Its tags are dropped, its children kept.
+    Unwrap
+}
+
+priv fn htm_kind(name: str) -> HtmKind {
+    match name {
+        "script" | "style" | "title" | "textarea" | "noembed" | "noframes" | "iframe" | "noscript" => .Raw
+        "meta" | "link" | "base" | "frame" | "embed" | "param" | "source" | "track" | "area" | "input" | "keygen" | "bgsound" => .Void
+        "frameset" | "object" | "applet" | "template" | "svg" | "math" | "canvas" | "video" | "audio" | "dialog"
+        | "select" | "option" | "optgroup" | "datalist" | "progress" | "meter" | "rp" => .Kill
+        "html" | "head" | "body" | "form" | "picture" | "main" | "nav" | "details" | "summary" | "bdi" | "ruby" | "rt"
+        | "marquee" | "fieldset" | "legend" | "label" | "map" => .Unwrap
+        _ => if name.contains(":") { .Unwrap } else { .Keep }
+    }
+}
+
+priv fn htm_tag(name: str) -> Tag {
+    match name {
+        "div" => .Div
+        "p" => .P
+        "span" => .Span
+        "a" => .A
+        "img" | "image" => .Img
+        "br" => .Br
+        "wbr" => .Wbr
+        "hr" => .Hr
+        "table" => .Table
+        "caption" => .Caption
+        "colgroup" => .Colgroup
+        "col" => .Col
+        "thead" => .Thead
+        "tbody" => .Tbody
+        "tfoot" => .Tfoot
+        "tr" => .Tr
+        "td" => .Td
+        "th" => .Th
+        "ul" => .Ul
+        "ol" => .Ol
+        "li" => .Li
+        "h1" => .H1
+        "h2" => .H2
+        "h3" => .H3
+        "h4" => .H4
+        "h5" => .H5
+        "h6" => .H6
+        "pre" => .Pre
+        "blockquote" => .Blockquote
+        "center" => .Center
+        "font" => .Font
+        _ => .Other
+    }
+}
+
+/// Whether the start of this element ends an open paragraph.
+priv fn htm_breaks(name: str) -> bool {
+    match name {
+        "address" | "article" | "aside" | "blockquote" | "center" | "details" | "dialog" | "dir" | "div" | "dl" | "dd" | "dt"
+        | "fieldset" | "figcaption" | "figure" | "footer" | "form" | "header" | "hgroup" | "hr" | "li" | "listing" | "main"
+        | "menu" | "nav" | "ol" | "p" | "plaintext" | "pre" | "section" | "summary" | "table" | "ul" | "xmp"
+        | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "search" => true
+        _ => false
+    }
+}
+
+/// Whether the element is formatting: what a misplaced end around it does not end.
+priv fn htm_formats(name: str) -> bool {
+    match name {
+        "a" | "b" | "big" | "code" | "em" | "font" | "i" | "nobr" | "s" | "small" | "strike" | "strong" | "tt" | "u" => true
+        _ => false
+    }
+}
+
+pub fn Tag.is_heading(t: Tag) -> bool { t is .H1 | .H2 | .H3 | .H4 | .H5 | .H6 }
+
+/// Whether it is a part of a table, which stands only inside one.
+pub fn Tag.is_part(t: Tag) -> bool { t is .Caption | .Colgroup | .Col | .Thead | .Tbody | .Tfoot | .Tr | .Td | .Th }
+
+/// Table, section or row: what stands right inside one of these and is no part of a table belongs
+/// in front of the table.
+priv fn htm_spine(t: Tag) -> bool { t is .Table | .Thead | .Tbody | .Tfoot | .Tr }
+
+/// What a search for an open element never looks past.
+priv fn htm_wall(t: Tag) -> bool { t is .Html | .Table | .Td | .Th | .Caption }
+
+priv fn htm_is_p(t: Tag) -> bool { t is .P }
+
+priv fn htm_is_a(t: Tag) -> bool { t is .A }
+
+priv fn htm_is_table(t: Tag) -> bool { t is .Table }
+
+priv fn htm_is_cell(t: Tag) -> bool { t is .Td | .Th | .Caption }
+
+priv fn htm_is_row(t: Tag) -> bool { t is .Tr }
+
+priv fn htm_is_section(t: Tag) -> bool { t is .Thead | .Tbody | .Tfoot }
+
+// ---- Building ----
+
+priv fn htm_top(t: HtmState) -> u32 { t.open[t.open.len() - 1] }
+
+priv fn htm_open_tag(t: HtmState, i: u64) -> Tag { t.drafts[t.open[i].to_u64()].tag }
+
+priv fn htm_top_tag(t: HtmState) -> Tag { htm_open_tag(t, t.open.len() - 1) }
+
+/// Puts draft `ix`, which is linked nowhere, under `parent`, in front of `before` or last.
+priv fn htm_hang(mut t: HtmState, ix: u32, parent: u32, before: u32) {
+    let p = parent.to_u64()
+    let prev = if before == NONE { t.drafts[p].last } else { t.drafts[before.to_u64()].before }
+    t.drafts[ix.to_u64()].parent = parent
+    t.drafts[ix.to_u64()].before = prev
+    t.drafts[ix.to_u64()].next = before
+    if prev == NONE { t.drafts[p].first = ix } else { t.drafts[prev.to_u64()].next = ix }
+    if before == NONE { t.drafts[p].last = ix } else { t.drafts[before.to_u64()].before = ix }
+}
+
+/// Takes draft `ix` out from under its parent, if it has one, with everything in it.
+priv fn htm_unhang(mut t: HtmState, ix: u32) {
+    let d = t.drafts[ix.to_u64()]
+    if d.parent == NONE { return }
+    if d.before == NONE { t.drafts[d.parent.to_u64()].first = d.next } else { t.drafts[d.before.to_u64()].next = d.next }
+    if d.next == NONE { t.drafts[d.parent.to_u64()].last = d.before } else { t.drafts[d.next.to_u64()].before = d.before }
+}
+
+/// Links a new draft under `parent`, in front of `before` or last.
+priv fn htm_link(mut t: HtmState, d: HtmDraft, parent: u32, before: u32) -> u32 {
+    let ix = t.drafts.len().to_u32()
+    t.drafts.push(d)
+    htm_hang(mut t, ix, parent, before)
+    ix
+}
+
+/// Where a new child of open element `top` goes: into it, or in front of the table when it is a part of a
+/// table that takes no such child.
+priv fn htm_place(t: HtmState, top: u32, stray: bool) -> (u32, u32) {
+    if !stray || !htm_spine(t.drafts[top.to_u64()].tag) { return (top, NONE) }
+    let i = t.open.len()
+    while i > 0 {
+        i -= 1
+        let ix = t.open[i]
+        if t.drafts[ix.to_u64()].tag is .Table { return (t.drafts[ix.to_u64()].parent, ix) }
+    }
+    (top, NONE)
+}
+
+/// Closes open elements down to `depth` of them, never `html` and `body`. Formatting begun in a cell ends with it.
+priv fn htm_cut(mut t: HtmState, depth: u64) {
+    if depth < 2 { return }
+    for i in depth..t.open.len() {
+        if !htm_is_cell(htm_open_tag(t, i)) { continue }
+        let n = t.format.len()
+        while n > 0 && t.format[n - 1] != NONE { n -= 1 }
+        t.format.truncate(if n > 0 { n - 1 } else { 0 })
+    }
+    t.open.truncate(depth)
+}
+
+/// Closes the nearest open element `want` accepts and everything in it, without looking past a wall.
+priv fn htm_close(mut t: HtmState, want: fn(Tag) -> bool) -> bool {
+    let i = t.open.len()
+    while i > 2 {
+        i -= 1
+        let tag = htm_open_tag(t, i)
+        if want(tag) {
+            htm_cut(mut t, i)
+            return true
+        }
+        if htm_wall(tag) { return false }
+    }
+    false
+}
+
+/// The nearest open part of the innermost table that `want` accepts: its place in `open`, 0 for none.
+priv fn htm_part(t: HtmState, want: fn(Tag) -> bool) -> u64 {
+    let i = t.open.len()
+    while i > 2 {
+        i -= 1
+        let tag = htm_open_tag(t, i)
+        if want(tag) { return i }
+        if tag is .Table { return 0 }
+    }
+    0
+}
+
+/// Puts the characters `out[a..b]` where text now goes, joined to the text just before them.
+priv fn htm_say(mut t: HtmState, a: u64, b: u64) {
+    if b <= a { return }
+    let blank = true
+    for i in a..b {
+        if !paper.is_space(t.out.byte(i)) {
+            blank = false
+            break
+        }
+    }
+    if blank && htm_spine(htm_top_tag(t)) { return }
+    htm_again(mut t)
+    let (parent, before) = htm_place(t, htm_top(t), true)
+    let prev = if before == NONE { t.drafts[parent.to_u64()].last } else { t.drafts[before.to_u64()].before }
+    if prev != NONE {
+        let old = t.drafts[prev.to_u64()]
+        if (old.tag is .Text) && old.text.stop() == a {
+            t.drafts[prev.to_u64()].text = htm_span(old.text.at.to_u64(), b)
+            return
+        }
+    }
+    if t.drafts.len() >= MAX_NODES {
+        t.dom.truncated = true
+        return
+    }
+    let _ = htm_link(mut t, HtmDraft { tag: .Text, text: htm_span(a, b) }, parent, before)
+}
+
+priv fn htm_text(mut t: HtmState, s: str, raw: bool) {
+    let a = t.out.len()
+    paper.ent_write(mut t.out, s, if raw { .Raw } else { .Text })
+    let b = t.out.len()
+    if !t.begun {
+        // White space before the body is no text.
+        while a < b && paper.is_space(t.out.byte(a)) { a += 1 }
+        if a == b { return }
+        t.begun = true
+    }
+    // A preformatted block drops the newline its tag is followed by.
+    let top = htm_top(t).to_u64()
+    if (t.drafts[top].tag is .Pre) && t.drafts[top].first == NONE && a < b && t.out.byte(a) == '\n' { a += 1 }
+    htm_say(mut t, a, b)
+}
+
+/// The value of one attribute, decoded into `out`.
+priv fn htm_value(mut t: HtmState, s: str, a: HtmAttr) -> Span {
+    let from = a.value.at.to_u64()
+    let to = a.value.stop()
+    let most = if a.key is .Style { MAX_INLINE } else { MAX_ATTR }
+    let at = t.out.len()
+    if (a.key is .Src | .Href | .Background) && paper.word_at(s, htm_space(s, from), "data:") {
+        // Only what kind of data it is, never the data.
+        to = std.bytes.find_byte(s, from, to, ',')
+    }
+    if to - from > most {
+        to = from + most
+        while to > from && (s.byte(to) & 192) == 128 { to -= 1 }
+    }
+    paper.ent_write(mut t.out, s[from..to], .Attribute)
+    htm_span(at, t.out.len())
+}
+
+/// Reads an element's attributes into its draft: ids and classes as numbers, all of them as values.
+priv fn htm_dress(mut t: HtmState, s: str, attrs: Vec<HtmAttr>, mut d: HtmDraft) {
+    let first = t.dom.attrs.len()
+    for a in attrs {
+        let value = htm_value(mut t, s, a)
+        t.dom.attrs.push(Attr { key: a.key, value })
+        if !(a.key is .Class | .Id) { continue }
+        let words: str = t.out.to_str_range(value.at.to_u64(), value.stop()) ?? ""
+        if a.key is .Id {
+            let id = words.trim_view()
+            if id.len() > 0 { d.id = t.dom.names.add(id) }
+            continue
+        }
+        let from = t.dom.classes.len()
+        let i = htm_space(words, 0)
+        while i < words.len() {
+            let e = i
+            while e < words.len() && !paper.is_space(words.byte(e)) { e += 1 }
+            t.dom.classes.push(t.dom.names.add(words[i..e]))
+            i = htm_space(words, e)
+        }
+        d.classes = Slice { at: from.to_u32(), n: (t.dom.classes.len() - from).to_u32() }
+    }
+    d.attrs = Slice { at: first.to_u32(), n: (t.dom.attrs.len() - first).to_u32() }
+}
+
+/// Links a new element where it goes and, unless it is a leaf, opens it. `NONE` when there is no room for it.
+priv fn htm_push(mut t: HtmState, d: HtmDraft, leaf: bool) -> u32 {
+    if t.drafts.len() >= MAX_NODES {
+        t.dom.truncated = true
+        if !leaf { t.excess += 1 }
+        return NONE
+    }
+    if !leaf && t.open.len() >= MAX_DEPTH {
+        t.excess += 1
+        return NONE
+    }
+    let (parent, before) = htm_place(t, htm_top(t), !d.tag.is_part())
+    let ix = htm_link(mut t, d, parent, before)
+    if !leaf {
+        t.open.push(ix)
+        if htm_is_cell(d.tag) { t.format.push(NONE) }
+    }
+    ix
+}
+
+// ---- Formatting that is closed out of order ----
+
+/// The most children all misnested end tags of one message may move together.
+priv const HTM_MOVES: u64 = 1000000
+
+/// Another element like draft `ix`, with nothing in it and linked nowhere.
+priv fn htm_like(t: HtmState, ix: u32) -> HtmDraft {
+    HtmDraft { parent: NONE, first: NONE, last: NONE, next: NONE, before: NONE, ..t.drafts[ix.to_u64()] }
+}
+
+priv fn htm_find(list: Vec<u32>, ix: u32) -> Option<u64> {
+    let i = list.len()
+    while i > 0 {
+        i -= 1
+        if list[i] == ix { return .Some(i) }
+    }
+    .None
+}
+
+priv fn htm_take(mut list: Vec<u32>, at: u64) {
+    for i in at + 1..list.len() { list[i - 1] = list[i] }
+    list.truncate(list.len() - 1)
+}
+
+priv fn htm_insert(mut list: Vec<u32>, at: u64, ix: u32) {
+    list.push(ix)
+    let i = list.len() - 1
+    while i > at {
+        list[i] = list[i - 1]
+        i -= 1
+    }
+    list[at] = ix
+}
+
+/// Opens again the formatting that something ended before its own end tag came: `<p><b>one<p>two` is bold twice.
+/// Text and phrases ask for this, blocks do not.
+priv fn htm_again(mut t: HtmState) {
+    let n = t.format.len()
+    let from = n
+    while from > 0 && t.format[from - 1] != NONE && htm_find(t.open, t.format[from - 1]) is .None { from -= 1 }
+    for i in from..n {
+        if t.open.len() >= MAX_DEPTH || t.drafts.len() >= MAX_NODES {
+            t.format.truncate(i)
+            return
+        }
+        let d = htm_like(t, t.format[i])
+        t.format[i] = htm_push(mut t, d, false)
+    }
+}
+
+/// Notes that `ix` was opened as formatting. Of more than three alike in a row only the last three go on.
+priv fn htm_remember(mut t: HtmState, ix: u32) {
+    if ix == NONE || t.format.len() >= MAX_DEPTH * 2 { return }
+    let alike: u64 = 0
+    let first: u64 = 0
+    let i = t.format.len()
+    while i > 0 && t.format[i - 1] != NONE {
+        i -= 1
+        if t.drafts[t.format[i].to_u64()].said == t.drafts[ix.to_u64()].said {
+            alike += 1
+            first = i
+        }
+    }
+    if alike >= 3 { htm_take(mut t.format, first) }
+    t.format.push(ix)
+}
+
+/// The nearest formatting called `name` that goes on in this cell: its place in `format`.
+priv fn htm_going(t: HtmState, name: u32) -> Option<u64> {
+    let i = t.format.len()
+    while i > 0 && t.format[i - 1] != NONE {
+        i -= 1
+        if t.drafts[t.format[i].to_u64()].name == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Ends the formatting called `name` where blocks were opened inside it and not closed: the element is split, one half
+/// round what stood before the block and one inside it, and formatting opened in between goes on in both. This is HTML's
+/// "adoption agency", step for step. False when no such formatting goes on: it is then an end tag like any other.
+priv fn htm_adopt(mut t: HtmState, name: u32) -> bool {
+    let top = t.open.len() - 1
+    if top >= 2 && t.drafts[t.open[top].to_u64()].name == name && htm_find(t.format, t.open[top]) is .None {
+        htm_cut(mut t, top)
+        return true
+    }
+    for _ in 0..8u64 {
+        let .Some(f) = htm_going(t, name) else { return false }
+        let ix = t.format[f]
+        let .Some(at) = htm_find(t.open, ix) else {
+            htm_take(mut t.format, f)
+            return true
+        }
+        let far = t.open.len()
+        for i in at + 1..t.open.len() {
+            let d = t.drafts[t.open[i].to_u64()]
+            if htm_wall(d.tag) { return true }
+            if d.firm && far == t.open.len() { far = i }
+        }
+        if far == t.open.len() || t.moved > HTM_MOVES || t.drafts.len() + MAX_DEPTH >= MAX_NODES {
+            htm_cut(mut t, at)
+            htm_take(mut t.format, f)
+            return true
+        }
+        let block = t.open[far]
+        let over = t.open[at - 1]
+        // What was opened between the two: the three nearest the block go on round it, the others end.
+        let last = block
+        let mark = f
+        let k = far
+        let steps: u64 = 0
+        while k > at + 1 {
+            k -= 1
+            steps += 1
+            let g = htm_find(t.format, t.open[k])
+            if steps > 3 && g is .Some(i) {
+                htm_take(mut t.format, i)
+                if i < mark { mark -= 1 }
+                if i < f { f -= 1 }
+                g = .None
+            }
+            let .Some(i) = g else {
+                htm_take(mut t.open, k)
+                far -= 1
+                continue
+            }
+            let c = t.drafts.len().to_u32()
+            t.drafts.push(htm_like(t, t.open[k]))
+            t.format[i] = c
+            t.open[k] = c
+            if last == block { mark = i + 1 }
+            htm_unhang(mut t, last)
+            htm_hang(mut t, last, c, NONE)
+            last = c
+        }
+        htm_unhang(mut t, last)
+        let (parent, before) = htm_place(t, over, true)
+        htm_hang(mut t, last, parent, before)
+        // The other half takes over all the block has so far.
+        let c = t.drafts.len().to_u32()
+        t.drafts.push(HtmDraft { first: t.drafts[block.to_u64()].first, last: t.drafts[block.to_u64()].last, ..htm_like(t, ix) })
+        let e = t.drafts[c.to_u64()].first
+        while e != NONE {
+            t.drafts[e.to_u64()].parent = c
+            t.moved += 1
+            e = t.drafts[e.to_u64()].next
+        }
+        t.drafts[block.to_u64()].first = NONE
+        t.drafts[block.to_u64()].last = NONE
+        htm_hang(mut t, c, block, NONE)
+        htm_insert(mut t.format, mark, c)
+        htm_take(mut t.format, if f < mark { f } else { f + 1 })
+        htm_insert(mut t.open, far + 1, c)
+        htm_take(mut t.open, at)
+    }
+    true
+}
+
+/// Opens what a part of a table needs around it, and closes what stands in its way. False when
+/// there is no table to put it in: the tag is then ignored.
+priv fn htm_make_room(mut t: HtmState, tag: Tag) -> bool {
+    let table = htm_part(t, htm_is_table)
+    if table == 0 { return false }
+    let cell = htm_part(t, htm_is_cell)
+    if cell > 0 { htm_cut(mut t, cell) }
+    if tag is .Td | .Th {
+        let row = htm_part(t, htm_is_row)
+        if row > 0 {
+            htm_cut(mut t, row + 1)
+            return true
+        }
+        if !htm_make_room(mut t, .Tr) { return false }
+        let name = t.dom.names.add("tr")
+        let _ = htm_push(mut t, HtmDraft { tag: .Tr, name, firm: true }, false)
+        return true
+    }
+    if tag is .Tr {
+        let section = htm_part(t, htm_is_section)
+        if section > 0 {
+            htm_cut(mut t, section + 1)
+            return true
+        }
+        htm_cut(mut t, table + 1)
+        let name = t.dom.names.add("tbody")
+        let _ = htm_push(mut t, HtmDraft { tag: .Tbody, name, firm: true }, false)
+        return true
+    }
+    if (tag is .Col) && (htm_top_tag(t) is .Colgroup) { return true }
+    htm_cut(mut t, table + 1)
+    true
+}
+
+/// An element starts; `said` is its tag as written.
+priv fn htm_start(mut t: HtmState, s: str, name: str, attrs: Vec<HtmAttr>, said: str) {
+    let tag = htm_tag(name)
+    t.begun = true
+    if htm_breaks(name) { let _ = htm_close(mut t, htm_is_p) }
+    if tag.is_part() {
+        if !htm_make_room(mut t, tag) { return }
+    } else if (tag is .Table) && htm_part(t, htm_is_cell) == 0 {
+        // A table inside another one but in no cell of it ends that one.
+        let i = htm_part(t, htm_is_table)
+        if i > 0 { htm_cut(mut t, i) }
+    } else if (tag is .Li) || name == "dd" || name == "dt" {
+        let (dd, dt, address) = (t.dom.names.find("dd"), t.dom.names.find("dt"), t.dom.names.find("address"))
+        let i = t.open.len()
+        while i > 2 {
+            i -= 1
+            let k = t.drafts[t.open[i].to_u64()]
+            if if tag is .Li { k.tag is .Li } else { k.name == dd || k.name == dt } {
+                htm_cut(mut t, i)
+                break
+            }
+            if k.firm && !(k.tag is .P | .Div) && k.name != address { break }
+        }
+    } else if tag.is_heading() && htm_top_tag(t).is_heading() {
+        htm_cut(mut t, t.open.len() - 1)
+    }
+    let formats = htm_formats(name)
+    let ix = t.dom.names.add(name)
+    if (tag is .A) || name == "nobr" {
+        if name == "nobr" { htm_again(mut t) }
+        // One inside another ends that one, wherever it stands.
+        if htm_going(t, ix) is .Some(f) {
+            let old = t.format[f]
+            let _ = htm_adopt(mut t, ix)
+            if htm_find(t.format, old) is .Some(i) { htm_take(mut t.format, i) }
+            if htm_find(t.open, old) is .Some(i) { htm_take(mut t.open, i) }
+        }
+    }
+    let firm = htm_breaks(name) || tag.is_part() || name == "button"
+    if !firm || name == "button" { htm_again(mut t) }
+    let d = HtmDraft { tag, name: ix, firm, said: if formats { std.hash.wyhash(said, 1) } else { 0 } }
+    htm_dress(mut t, s, attrs, mut d)
+    let made = htm_push(mut t, d, tag is .Img | .Br | .Wbr | .Hr | .Col)
+    if formats { htm_remember(mut t, made) }
+}
+
+priv fn htm_end(mut t: HtmState, name: str) {
+    if t.excess > 0 {
+        t.excess -= 1
+        return
+    }
+    let tag = htm_tag(name)
+    if htm_spine(tag) {
+        let table = htm_part(t, htm_is_table)
+        let i = t.open.len()
+        while table > 0 && i > table {
+            i -= 1
+            if htm_open_tag(t, i) == tag {
+                htm_cut(mut t, i)
+                return
+            }
+        }
+        return
+    }
+    if name == "p" {
+        // An end with no start is an empty paragraph, as in every browser.
+        if !htm_close(mut t, htm_is_p) {
+            let p = t.dom.names.add("p")
+            let _ = htm_push(mut t, HtmDraft { tag: .P, name: p, firm: true }, true)
+        }
+        return
+    }
+    let want = t.dom.names.find(name)
+    if (want == 0 && !tag.is_heading()) || (htm_formats(name) && htm_adopt(mut t, want)) { return }
+    // The end of a block closes what was left open in it; the end of a phrase reaches no further than its block.
+    let firm = htm_breaks(name) || tag.is_part() || name == "button"
+    let i = t.open.len()
+    while i > 2 {
+        i -= 1
+        let d = t.drafts[t.open[i].to_u64()]
+        if d.name == want || (tag.is_heading() && d.tag.is_heading()) {
+            htm_cut(mut t, i)
+            return
+        }
+        if htm_wall(d.tag) || (!firm && d.firm) || ((tag is .Li) && (d.tag is .Ul | .Ol)) { return }
+    }
+}
+
+/// The end of the raw content that starts at `at`, and the byte after its end tag.
+priv fn htm_raw(s: str, at: u64, name: str) -> (u64, u64) {
+    let i = at
+    while i < s.len() {
+        i = std.bytes.find_byte(s, i, s.len(), '<')
+        let j = i + 2 + name.len()
+        if j >= s.len() { break }
+        if s.byte(i + 1) == '/' && paper.word_at(s, i + 2, name) && (paper.is_space(s.byte(j)) || s.byte(j) == '>' || s.byte(j) == '/') {
+            let e = std.bytes.find_byte(s, j, s.len(), '>')
+            return (i, if e < s.len() { e + 1 } else { e })
+        }
+        i += 1
+    }
+    (s.len(), s.len())
+}
+
+/// `<meta name="color-scheme" content="light dark">`: the sender says there are dark styles.
+priv fn htm_meta(mut t: HtmState, tag: str) {
+    let low = tag.lower()
+    if low.contains("color-scheme") && low.contains("dark") { t.dom.dark_meta = true }
+}
+
+priv fn htm_scan(mut t: HtmState, s: str) {
+    let attrs: Vec<HtmAttr> = []
+    let i: u64 = 0
+    // Inside an element that is dropped with its content: its name, and how many deep.
+    let killed = ""
+    let depth: u64 = 0
+    while i < s.len() {
+        if s.byte(i) != '<' || !htm_markup(s, i) {
+            let start = i
+            i += 1
+            while i < s.len() {
+                i = std.bytes.find_byte(s, i, s.len(), '<')
+                if i == s.len() || htm_markup(s, i) { break }
+                i += 1
+            }
+            if depth == 0 { htm_text(mut t, s[start..i], false) }
+            continue
+        }
+        if paper.word_at(s, i, "<!--") {
+            i = htm_comment(s, i + 4)
+            continue
+        }
+        let k = s.byte(i + 1)
+        if k == '!' || k == '?' || (k == '/' && (i + 2 >= s.len() || !paper.is_alpha(s.byte(i + 2)))) {
+            if paper.word_at(s, i, "<!doctype") && !t.begun { t.dom.doctype = true }
+            let e = std.bytes.find_byte(s, i + 2, s.len(), '>')
+            i = if e < s.len() { e + 1 } else { e }
+            continue
+        }
+        let from = i
+        let .Some(tok) = htm_token(s, i, mut attrs) else { break }
+        i = tok.stop
+        let name = s[tok.name.at.to_u64()..tok.name.stop()].lower()
+        let kind = htm_kind(name)
+        if depth > 0 {
+            if name == killed {
+                if tok.closing { depth -= 1 } else if !tok.single { depth += 1 }
+            } else if (kind is .Raw) && !tok.closing {
+                let (_, next) = htm_raw(s, i, name)
+                i = next
+            }
+            continue
+        }
+        if tok.closing {
+            if name == "br" { htm_start(mut t, s, name, attrs, "") }
+            else if kind is .Keep { htm_end(mut t, name) }
+            continue
+        }
+        match kind {
+            .Raw => {
+                t.dom.dropped += 1
+                let (stop, next) = htm_raw(s, i, name)
+                if name == "style" {
+                    let at = t.out.len()
+                    t.out.push_str_range(s, i, stop - i)
+                    t.dom.styles.push(StyleText { css: htm_span(at, t.out.len()), head: !t.begun })
+                } else if name == "textarea" || name == "iframe" { t.begun = true }
+                i = next
+            }
+            .Void => {
+                t.dom.dropped += 1
+                if name == "meta" { htm_meta(mut t, s[from..i]) }
+            }
+            .Kill => {
+                t.dom.dropped += 1
+                t.begun = true
+                if !tok.single {
+                    killed = name.clone()
+                    depth = 1
+                }
+            }
+            .Unwrap => {
+                if name == "html" || name == "body" {
+                    let ix: u64 = if name == "html" { 0 } else { 2 }
+                    if ix == 2 { t.begun = true }
+                    // Only the first one's attributes count.
+                    if t.drafts[ix].attrs.n == 0 {
+                        let d = t.drafts[ix]
+                        htm_dress(mut t, s, attrs, mut d)
+                        t.drafts[ix] = d
+                    }
+                } else if name != "head" {
+                    t.begun = true
+                    if htm_breaks(name) { let _ = htm_close(mut t, htm_is_p) }
+                }
+            }
+            .Keep => {
+                htm_start(mut t, s, name, attrs, s[from..i])
+                if name == "xmp" || name == "plaintext" {
+                    let (stop, next) = htm_raw(s, i, name)
+                    htm_text(mut t, s[i..stop], true)
+                    htm_end(mut t, name)
+                    i = next
+                }
+            }
+        }
+    }
+}
+
+/// Writes the linked drafts out as `Dom.nodes`, parents before children.
+priv fn htm_flatten(mut t: HtmState) {
+    let node_of: Vec<u32> = std.Vec.filled<u32>(t.drafts.len(), NONE)
+    // The last element written so far under each node.
+    let elder: Vec<u32> = []
+    let ix: u32 = 0
+    loop {
+        let d = t.drafts[ix.to_u64()]
+        let at = t.dom.nodes.len().to_u32()
+        node_of[ix.to_u64()] = at
+        let parent = if d.parent == NONE { NONE } else { node_of[d.parent.to_u64()] }
+        let prev = if parent == NONE { NONE } else { elder[parent.to_u64()] }
+        if parent != NONE && !(d.tag is .Text) { elder[parent.to_u64()] = at }
+        t.dom.nodes.push(Node { tag: d.tag, parent, prev, name: d.name, id: d.id, classes: d.classes, attrs: d.attrs, text: d.text })
+        elder.push(NONE)
+        if d.first != NONE {
+            ix = d.first
+            continue
+        }
+        // Up to the next one that has a sibling, closing on the way.
+        let up = ix
+        loop {
+            t.dom.nodes[node_of[up.to_u64()].to_u64()].end = t.dom.nodes.len().to_u32()
+            let e = t.drafts[up.to_u64()]
+            if e.next != NONE {
+                ix = e.next
+                break
+            }
+            if e.parent == NONE { return }
+            up = e.parent
+        }
+    }
+}
+
+/// Reads a message's HTML. Never fails and never contacts anything: whatever the input, the result
+/// is a tree within the bounds of model.blood, and `truncated` says when it is only a prefix.
+///
+/// Error recovery is what a browser does with the same bytes, because senders write for browsers:
+/// ends that are implied (`p`, `li`, `td`, `tr`), rows and sections that are missing, content
+/// inside `table` but in no cell (it moves in front of the table), a second `a` inside an `a`,
+/// formatting that crosses blocks. Conditional comments are comments: what is inside
+/// `<!--[if !mso]><!-->` stays, what only Outlook would read goes.
+pub fn parse(html: str) -> Dom {
+    let n = html.len()
+    if n > MAX_INPUT {
+        n = MAX_INPUT
+        while n > 0 && (html.byte(n) & 192) == 128 { n -= 1 }
+    }
+    let t = HtmState { out: std.bytes.Bytes.with_capacity(n + n / 8) }
+    t.dom.truncated = n < html.len()
+    let root = t.dom.names.add("html")
+    let body = t.dom.names.add("body")
+    t.drafts.push(HtmDraft { tag: .Html, name: root })
+    let mark = t.dom.names.add("u")
+    let _ = htm_link(mut t, HtmDraft { name: mark }, 0, NONE)
+    let _ = htm_link(mut t, HtmDraft { tag: .Body, name: body }, 0, NONE)
+    t.open.push(0)
+    t.open.push(2)
+    htm_scan(mut t, html[0..n])
+    htm_flatten(mut t)
+    t.dom.text = t.out.to_str() ?? ""
+    t.dom.quote = quote_node(t.dom)
+    let HtmState { dom, .. } = move t
+    dom
+}
+
+// ---- Quoted history ----
+
+/// The longest attribution ("On … wrote:"), in bytes.
+priv const HTM_CREDIT: u64 = 640
+
+/// Whether a line introduces what is quoted under it, in whatever language: short, with a date or an address in it, and
+/// ending in a colon.
+priv fn htm_credits(line: str) -> bool {
+    let s = line.trim_view()
+    if s.len() < 8 || s.len() > HTM_CREDIT || !(s.ends_with(":") || s.ends_with("：")) { return false }
+    for i in 0..s.len() { if paper.is_digit(s.byte(i)) || s.byte(i) == '@' { return true } }
+    false
+}
+
+priv fn htm_blockish(t: Tag) -> bool { t is .Br | .Div | .P | .Blockquote | .Table | .Tr | .Td | .Li | .Hr | .Pre | .Center }
+
+/// The text of the nodes `from..to`, or only its first line; more than any attribution has when it is long.
+priv fn htm_line(dom: Dom, from: u64, to: u64, first: bool) -> str {
+    let out = std.text.with_capacity(128)
+    let any = false
+    for i in from..to {
+        let n = dom.nodes[i]
+        if n.tag is .Text {
+            let words = dom.words(n.text)
+            if words.trim_view().len() > 0 { any = true }
+            out.push(words)
+            if out.len() > HTM_CREDIT * 2 { break }
+        } else if any && htm_blockish(n.tag) {
+            if first { break }
+            out.push(" ")
+        }
+    }
+    out
+}
+
+/// The block just before node `i`, or the one it stands in, when all the text there before `i` introduces it; else `NONE`.
+priv fn htm_credit_before(dom: Dom, i: u64) -> u32 {
+    let k = i
+    while k > 3 && i - k < 64 {
+        k -= 1
+        let n = dom.nodes[k]
+        if !(n.tag is .Div | .P) { continue }
+        let line = htm_line(dom, k + 1, std.num.min<u64>(n.end.to_u64(), i), false)
+        if line.trim_view().len() == 0 { continue }
+        return if htm_credits(line) { k.to_u32() } else { NONE }
+    }
+    NONE
+}
+
+/// Whether `i` is the header Outlook writes over the message it answers: a block with a line over it that starts with a
+/// bold label and has three of them or more.
+priv fn htm_outlook(dom: Dom, i: u64) -> bool {
+    let n = dom.nodes[i]
+    if !(n.tag is .Div) { return false }
+    let .Some(v) = dom.attr(n, .Style) else { return false }
+    let style = dom.words(v).lower()
+    let at = std.text.find(style, "border-top:") ?? style.len()
+    if !style[at..std.text.find_byte_in(style, at, style.len(), ';')].contains("solid") { return false }
+    let bold = 0u64
+    let labels: u64 = 0
+    let b = dom.names.find("b")
+    let strong = dom.names.find("strong")
+    let stop = std.num.min<u64>(n.end.to_u64(), i + 80)
+    for k in i + 1..stop {
+        let e = dom.nodes[k]
+        if (e.name == b || e.name == strong) && e.name != 0 { bold = e.end.to_u64() }
+        if !(e.tag is .Text) { continue }
+        let s = dom.words(e.text).trim_view()
+        if s.len() == 0 { continue }
+        if k < bold && s.len() <= 40 && (s.ends_with(":") || s.ends_with("：")) { labels += 1 } else if labels == 0 { return false }
+    }
+    labels >= 3
+}
+
+/// Whether the first line of the nodes `from..to` is a rule drawn in dashes ("-----Original Message-----").
+priv fn htm_dashes(dom: Dom, from: u64, to: u64) -> bool {
+    let line = htm_line(dom, from, to, true)
+    let s = line.trim_view()
+    s.len() >= 10 && s.len() <= 80 && s.starts_with("--") && s.ends_with("--")
+}
+
+/// The first node of the quoted history in document order, `NONE` when there is none: what a reply reads whole
+/// without. The history is what a mail program put there: Gmail's and Yahoo's wrapper or a `blockquote type=cite`,
+/// with the line that says whose words they are, or all that follows the header Outlook writes. That line and a
+/// rule over it belong to the history.
+///
+/// Nothing is history unless the person wrote something before it, and nothing after it: a reply between the
+/// quoted lines, a forward and a quotation nobody is named for read whole. Outlook writes the same header over a
+/// forward: whether the message answers anything is for the host to know.
+pub fn quote_node(dom: Dom) -> u32 {
+    let gmail = dom.names.find("gmail_quote")
+    let yahoo = dom.names.find("yahoo_quoted")
+    let reply = dom.names.find("divRplyFwdMsg")
+    let append = dom.names.find("appendonsend")
+    let count = dom.nodes.len()
+    // How many stretches of text with a letter or a digit in them come before each node.
+    let said: Vec<u32> = []
+    let words: u32 = 0
+    for n in dom.nodes {
+        said.push(words)
+        if !(n.tag is .Text) { continue }
+        let i = n.text.at.to_u64()
+        while i < n.text.stop() {
+            let (c, k) = paper.char_at(dom.text, i)
+            if (c < 128 && (paper.is_alpha(c.to_u8()) || paper.is_digit(c.to_u8()))) || (c >= 0xc0 && !paper.unseen(c) && !(c >= 0x2000 && c < 0x2070)) {
+                words += 1
+                break
+            }
+            i += k
+        }
+    }
+    said.push(words)
+    let i: u64 = 3
+    while i < count {
+        let n = dom.nodes[i]
+        let end = n.end.to_u64()
+        if n.tag is .Text {
+            i += 1
+            continue
+        }
+        let start = NONE
+        if (n.id != 0 && (n.id == reply || n.id == append)) || htm_outlook(dom, i) {
+            if said[i] == 0 || said[i] == words { return NONE }
+            start = i.to_u32()
+        } else {
+            let wraps = (n.tag is .Blockquote) && dom.attr(n, .Type) is .Some(v) && dom.words(v).trim_view().lower() == "cite"
+            for k in 0..n.classes.n.to_u64() {
+                let c = dom.classes[n.classes.at.to_u64() + k]
+                if c == gmail || c == yahoo { wraps = true }
+            }
+            // Any other quotation counts when someone is named for it just before.
+            if (!wraps && !(n.tag is .Blockquote)) || said[end] != words || said[i] == 0 {
+                i = if wraps { end } else { i + 1 }
+                continue
+            }
+            start = if wraps && htm_credits(htm_line(dom, i + 1, end, true)) { i.to_u32() } else { htm_credit_before(dom, i) }
+            if start == NONE {
+                if wraps { return NONE }
+                i += 1
+                continue
+            }
+        }
+        // What parts the two goes with the history.
+        loop {
+            let before = dom.nodes[start.to_u64()].prev
+            if before == NONE || !(dom.nodes[before.to_u64()].tag is .Div | .P | .Hr) { break }
+            let from = before.to_u64()
+            let blank = said[from] == said[start.to_u64()]
+            if blank { for k in from..start.to_u64() { if dom.nodes[k].tag is .Img { blank = false } } }
+            if !blank && !(said[dom.nodes[from].end.to_u64()] == said[start.to_u64()] && htm_dashes(dom, from + 1, dom.nodes[from].end.to_u64())) { break }
+            start = before
+        }
+        return if said[start.to_u64()] == 0 { NONE } else { start }
+    }
+    NONE
+}
+
+/// The value of attribute `key` of `n`, in `Dom.text`; `None` when it has none.
+pub fn Dom.attr(d: Dom, n: Node, key: Key) -> Option<Span> {
+    let from = n.attrs.at.to_u64()
+    for i in from..from + n.attrs.n.to_u64() {
+        if d.attrs[i].key == key { return .Some(d.attrs[i].value) }
+    }
+    .None
+}
+
+/// The characters of `span` in `Dom.text`.
+pub fn Dom.words(d: Dom, span: Span) -> view str { d.text[span.at.to_u64()..span.stop()] }

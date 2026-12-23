@@ -1,0 +1,436 @@
+/// The links and the pictures of a message, and what may never happen to them. Decided once, from the
+/// message alone: a width or a colour never changes what is safe.
+///
+/// Links: `paper`'s kinds and warnings, so the link card says the same of the same address, and the same
+/// redirectors are unwrapped. An address that opens nothing (`#top`, no scheme, an app's own) makes no link: Gmail takes
+/// it away, and its words look like any other.
+///
+/// Pictures: `paper.Image`, so the host's fetch rules read them as they do now. A tracker is remote and
+/// - at most 3 px a side, by its attributes, its `style` or a rule; or
+/// - addressed to a known beacon; or
+/// - out of sight in every view there is: hidden by its own style or a rule, it or something around it.
+///
+/// A large one in plain sight that only its address gives away is `Image.withheld`: never asked for either, but the page
+/// keeps its box and says what it was.
+///
+/// Senders write a picture twice, for wide windows and for narrow ones, or for light and for dark, and hide the one that
+/// is not wanted. One that some view shows is no tracker: it just has no mark in a page that hides it, and a picture
+/// without a mark is not loaded. Nor is one that no view shows but whose address a shown picture has too: the host
+/// denies a tracker's address everywhere, and that would take the shown one away.
+namespace page
+
+/// `src` as it may be asked for: trimmed, without control and direction characters, at most
+/// `paper.MAX_ATTR` bytes.
+priv fn lnk_address(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let s = raw.trim()
+    let i: u64 = 0
+    while i < s.len() {
+        let (c, n) = paper.char_at(s, i)
+        let control = c < 32 || (c >= 127 && c < 160) || paper.unseen(c)
+        if !control {
+            if out.len() + n > paper.MAX_ATTR { break }
+            out.push_str_range(s, i, n)
+        }
+        i += n
+    }
+    out.to_str() ?? ""
+}
+
+/// One declaration that can take an element out of sight, and when it holds.
+@derive(Copy)
+priv struct LnkSay {
+    decl: u32
+    /// Its rule's `Rule.media`, 0 when it always holds.
+    media: u32 = 0
+    /// Its rule asks for a class or an id, so it means this element and not every picture there is.
+    named: bool = false
+    /// It stands in the element's own tag.
+    own: bool = false
+}
+
+/// What an element is told in one view, as far as being seen goes. Sides are in pixels, below 0 where none is stated.
+@derive(Copy)
+priv struct LnkBox {
+    gone: bool = false
+    /// A rule for this view alone shows it.
+    shown: bool = false
+    faded: bool = false
+    clips: bool = false
+    w: f32 = -1.0
+    h: f32 = -1.0
+    most_w: f32 = -1.0
+    most_h: f32 = -1.0
+    /// `visibility` of a rule or its own.
+    veiled: bool = false
+    /// Its padding across and down.
+    pad: [f32; 4] = [0.0; 4]
+}
+
+priv fn LnkBox.across(b: LnkBox) -> f32 { b.pad[1] + b.pad[3] }
+
+priv fn LnkBox.down(b: LnkBox) -> f32 { b.pad[0] + b.pad[2] }
+
+/// The longest side of a pixel put there to be counted.
+priv const LNK_PIXEL: f32 = 3.0
+/// The least both sides of a picture state that is there to be seen, whatever its address.
+priv const LNK_LARGE: f32 = 24.0
+
+/// How the elements of a picture stand, over all of them.
+priv const LNK_SEEN: u8 = 1
+priv const LNK_AWAY: u8 = 2
+priv const LNK_SPECK: u8 = 4
+/// With `LNK_SEEN`: it states sides of `LNK_LARGE` at least.
+priv const LNK_PLAIN: u8 = 8
+
+priv struct LnkState {
+    index: RuleIndex
+    /// Every media query taken to hold.
+    every: Vec<bool>
+    hits: Vec<u32> = []
+    says: Vec<LnkSay> = []
+    steps: u64 = 0
+    /// Per node, 1 + whether it or something around it is out of sight in every view; 0 when nobody asked yet.
+    away: Vec<u8>
+    path: Vec<u64> = []
+}
+
+/// The media query a rule waits for, 0 when that is none or one that always holds (`@media screen`).
+priv fn lnk_media(r: Rules, media: u32) -> u32 {
+    let m = media
+    while m != 0 {
+        let k = m
+        let always = false
+        while k != 0 {
+            let q = r.media[(k - 1).to_u64()]
+            if !q.never && !q.gmail && (q.scheme is .Any) && q.turned == 0 && q.min_w <= 0.0 && q.max_w >= MAX_PX && q.min_h <= 0.0 && q.max_h >= MAX_PX { always = true }
+            k = q.or
+        }
+        if !always { return media }
+        m = r.media[(m - 1).to_u64()].outer
+    }
+    0
+}
+
+/// Whether what waits for query `media` holds in a view of which only `view` is known, and what is around that.
+priv fn lnk_holds(r: Rules, media: u32, view: u32) -> bool {
+    let m = view
+    while m != 0 && m != media { m = r.media[(m - 1).to_u64()].outer }
+    m == media
+}
+
+priv fn lnk_never(r: Rules, media: u32) -> bool {
+    let m = media
+    while m != 0 {
+        let k = m
+        while k != 0 && r.media[(k - 1).to_u64()].never { k = r.media[(k - 1).to_u64()].or }
+        if k == 0 { return true }
+        m = r.media[(m - 1).to_u64()].outer
+    }
+    false
+}
+
+priv fn lnk_note(r: Rules, d: Slice, media: u32, named: bool, own: bool, mut says: Vec<LnkSay>) {
+    for k in d.at..d.at + d.n {
+        if r.decls[k.to_u64()].prop is .Display | .Visibility | .Opacity | .Overflow | .Width | .Height | .MaxWidth | .MaxHeight | .PaddingTop | .PaddingRight | .PaddingBottom | .PaddingLeft { says.push(LnkSay { decl: k, media, named, own }) }
+    }
+}
+
+/// Gathers what element `i` is told, weakest first: its attributes, the sender's rules in every view, its `style`.
+priv fn lnk_ask(dom: Dom, r: Rules, i: u64, mut t: LnkState) {
+    t.says.clear()
+    lnk_note(r, r.hints[i], 0, false, true, mut t.says)
+    matched(dom, r, t.index, t.every, i, mut t.steps, mut t.hits)
+    for h in t.hits {
+        let rule = r.list[h.to_u64()]
+        if h < r.own || lnk_never(r, rule.media) { continue }
+        let named = false
+        for k in rule.parts.at..rule.parts.at + rule.parts.n {
+            let p = r.parts[k.to_u64()]
+            if k > rule.parts.at && !(p.join is .Same) { break }
+            if (p.asks is .Class | .Id) && !p.not { named = true }
+        }
+        lnk_note(r, rule.decls, lnk_media(r, rule.media), named, false, mut t.says)
+    }
+    lnk_note(r, r.inline[i], 0, true, true, mut t.says)
+    t.steps += t.says.len() * t.says.len()
+}
+
+/// A stated side in pixels; below 0 for `auto` and for a share of something.
+priv fn lnk_px(r: Rules, v: Value) -> f32 {
+    let .Size { at } = v else { return -1.0 }
+    let d = r.dims[at.to_u64()]
+    if d.pct != 0.0 || d.vw != 0.0 || d.vh != 0.0 { -1.0 } else { greater(0.0, d.px + (d.em + d.rem) * 16.0 + d.ex * 8.0) }
+}
+
+/// The room a padding gives, in pixels; of a percentage as much as on a page 600 wide.
+priv fn lnk_pad(r: Rules, v: Value) -> f32 {
+    let .Size { at } = v else { return 0.0 }
+    let d = r.dims[at.to_u64()]
+    greater(0.0, d.px + (d.em + d.rem) * 16.0 + d.ex * 8.0 + (d.pct + d.vw + d.vh) * 6.0)
+}
+
+/// What the gathered declarations come to in one view, 0 being the one where no query holds.
+priv fn lnk_view(r: Rules, says: Vec<LnkSay>, view: u32) -> LnkBox {
+    let b = LnkBox {}
+    for important in [false, true] {
+        for s in says {
+            let d = r.decls[s.decl.to_u64()]
+            if d.important != important || (s.media != 0 && !lnk_holds(r, s.media, view)) { continue }
+            // "Every picture as wide as a phone" is not said of a pixel.
+            if s.media != 0 && !s.named && !(d.prop is .Display | .Visibility | .Opacity | .Overflow) { continue }
+            match d.prop {
+                .Display => {
+                    b.gone = if d.value is .Word { w } { w is .None } else { false }
+                    b.shown = !b.gone && s.media != 0
+                }
+                .Visibility => b.veiled = if d.value is .Word { w } { w is .Hidden | .Collapse } else { false }
+                .Opacity => b.faded = if d.value is .Number { n } { n < 0.05 } else { false }
+                .Overflow => b.clips = if d.value is .Word { w } { w is .Hidden | .Auto } else { false }
+                .Width => b.w = lnk_px(r, d.value)
+                .Height => b.h = lnk_px(r, d.value)
+                .MaxWidth => b.most_w = lnk_px(r, d.value)
+                .MaxHeight => b.most_h = lnk_px(r, d.value)
+                .PaddingTop => b.pad[0] = lnk_pad(r, d.value)
+                .PaddingRight => b.pad[1] = lnk_pad(r, d.value)
+                .PaddingBottom => b.pad[2] = lnk_pad(r, d.value)
+                .PaddingLeft => b.pad[3] = lnk_pad(r, d.value)
+                _ => ()
+            }
+        }
+    }
+    if b.most_w >= 0.0 && (b.w < 0.0 || b.most_w < b.w) { b.w = b.most_w }
+    if b.most_h >= 0.0 && (b.h < 0.0 || b.most_h < b.h) { b.h = b.most_h }
+    b
+}
+
+/// Whether a `style` attribute takes its element out of sight in a way Gmail forgets and so this reader does not lay
+/// out: `visibility`, or a place far off the page. A picture in it would show although nobody was meant to see it.
+priv fn lnk_cloaked(style: str) -> bool {
+    let placed = false
+    let off = false
+    for part in style.split(";") {
+        let colon = std.text.find_byte_in(part, 0, part.len(), ':')
+        if colon >= part.len() { continue }
+        let v = part[colon + 1..part.len()].trim_view()
+        let far = v.starts_with("-") && (whole(v) ?? 0) <= -200
+        match part[0..colon].trim_view().lower() {
+            "visibility" => {
+                let low = v.lower()
+                if low.starts_with("hidden") || low.starts_with("collapse") { return true }
+            }
+            "position" => {
+                let low = v.lower()
+                placed = low.starts_with("absolute") || low.starts_with("fixed")
+            }
+            "left" | "top" => if far { off = true }
+            "text-indent" => if far { return true }
+            _ => ()
+        }
+    }
+    placed && off
+}
+
+/// Whether a box that clips leaves nothing to see along a side: it states none worth the name, and its padding makes no
+/// more than a pixel of it. No height and a padding of 100% is how a picture's room keeps its shape.
+priv fn lnk_shut(side: f32, pad: f32) -> bool { side >= 0.0 && side <= 1.0 && pad <= LNK_PIXEL }
+
+/// Whether what `t.says` holds of element `i` keeps it out of sight in every view.
+priv fn lnk_unseen(dom: Dom, r: Rules, i: u64, t: LnkState) -> bool {
+    let n = dom.nodes[i]
+    let cloaked = dom.attr(n, .Hidden) is .Some(_) || (if dom.attr(n, .Style) is .Some(v) { lnk_cloaked(css_clean(dom.words(v))) } else { false })
+    // A cell is as large as what is in it, whatever it says.
+    let holds = n.tag.is_part() || (n.tag is .Table)
+    let k: u64 = 0
+    let view: u32 = 0
+    loop {
+        let b = lnk_view(r, t.says, view)
+        let small = lnk_shut(b.w, b.across()) || lnk_shut(b.h, b.down())
+        let away = b.gone || b.veiled || b.faded || (b.clips && small && !holds) || ((n.tag is .Img) && (b.w == 0.0 || b.h == 0.0)) || (cloaked && !b.shown)
+        if !away { return false }
+        while k < t.says.len() && (t.says[k].media == 0 || t.says[k].media == view) { k += 1 }
+        if k == t.says.len() || t.steps > MAX_MATCH { return true }
+        view = t.says[k].media
+        k += 1
+    }
+}
+
+/// Whether element `i`, or something around it, is out of sight in every view. Leaves what `i` is told in `t.says`.
+priv fn lnk_away(dom: Dom, r: Rules, i: u64, mut t: LnkState) -> bool {
+    t.path.clear()
+    let k = i
+    while t.away[k] == 0 && dom.nodes[k].parent != NONE {
+        t.path.push(k)
+        k = dom.nodes[k].parent.to_u64()
+    }
+    let away = t.away[k] == 2
+    let j = t.path.len()
+    while j > 0 {
+        j -= 1
+        let e = t.path[j]
+        if !away || e == i { lnk_ask(dom, r, e, mut t) }
+        if !away { away = lnk_unseen(dom, r, e, t) }
+        t.away[e] = if away { 2 } else { 1 }
+    }
+    if t.path.len() == 0 { lnk_ask(dom, r, i, mut t) }
+    away
+}
+
+/// Whether the sides are those of a pixel put there to be counted: neither over 3, and not both nothing. `worn`: of a box with
+/// a picture behind it, which has to state both and is as large as its padding makes it.
+priv fn lnk_tiny(b: LnkBox, worn: bool) -> bool {
+    if worn && (b.w < 0.0 || b.h < 0.0 || b.across() > LNK_PIXEL || b.down() > LNK_PIXEL) { return false }
+    (b.w > 0.0 || b.h > 0.0) && b.w <= LNK_PIXEL && b.h <= LNK_PIXEL
+}
+
+/// Whether what `t.says` holds makes the element such a pixel: always when its own tag does, and when rules do unless
+/// one that means this element makes more of it in some view.
+priv fn lnk_speck(r: Rules, t: LnkState, worn: bool) -> bool {
+    let own: Vec<LnkSay> = []
+    for s in t.says {
+        let d = r.decls[s.decl.to_u64()]
+        // A height of 1 that `height: auto` then lets go is still what the sender says of the picture.
+        if s.own && (!(d.prop is .Width | .Height | .MaxWidth | .MaxHeight) || lnk_px(r, d.value) >= 0.0) { own.push(s) }
+    }
+    if lnk_tiny(lnk_view(r, own, 0), worn) { return true }
+    if !lnk_tiny(lnk_view(r, t.says, 0), worn) { return false }
+    for s in t.says {
+        if t.steps > MAX_MATCH { break }
+        if s.media != 0 && s.named && !lnk_tiny(lnk_view(r, t.says, s.media), worn) { return false }
+    }
+    true
+}
+
+/// How element `i`, a picture or one with a picture behind it, stands: `LNK_SEEN`, alone or with `LNK_PLAIN`,
+/// `LNK_AWAY` or `LNK_SPECK`.
+priv fn lnk_stand(dom: Dom, r: Rules, i: u64, mut t: LnkState) -> u8 {
+    let img = dom.nodes[i].tag is .Img
+    let away = lnk_away(dom, r, i, mut t)
+    if lnk_speck(r, t, !img) { return LNK_SPECK }
+    if away { return LNK_AWAY }
+    let b = lnk_view(r, t.says, 0)
+    if img && b.w >= LNK_LARGE && b.h >= LNK_LARGE { LNK_SEEN | LNK_PLAIN } else { LNK_SEEN }
+}
+
+/// The grounds the declarations `d` name, by their index.
+priv fn lnk_grounds(r: Rules, d: Slice, mut out: Vec<u32>) {
+    for k in d.at..d.at + d.n { if r.decls[k.to_u64()].value is .Ground { at } { out.push(at) } }
+}
+
+/// The stated size in whole pixels of one side of a picture, 0 when it has none.
+priv fn lnk_side(dom: Dom, n: Node, key: Key) -> u16 {
+    let .Some(v) = dom.attr(n, key) else { return 0 }
+    let s = dom.words(v)
+    if s.contains("%") { return 0 }
+    let px = whole(s) ?? 0
+    if px <= 0 { 0 } else if px > 60000 { 60000 } else { px.to_u16() }
+}
+
+/// Finds every link and picture of the message, sets `Node.to` and `Ground.image` to them, and returns
+/// them with their warnings and marks. Background pictures of style sheets are pictures like any other, and one
+/// that only hidden or tiny elements wear is a tracker like any other.
+pub fn collect(mut dom: Dom, mut r: Rules) -> (Vec<paper.Link>, Vec<paper.Image>) {
+    let links: Vec<paper.Link> = []
+    let images: Vec<paper.Image> = []
+    // How each picture stands, over every element that shows it.
+    let stands: Vec<u8> = []
+    let around: u32 = 0
+    let around_end: u64 = 0
+    let t = LnkState { index: index_rules(r), every: std.Vec.filled<bool>(r.media.len(), true), away: std.Vec.filled<u8>(dom.nodes.len(), 0) }
+    for i in 0..dom.nodes.len() {
+        let n = dom.nodes[i]
+        if i >= around_end { around = 0 }
+        if n.tag is .A {
+            let .Some(v) = dom.attr(n, .Href) else { continue }
+            let href = lnk_address(dom.words(v))
+            if href.len() == 0 || links.len() >= MAX_LINKS { continue }
+            let kind = paper.link_kind(href)
+            if !kind.opens() { continue }
+            let host = paper.link_host(href)
+            links.push(paper.Link { href, kind, host })
+            around = links.len().to_u32()
+            around_end = n.end.to_u64()
+            dom.nodes[i].to = around
+        } else if n.tag is .Img {
+            if images.len() >= MAX_IMAGES { continue }
+            let src = if dom.attr(n, .Src) is .Some(v) { lnk_address(dom.words(v)) } else { "" }
+            let alt = if dom.attr(n, .Alt) is .Some(v) { dom.words(v).trim() } else { "" }
+            let kind = paper.image_kind(src)
+            stands.push(if kind is .Remote { lnk_stand(dom, r, i, mut t) } else { LNK_SEEN })
+            images.push(paper.Image { src, alt, kind, w: lnk_side(dom, n, .Width), h: lnk_side(dom, n, .Height), link: around })
+            dom.nodes[i].to = images.len().to_u32()
+        }
+    }
+    for g in 0..r.grounds.len() {
+        let url = r.grounds[g].url
+        if url.len == 0 || images.len() >= MAX_IMAGES { continue }
+        let src = lnk_address(r.text[url.at.to_u64()..url.stop()])
+        // One picture however many elements wear it.
+        let at: u32 = 0
+        for k in 0..images.len() { if images[k].src == src { at = k.to_u32() + 1 } }
+        if at == 0 {
+            let kind = paper.image_kind(src)
+            images.push(paper.Image { src, alt: "", kind })
+            stands.push(0)
+            at = images.len().to_u32()
+        }
+        r.grounds[g].image = at
+    }
+    if r.grounds.len() > 0 { lnk_wear(dom, r, mut t, mut stands) }
+    lnk_judge(mut images, stands)
+    (links, images)
+}
+
+/// Adds to `stands` how the elements stand that wear a picture as their background.
+priv fn lnk_wear(dom: Dom, r: Rules, mut t: LnkState, mut stands: Vec<u8>) {
+    let worn: Vec<u32> = []
+    // Rules are only matched again when one of them names a picture.
+    let own: u64 = 0
+    let all: u64 = 0
+    for d in r.decls { if d.value is .Ground { .. } { all += 1 } }
+    for i in 0..dom.nodes.len() {
+        worn.clear()
+        lnk_grounds(r, r.hints[i], mut worn)
+        lnk_grounds(r, r.inline[i], mut worn)
+        own += worn.len()
+    }
+    for i in 0..dom.nodes.len() {
+        if dom.nodes[i].tag is .Text { continue }
+        worn.clear()
+        lnk_grounds(r, r.hints[i], mut worn)
+        lnk_grounds(r, r.inline[i], mut worn)
+        if all > own {
+            matched(dom, r, t.index, t.every, i, mut t.steps, mut t.hits)
+            for h in t.hits { lnk_grounds(r, r.list[h.to_u64()].decls, mut worn) }
+        }
+        let stand: u8 = 0
+        for g in worn {
+            let at = r.grounds[g.to_u64()].image
+            if at == 0 { continue }
+            if stand == 0 { stand = lnk_stand(dom, r, i, mut t) }
+            stands[(at - 1).to_u64()] = stands[(at - 1).to_u64()] | stand
+        }
+    }
+}
+
+/// Says which pictures are trackers.
+priv fn lnk_judge(mut images: Vec<paper.Image>, stands: Vec<u8>) {
+    let shown = std.Map.new<str, bool>()
+    let twins = false
+    for i in 0..images.len() {
+        if !(images[i].kind is .Remote) { continue }
+        let listed = letter.tracking_picture(images[i].src) ?? false
+        // Large and in plain sight, wherever it stands: a barcode, say. One known by its host alone is a picture like any
+        // other; one at an address that counts openings stays a tracker, and the page says what it was.
+        let plain = listed && stands[i] == (LNK_SEEN | LNK_PLAIN)
+        images[i].vouched = plain && !(letter.tracking_opens(images[i].src) ?? true)
+        images[i].tracker = (stands[i] & LNK_SPECK) != 0 || (listed && !images[i].vouched)
+        images[i].withheld = images[i].tracker && plain
+        if !images[i].tracker && stands[i] == LNK_AWAY { twins = true }
+    }
+    if !twins { return }
+    for i in 0..images.len() { if (images[i].kind is .Remote) && !images[i].tracker && (stands[i] & LNK_SEEN) != 0 { shown.insert(letter.picture_key(images[i].src), true) } }
+    for i in 0..images.len() {
+        if (images[i].kind is .Remote) && stands[i] == LNK_AWAY && !shown.contains(letter.picture_key(images[i].src)) { images[i].tracker = true }
+    }
+}

@@ -76,6 +76,22 @@ static CGImageRef firstFrame(CFDataRef bytes, CFStringRef type, uint64_t side) {
     return image;
 }
 
+// The same for the print view (printing_page.m), which draws it itself: the first frame, or NULL.
+CGImageRef blood_crypt_picture_frame(uint64_t kind, const uint8_t *data, uint64_t length, uint64_t side) CF_RETURNS_RETAINED;
+CGImageRef blood_crypt_picture_frame(uint64_t kind, const uint8_t *data, uint64_t length, uint64_t side) {
+    CFStringRef type = typeOf(kind);
+    if (!type || !data || length == 0 || length > MaxBytes || side == 0 || side > MaxSide) return NULL;
+    CGImageRef image = NULL;
+    @autoreleasepool {
+        CFDataRef bytes = CFDataCreateWithBytesNoCopy(kCFAllocatorDefault, data, (CFIndex)length, kCFAllocatorNull);
+        if (bytes) {
+            image = firstFrame(bytes, type, side);
+            CFRelease(bytes);
+        }
+    }
+    return image;
+}
+
 // Writes the picture's first frame into `rgba` as straight-alpha sRGB RGBA8 rows, top row
 // first, and answers its width in the high half and its height in the low half; 0 when it is
 // refused, with nothing promised about `rgba`.

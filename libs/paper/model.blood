@@ -528,6 +528,12 @@ pub struct Image {
     h: u16 = 0
     /// Remote and hidden, at most 3 px a side, or addressed to a known open tracker.
     tracker: bool = false
+    /// A `tracker` by its address alone, large and in plain sight (libs/page sets it): never loaded, but a page keeps
+    /// its box and says what it was.
+    withheld: bool = false
+    /// No `tracker`, though its host is a known one: large and in plain sight, and its address is not one that only
+    /// counts openings (libs/page sets it). It may be asked for where any other picture may, and only as this.
+    vouched: bool = false
     /// A run stands in for it in the document. False for trackers, spacers, decoration and
     /// remote pictures that have neither a description nor a stated size worth a picture's.
     shown: bool = false
@@ -563,6 +569,9 @@ pub struct Image {
 pub fn Image.reserved(img: Image) -> bool {
     img.reserve && img.shown && !img.tracker && (img.kind is .Remote | .Part)
 }
+
+/// Whether a page keeps a box for this picture: all but the trackers, and of those the one that is `withheld`.
+pub fn Image.keeps_box(img: Image) -> bool { !img.tracker || img.withheld }
 
 /// The tallest a picture is set, in points.
 pub const PICTURE_MAX_H: f32 = 8192.0

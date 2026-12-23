@@ -43,6 +43,19 @@ priv const TRACKING_PATHS: [str; 11] = [
 ]
 
 pub fn tracking_picture(raw_url: str) -> Option<bool> {
+    let (host, path) = tracking_parts(raw_url)?
+    .Some(tracking_host(host) || tracking_open(host, path))
+}
+
+/// Whether the address itself says it only counts openings. False for one `tracking_picture` knows by its host alone:
+/// a service that counts openings may keep ordinary pictures there too, and a large one in plain sight is one.
+pub fn tracking_opens(raw_url: str) -> Option<bool> {
+    let (host, path) = tracking_parts(raw_url)?
+    .Some(tracking_open(host, path))
+}
+
+/// The host and the path the rules are about.
+priv fn tracking_parts(raw_url: str) -> Option<(str, str)> {
     let url: str = raw_url.trim()
     let start: u64 = if url.len() >= 8 && url.is_char_boundary(8) && std.text.eq_ignore_ascii_case(url[0..8], "https://") {
         8
@@ -101,7 +114,7 @@ pub fn tracking_picture(raw_url: str) -> Option<bool> {
     if host_raw.byte(last - 1) == '.' { last -= 1 }
     if last == 0 { return .None }
     let host = std.text.ascii_lower_str(host_raw[0..last].clone())
-    .Some(tracking_address(host, path))
+    .Some((host, path))
 }
 
 priv fn tracking_under(host: str, domain: str) -> bool {
@@ -110,17 +123,19 @@ priv fn tracking_under(host: str, domain: str) -> bool {
     host.byte(host.len() - domain.len() - 1) == '.'
 }
 
-priv fn tracking_address(host: str, path: str) -> bool {
+priv fn tracking_host(host: str) -> bool {
     for d in TRACKING_HOSTS {
         if tracking_under(host, d) { return true }
     }
+    tracking_under(host, "exct.net") || tracking_under(host, "mailgun.org")
+}
+
+priv fn tracking_open(host: str, path: str) -> bool {
     if tracking_under(host, "list-manage.com") && path.contains("/track/open") { return true }
     if tracking_under(host, "sendgrid.net") && (path.starts_with("/wf/open") || path.starts_with("/ls/open")) { return true }
     if tracking_under(host, "mandrillapp.com") && path.contains("/track/open") { return true }
-    if tracking_under(host, "exct.net") { return true }
     if path.ends_with("/open.aspx") { return true }
     if tracking_under(host, "linkedin.com") && path.starts_with("/emimp/") { return true }
-    if tracking_under(host, "mailgun.org") { return true }
     if (host.starts_with("email.") || host.starts_with("mg.")) && path.starts_with("/o/") { return true }
     if tracking_under(host, "iterable.com") && path.starts_with("/e/eo") { return true }
     for end in TRACKING_PATHS {

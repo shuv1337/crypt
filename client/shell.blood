@@ -300,26 +300,40 @@ fn frame_nodes(s: Shell) -> u64 {
 /// the pointer and key state the frame draws from. Invalidates the window when any changed.
 pub fn prepare(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell) needs { ui.WindowHost } {
     let dirty = false
+    if s.vw != w.slab.v.vw || s.vh != w.slab.v.vh {
+        s.vw = w.slab.v.vw
+        s.vh = w.slab.v.vh
+        dirty = true
+    }
+    // The unfolded messages' pages are laid out for the column as it is now, before anything
+    // reads what they show (mail_page.blood).
+    if page_settle(mut s, mut w, mut sh) { dirty = true }
+    if page_sync(mut s, mut sh) { dirty = true }
+    // What they need may turn the reading pane light in a dark app, or white in a light one, or back
+    // (pane_tone.blood), and then they are laid out for the look it has now.
+    if tone_turn(mut s, !(w.motion.pref is .Full)) {
+        let _ = page_sync(mut s, mut sh)
+        dirty = true
+    }
     // A reply's quoted history stays put away only while the conversation bears it out
     // (quote.blood): settled first, since it changes what a message shows.
     if quote_sync(mut s) { dirty = true }
     // The find's hits and marks follow the model before anything reads the frame's size from it.
     if rf_sync(mut s) { dirty = true }
+    if page_find(mut s, sh) { dirty = true }
     // Each unfolded message's fact is read from what it holds now, once (glance.blood).
     if glance_sync(mut s) { dirty = true }
     // The suggestions menu's rows are the ones of the place on screen (suggest.blood).
     if suggest_sync(mut s) { dirty = true }
     // The Feed is folded by sender exactly while the option and the place say so (feed_groups.blood).
     if feed_groups_sync(mut s) { dirty = true }
-    if s.vw != w.slab.v.vw || s.vh != w.slab.v.vh {
-        s.vw = w.slab.v.vw
-        s.vh = w.slab.v.vh
-        dirty = true
-    }
     let m = metrics(s)
     if feed_resize(mut s, m.list.h, row_height(s)) { dirty = true }
-    // What the toolkit draws itself (a field's selection, the keys' ring) follows the appearance.
-    sh.core.theme = if s.prefs.dark { ui.Theme.Dark } else { ui.Theme.Light }
+    // A subject with emoji is broken into its lines here, where text can be measured (emoji.blood).
+    if emoji_heading(mut s, rd_title_font(), rd_measure(m), sh) { dirty = true }
+    // What the toolkit draws itself (a field's selection, the keys' ring) follows the appearance of the
+    // pane that has the keys.
+    sh.core.theme = if s.prefs.dark && !tone_has_keys(s, w) { ui.Theme.Dark } else { ui.Theme.Light }
     // A long conversation declares many nodes: the window's reserve grows ahead of what the
     // model says the next frame holds, and of what the last one did.
     let nodes = w.slab.v.decl.len()
@@ -333,6 +347,7 @@ pub fn prepare(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell)
     // Earlier messages put above the ones read leave what is read where it stood, before
     // anything else lays the frame out (reader_history_view.blood).
     if rh_settle(mut s, mut w, mut sh) { dirty = true }
+    if rd_carry(mut s, mut w, mut sh) { dirty = true }
     // The editor keeps the keys only while its page is what the person is on, and never beside
     // a control of the window's own.
     if body_yields(s, w) {
@@ -369,6 +384,10 @@ pub fn prepare(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell)
     if s.find.reveal && find_reveal(mut s, mut w, mut sh) { dirty = true }
     // Bring the keyboard-focused message into view.
     if s.reader.msg_reveal && rk_reveal(mut s, mut w, mut sh) { dirty = true }
+    // Wherever the conversation was moved to, what the window shows of its pages is declared.
+    if page_bands(mut s, w) { dirty = true }
+    // At rest the letters no longer shown are let go before they crowd out new ones (glyphs.blood).
+    if glyphs_rest(mut s, w, mut sh) { dirty = true }
     let focus = if s.in_body { fid_body() } else { w.eph.focus }
     if w.eph.hover != s.hover || w.eph.press != s.press || focus != s.focus || typing != s.typing {
         s.hover = w.eph.hover
@@ -406,7 +425,7 @@ fn key_code(ev: ui.HostEvent) -> i32 {
 
 /// Space pages what is read. In a conversation it scrolls a page, and at its end goes on to
 /// the next one; in the list it moves the cursor a page. Shift-Space pages back.
-fn page(mut s: Shell, mut w: ui.slab.Window<Act>, down: bool) {
+fn page_by(mut s: Shell, mut w: ui.slab.Window<Act>, down: bool) {
     if !s.reader.open {
         ui.slab.dispatch(mut w, mut s, if down { Act.PageDown } else { Act.PageUp })
         return
@@ -580,7 +599,7 @@ pub fn host_input(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShe
     let plain = !mods.cmd && !mods.ctrl && !mods.opt
     if code == 32 && plain && !field_has_keys(w) && !s.covered() && !s.folders_open {
         advance(mut s, mut w, ev.t_ns)
-        page(mut s, mut w, !mods.shift)
+        page_by(mut s, mut w, !mods.shift)
         return true
     }
     false

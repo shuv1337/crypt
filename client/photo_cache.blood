@@ -1,25 +1,50 @@
-/// Derived data, owned only by the photo worker. A cache hit still requires
+/// Derived data, written only by the photo worker. A cache hit still requires
 /// this opening's permission. Separate SQLite files keep the mailbox and
 /// its revision independent of eviction, corruption and missing disk space.
 /// No URL, mailbox identity or tracking parameter is stored as a key.
+///
+/// A picture is kept by its message and its address. What the message hides is no part of the key:
+/// that follows from the reader's rules, which change with a version, and every picture the person
+/// already loaded would then be fetched, and its sender told, once more. It is asked when a copy is
+/// read instead (`photo_kept`), of the address and of all it was redirected through.
 namespace crypt
+
+/// What is noted of a picture for longer than its bytes are kept: its size the way it stands, and
+/// digests of the `letter.picture_key`s of where it was redirected to.
+@derive(Clone)
+pub struct PhotoNote {
+    key: str
+    w: u32
+    h: u32
+    via: str = ""
+}
 
 fn photo_file(b: Backend) -> str {
     if b is .Local { path, demo } && !demo && path != ":memory:" { return "${path}.pictures" }
     ""
 }
 
-fn photo_digest(job: PhotoJob) -> str {
+/// The key of `src` in `message`. `denied` is empty but for a copy kept by 0.2.7 or older, whose key held it.
+fn photo_digest(account: str, message: str, src: str, denied: Vec<str>) -> str {
     let key = std.text.with_capacity(256)
-    for part in [job.account.clone(), job.message.clone(), job.src.clone()] {
+    for part in [account.clone(), message.clone(), src.clone()] {
         key.push("${part.len()}:")
         key.push(part)
     }
-    for part in job.denied {
+    for part in denied {
         key.push("${part.len()}:")
         key.push(part)
     }
     post.sha256_hex(key)
+}
+
+/// The key of the size `src` had last, in whichever message: a newsletter's logo is the same every week.
+fn photo_size_key(src: str) -> str { post.sha256_hex("size:$src") }
+
+fn photo_via(keys: Vec<str>) -> str {
+    let out = ""
+    for key in keys { out.push(post.sha256_hex(key)); out.push(" ") }
+    out
 }
 
 /// Refuse unrelated databases before any writable open. The SQLite binding
@@ -30,10 +55,7 @@ fn photo_database(mut db: sqlite.Db) -> bool needs { sqlite.SqliteSys } fails { 
         post.has_row(mut db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pictures'", [])?
 }
 
-fn photo_disk(path: str, key: str) -> Vec<u8> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
-    let db = sqlite.Db.open_readonly(path)?
-    defer { sqlite.Db.close(move db) ?? () }
-    if !photo_database(mut db)? { return [] }
+fn photo_body(mut db: sqlite.Db, key: str) -> Vec<u8> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
     let st = db.prepare("SELECT body FROM pictures WHERE key=?1 AND typeof(body)='blob'
         AND length(body) BETWEEN 1 AND 5242880")?
     defer { let _ = try st.close() }
@@ -42,18 +64,84 @@ fn photo_disk(path: str, key: str) -> Vec<u8> needs { sqlite.SqliteSys } fails {
     st.blob(0)?
 }
 
+/// The note under `key`. A file only 0.2.7 or older wrote has no table of them.
+fn photo_note(mut db: sqlite.Db, key: str) -> Option<PhotoNote> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare("SELECT w, h, via FROM seen WHERE key=?1")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, key)?
+    if !st.step()? { return .None }
+    .Some(PhotoNote { key: key.clone(), w: st.int(0)?.to_u32(), h: st.int(1)?.to_u32(), via: st.text(2)? })
+}
+
+/// The copy kept of `src`, when fetching it now would be allowed: the caller has asked that of the address
+/// itself (`provider.picture_admit_for`), and this asks it of every one it was redirected through.
+fn photo_kept(mut db: sqlite.Db, account: str, message: str, src: str, denied: Vec<str>, was: Vec<str>) -> Vec<u8>
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let key = photo_digest(account, message, src, [])
+    let noted: Option<PhotoNote> = photo_note(mut db, key) ?? .None
+    if noted is .Some(note) {
+        if note.via != "" { for d in denied { if note.via.contains(post.sha256_hex(d)) { return [] } } }
+        return photo_body(mut db, key)?
+    }
+    // Kept by 0.2.7 or older, under all the message hid by those rules (`PhotoSources.was`). It was redirected to
+    // none of that, and nothing else is known of its way: when more is hidden now, it is of no use.
+    for d in denied { if !was.contains(d) { return [] } }
+    photo_body(mut db, photo_digest(account, message, src, was))?
+}
+
+fn photo_disk(path: str, job: PhotoJob) -> Vec<u8> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let db = sqlite.Db.open_readonly(path)?
+    defer { sqlite.Db.close(move db) ?? () }
+    if !photo_database(mut db)? { return [] }
+    photo_kept(mut db, job.account, job.message, job.src, job.denied, job.was)?
+}
+
 fn photo_matching(path: str) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
     let db = sqlite.Db.open_readonly(path)?
     defer { sqlite.Db.close(move db) ?? () }
     photo_database(mut db)?
 }
 
-/// Start the file only after a successful authorized download. Keep the
+fn photo_word(b: [u8], at: u64) -> u32 {
+    (b[at].to_u32() << 24) | (b[at + 1].to_u32() << 16) | (b[at + 2].to_u32() << 8) | b[at + 3].to_u32()
+}
+
+/// Whether the file says it is this cache, read without SQLite: its format's name, then the two numbers
+/// `photo_database` asks for where the format keeps them.
+fn photo_header(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let head = std.bytes.Bytes.new()
+        while head.len() < 100 && std.sys.Fs.read_some(fd, mut head)? > 0 {}
+        if head.len() < 100 { return false }
+        let seen: [u8] = head.view_of()
+        let name = "SQLite format 3"
+        for i in 0..name.len() { if seen[i] != name.byte(i) { return false } }
+        photo_word(seen, 60) == 1 && photo_word(seen, 68) == 1114392941
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Makes the cache readable again. A file in WAL mode can't be opened for reading alone once its `-wal` and
+/// `-shm` are gone, and SQLite takes them away with the last connection everywhere but on the Mac: every
+/// copy would be out of reach, and its sender told again. Kept in one file (`photo_store`) it always can.
+fn photo_heal(path: str) needs { sqlite.SqliteSys, std.sys.Fs } {
+    if (photo_matching(path) ?? false) || !photo_header(path) { return }
+    let _ = try {
+        let db = sqlite.Db.open(path, .ReadWrite { create: false })?
+        defer { sqlite.Db.close(move db) ?? () }
+        if photo_database(mut db)? { db.exec("PRAGMA journal_mode = DELETE")? }
+    }
+}
+
+/// Keeps a picture an authorized download brought under `key`, with its `notes`, or the notes alone when
+/// there is no `data`. Start the file only then. Keep the
 /// newest 4096 pictures within 128 MiB of original encoded bytes; an
 /// interrupted eviction can never separate a cache entry from its body.
-fn photo_store(path: str, key: str, data: [u8]) needs { sqlite.SqliteSys, std.sys.Fs } fails { sqlite.SqliteError } {
-    if path == "" || data.len() == 0 || data.len() > 5_242_880 { return }
+fn photo_store(path: str, key: str, data: [u8], notes: Vec<PhotoNote>) needs { sqlite.SqliteSys, std.sys.Fs } fails { sqlite.SqliteError } {
+    if path == "" || (data.len() == 0 && notes.len() == 0) || data.len() > 5_242_880 { return }
     let exists = std.sys.Fs.exists(path) ?? true
+    if exists { photo_heal(path) }
     if exists && !photo_matching(path)? { return }
     let db = sqlite.Db.open(path, .ReadWrite { create: !exists })?
     defer { sqlite.Db.close(move db) ?? () }
@@ -75,11 +163,18 @@ fn photo_store(path: str, key: str, data: [u8]) needs { sqlite.SqliteSys, std.sy
         db.exec("ROLLBACK")?
         return
     }
-    let st = db.prepare("INSERT OR REPLACE INTO pictures(key,body) VALUES(?1,?2)")?
-    defer { let _ = try st.close() }
-    st.bind_text(1, key)?
-    st.bind_blob(2, data)?
-    let _ = st.step()?
+    // An older version reads the file as before: it never looks at this table.
+    db.exec("CREATE TABLE IF NOT EXISTS seen(
+        id INTEGER PRIMARY KEY, key TEXT UNIQUE NOT NULL,
+        w INTEGER NOT NULL, h INTEGER NOT NULL, via TEXT NOT NULL)")?
+    photo_notes(mut db, notes)?
+    if data.len() > 0 {
+        let st = db.prepare("INSERT OR REPLACE INTO pictures(key,body) VALUES(?1,?2)")?
+        defer { let _ = try st.close() }
+        st.bind_text(1, key)?
+        st.bind_blob(2, data)?
+        let _ = st.step()?
+    }
     db.exec("DELETE FROM pictures WHERE id <= (
         SELECT max(id) FROM (
             SELECT id, row_number() OVER (ORDER BY id DESC) AS rank,
@@ -88,4 +183,21 @@ fn photo_store(path: str, key: str, data: [u8]) needs { sqlite.SqliteSys, std.sy
         ) WHERE rank > 4096 OR used > 134217728
     )")?
     db.exec("COMMIT")?
+    // Not while someone reads it: `photo_heal` does it then.
+    let _ = try db.exec("PRAGMA journal_mode = DELETE")
+}
+
+/// Far more of these are kept than of pictures: a page is set by them when its pictures are gone.
+fn photo_notes(mut db: sqlite.Db, notes: Vec<PhotoNote>) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare("INSERT OR REPLACE INTO seen(key,w,h,via) VALUES(?1,?2,?3,?4)")?
+    defer { let _ = try st.close() }
+    for note in notes {
+        st.bind_text(1, note.key)?
+        st.bind_u64(2, note.w.to_u64())?
+        st.bind_u64(3, note.h.to_u64())?
+        st.bind_text(4, note.via)?
+        let _ = st.step()?
+        st.reset()?
+    }
+    db.exec("DELETE FROM seen WHERE id <= (SELECT max(id) FROM seen) - 32768")?
 }

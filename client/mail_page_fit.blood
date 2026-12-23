@@ -1,0 +1,265 @@
+/// Sizes of pictures that come after their page was laid out, on the first opening of a message whose sender
+/// left them out: fitted in so that nobody sees the page move.
+///
+/// Until then a picture stands in the room it was given (`page_pictures`). For half a second after a page is
+/// opened, and a little longer after its pictures were asked for, what came is fitted in once whatever moves,
+/// with the line at the top of the window kept where it is. From then on the page is laid out again only
+/// where that changes nothing the last frame showed and the next one shows too: pictures over and under it
+/// take their size, and the conversation is scrolled by as much as they grew above; one in sight waits until
+/// it has left. What came is fitted in together, when the last picture is here or as one of them comes into
+/// sight, and never while words are selected or a find is up.
+namespace crypt
+
+/// How long sizes may move what is in sight, in milliseconds.
+const PAGE_OPENED_MS: u64 = 500
+const PAGE_ASKED_MS: u64 = 1500
+/// The longest the window waits between two turns (host.blood).
+const MF_BEAT_MS: u64 = 200
+
+/// `msg`'s page may move until `until`, once.
+fn page_free(mut msg: Message, until: u64) {
+    let held: Option<MailPage> = .None
+    std.mem.swap(mut held, mut msg.page)
+    let .Some(p) = move held else { return }
+    p.free_by = until
+    p.free_y = -1.0
+    p.tried = 0
+    msg.page = .Some(move p)
+}
+
+/// Whether the person has something in hand that a layout would take away.
+fn mf_in_hand(s: Shell, w: ui.slab.Window<Act>) -> bool {
+    let sel = s.reader.sel
+    s.divider.active || s.reader.find.open || !w.eph.press.is_none() || (sel.on && (sel.held || sel.anchor != sel.focus))
+}
+
+/// Whether a picture the page shows is not in its own size yet.
+fn mf_late(p: MailPage) -> bool {
+    if !p.laid || p.stale || p.rough { return false }
+    for i in 0..p.own.len() { if p.made.page.images[i].shown && mp_off(p, i) { return true } }
+    false
+}
+
+/// Before a frame: the pages with sizes to fit in are laid out by them, if now is the time. So is every page a
+/// drag of the pane only set in new lines, once the drag is over. True when the conversation changed.
+pub fn page_settle(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell) -> bool needs { ui.WindowHost } {
+    if !s.reader.open { return false }
+    let still = !s.divider.active && s.clock.now_ms >= s.reader.laid_ms + MP_STILL_MS
+    let late = false
+    for i in 0..s.reader.messages.len() {
+        if !s.reader.messages[i].open { continue }
+        let rough = false
+        if s.reader.messages[i].page is .Some(p) {
+            rough = p.rough
+            if mf_late(p) { late = true }
+        }
+        if rough && still { mp_again(mut s.reader.messages[i]) }
+    }
+    if !late || mf_in_hand(s, w) || w.eph.scroll_busy(w.now_ns) { return false }
+    let m = metrics(s)
+    let pane = rd_scroll_id(s, m)
+    let port = ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    let whole = port
+    if w.slab.v.decl.find(pane) is .Some(i) && i.to_u64() < w.slab.laid.target.len() { port = w.slab.laid.target[i.to_u64()] }
+    if w.slab.v.decl.find(pane.child("across")) is .Some(i) && i.to_u64() < w.slab.laid.target.len() { whole = w.slab.laid.target[i.to_u64()] }
+    let f = MfTurn { now: w.eph.scroll_at(pane, w.now_ns).x, was: s.reader.seen_y, tall: port.h, length: whole.h }
+    let changed = false
+    for i in 0..s.reader.messages.len() {
+        let on = false
+        if s.reader.messages[i].open && s.reader.messages[i].page is .Some(p) { on = mf_late(p) }
+        if !on { continue }
+        // A page no frame has shown yet is only laid out.
+        let .Some(top) = mp_top(s, w, m, i) else { mp_again(mut s.reader.messages[i]); continue }
+        if mf_fit(mut s, i, top, mut f, sh) { changed = true }
+    }
+    if !changed { return false }
+    if f.by != 0.0 && w.eph.scroll_by(pane, f.by, ui.nonneg_f32(f.length - f.tall), w.now_ns) { w.scroll_moved = true }
+    w.invalidate()
+    true
+}
+
+/// The window's view of the conversation: from `now` down it is to show `tall` of its `length`, and the last frame
+/// showed as much from `was`. `by` is how far that went down so far, through what was fitted in above.
+struct MfTurn { now: f32, was: f32, tall: f32, length: f32, by: f32 = 0.0 }
+
+/// Heights of a page: the window's when `all`, else only what it shows in the last frame and the next, none after a
+/// jump.
+@derive(Copy)
+struct MfSight { lo: f32, hi: f32, all: bool = false }
+
+fn mf_sight(f: MfTurn, top: f32, all: bool) -> MfSight {
+    if all || std.f32.abs(f.now - f.was) >= f.tall { return MfSight { lo: f.now - top, hi: f.now - top + f.tall, all: true } }
+    MfSight { lo: std.num.max<f32>(f.now, f.was) - top, hi: std.num.min<f32>(f.now, f.was) + f.tall - top }
+}
+
+/// Fits what came into message `i`'s page, which starts at `top` of the conversation. False when it is not the time,
+/// or a person would see it.
+fn mf_fit(mut s: Shell, i: u64, top: f32, mut f: MfTurn, sh: ui.WindowShell) -> bool needs { ui.WindowHost } {
+    let held: Option<MailPage> = .None
+    std.mem.swap(mut held, mut s.reader.messages[i].page)
+    let .Some(p) = move held else { return false }
+    if p.free_by != 0 && p.free_y < 0.0 { p.free_y = f.now }
+    if s.clock.now_ms >= p.free_by || std.f32.abs(p.free_y - f.now) > 1.0 { p.free_by = 0 }
+    let free = p.free_by != 0
+    let done = false
+    let sight = mf_sight(f, top, free)
+    if mf_due(s, i, mut p, f, top, free) {
+        // First with all of it. If that shows, without the pictures in sight.
+        let later: Vec<bool> = []
+        done = mf_try(mut s, i, mut p, later, sight, mut f, sh)
+        if !done && !sight.all {
+            later = mf_seen(p, sight.lo, sight.hi)
+            if later.contains(true) { done = mf_try(mut s, i, mut p, later, sight, mut f, sh) }
+        }
+    }
+    let band = p.band
+    s.reader.messages[i].page = .Some(move p)
+    if done { mp_band(mut s.reader.messages[i], band.top, band.bottom) }
+    done
+}
+
+/// The late pictures with a part of their room between the heights `lo` and `hi`.
+fn mf_seen(p: MailPage, lo: f32, hi: f32) -> Vec<bool> {
+    let out = std.Vec.filled<bool>(p.own.len(), false)
+    for m in p.made.page.marks {
+        if (m.kind is .Picture | .Backdrop) && m.at.y < hi && m.at.y + m.at.h > lo && mp_off(p, m.of.to_u64()) { out[m.of.to_u64()] = true }
+    }
+    out
+}
+
+/// Whether now is the time to fit in what came: while the page is `free`, once no picture in sight is waited for or
+/// that time ends; later, as one that came comes into sight, or once none is waited for at all, but then not twice
+/// at about the same place.
+fn mf_due(s: Shell, i: u64, mut p: MailPage, f: MfTurn, top: f32, free: bool) -> bool {
+    let msg = s.reader.messages[i]
+    let lo = f.now - top
+    let hi = lo + f.tall
+    let waited = std.Vec.filled<bool>(p.own.len(), false)
+    let waits = false
+    for j in 0..std.num.min<u64>(msg.doc.images.len(), p.own.len()) {
+        let im = msg.doc.images[j]
+        if !im.shown || !im.reserve || im.tex != 0 || p.own[j] != (0, 0) { continue }
+        let item = if im.kind is .Part { pic_find(s.pictures, msg.id, pic_cid(im.src)) } else { photo_find(s.pictures, msg.id, im.src) }
+        if item is .Some(k) && s.pictures.items[k].state == PicState.Refused { continue }
+        waited[j] = true
+        waits = true
+    }
+    if free {
+        if !waits || s.clock.now_ms + MF_BEAT_MS >= p.free_by { return true }
+        for m in p.made.page.marks {
+            if (m.kind is .Picture | .Backdrop) && waited[m.of.to_u64()] && m.at.y < hi && m.at.y + m.at.h > lo { return false }
+        }
+        return true
+    }
+    if f.now != f.was {
+        let old = mf_seen(p, f.was - top, f.was - top + f.tall)
+        let new = mf_seen(p, lo, hi)
+        for j in 0..new.len() { if new[j] && !old[j] { return true } }
+    }
+    if waits { return false }
+    let n: u64 = 0
+    for j in 0..p.own.len() { if mp_off(p, j) { n += 1 } }
+    let place = (ui.nonneg_f32(f.now) / std.num.max<f32>(f.tall / 4.0, 1.0)).to_u64()
+    let stamp = std.hash.mix64(std.hash.mix64(n) ^ place) | 1
+    if p.tried == stamp { return false }
+    p.tried = stamp
+    true
+}
+
+/// Lays message `i`'s page `p` out by the sizes that came, but for the pictures `later`, and keeps that when nothing in
+/// `sight` is to stay or nobody sees a difference there. Else it is left as it was.
+fn mf_try(mut s: Shell, i: u64, mut p: MailPage, later: Vec<bool>, sight: MfSight, mut f: MfTurn, sh: ui.WindowShell) -> bool needs { ui.WindowHost } {
+    let fits = std.Vec.filled<bool>(p.own.len(), false)
+    let some = false
+    for j in 0..fits.len() { if mp_off(p, j) && !(j < later.len() && later[j]) { fits[j] = true; some = true } }
+    if !some { return false }
+    mp_dress(mut p, later)
+    let pane = page.Pane { w: p.w, dark: p.dark, pal: paper.palette(p.dark) }
+    let made = page.make(p.src, pane, s.faces, mut s.widths, page.host_measure(sh, s.faces))
+    // Whose colours it is in may hang on how large its pictures are: that changes under nobody's eyes.
+    if mp_blank(made.page) || mp_dense(made.page) || (!sight.all && made.page.sheet.tone != p.made.page.sheet.tone) { return false }
+    let tall = mp_height(s.reader.messages[i], p)
+    let cut = p.cut
+    let whole = p.whole
+    std.mem.swap(mut made, mut p.made)
+    mp_worn(made.page.marks, mut p)
+    let was = mp_outline(mut s.reader.messages[i], mut p, false)
+    let _ = mp_here(s.pictures, mut s.reader.messages[i])
+    mp_pictures(s.reader.messages[i].doc, mut p)
+    let now_tall = mp_height(s.reader.messages[i], p)
+    let went: Option<f32> = if sight.all { .Some(mf_line(made.page, p.made.page, sight.lo, tall, now_tall)) } else { mf_went(made.page, p.made.page, fits, sight.lo, sight.hi, tall, now_tall) }
+    if went is .Some(by) {
+        // At the conversation's end there may be nothing left to scroll by.
+        let length = f.length + now_tall - tall
+        if sight.all || f.now + f.by + by <= ui.nonneg_f32(length - f.tall) + 0.5 {
+            f.length = length
+            f.by = f.by + by
+            p.bare = true
+            p.whole = true
+            p.found_stamp = 0
+            p.ground = mp_ground(p.made.page)
+            if p.dark { p.night = .Some(p.made.page.sheet.tone) }
+            p.free_by = 0
+            p.band = page.Band { top: p.band.top + by, bottom: p.band.bottom + by }
+            s.reader.messages[i].doc_rev += 1
+            return true
+        }
+    }
+    std.mem.swap(mut made, mut p.made)
+    p.cut = cut
+    p.whole = whole
+    std.mem.swap(mut was.doc, mut s.reader.messages[i].doc)
+    std.mem.swap(mut was.sources, mut s.reader.messages[i].sources)
+    std.mem.swap(mut was.quote, mut s.reader.messages[i].quote)
+    false
+}
+
+fn mf_apart(a: f32, b: f32) -> bool { std.f32.abs(a - b) > 0.5 }
+
+/// How far down the first line at or under the height `lo` went from layout `a`, of which `a_h` shows, to layout `b`: what the
+/// conversation is scrolled by. A page that starts in or under the window is held by what stands over it.
+fn mf_line(a: page.Page, b: page.Page, lo: f32, a_h: f32, b_h: f32) -> f32 {
+    if lo <= 0.0 { return 0.0 }
+    for f in a.frags {
+        if f.y + f.h <= lo || f.y >= a_h { continue }
+        let j = b.frag_from(f.start)
+        if j < b.frags.len() && b.frags[j].y < b_h { return b.frags[j].y - f.y }
+    }
+    b_h - a_h
+}
+
+/// The same when a person sees no difference between the two: all words and pictures between the heights `lo` and `hi`
+/// of `a` went the same way together, and nothing came to stand beside them. None when one would. A picture that
+/// `fits` now may take its size where no words tell.
+fn mf_went(a: page.Page, b: page.Page, fits: Vec<bool>, lo: f32, hi: f32, a_h: f32, b_h: f32) -> Option<f32> {
+    if hi <= 0.0 { return .Some(0.0) }
+    if lo >= a_h { return .Some(b_h - a_h) }
+    let by: Option<f32> = if lo <= 0.0 { .Some(0.0) } else { .None }
+    for f in a.frags {
+        if f.start == f.end || f.y >= hi || f.y + f.h <= lo || f.y >= a_h { continue }
+        let j = b.frag_from(f.start)
+        if j == b.frags.len() { return .None }
+        let g = b.frags[j]
+        if g.start != f.start || g.end != f.end || mf_apart(g.x, f.x) || mf_apart(g.w, f.w) || mf_apart(by ?? (g.y - f.y), g.y - f.y) { return .None }
+        if by is .None { by = .Some(g.y - f.y) }
+    }
+    let at = std.Vec.filled<page.Rect>(fits.len(), page.Rect { w: -1.0 })
+    for m in b.marks { if m.kind is .Picture { at[m.of.to_u64()] = m.at } }
+    for m in a.marks {
+        if !(m.kind is .Picture) || m.at.y >= hi || m.at.y + m.at.h <= lo || m.at.y >= a_h { continue }
+        let i = m.of.to_u64()
+        if fits[i] { if by is .None { return .None } else { continue } }
+        let r = at[i]
+        if mf_apart(r.x, m.at.x) || mf_apart(r.w, m.at.w) || mf_apart(r.h, m.at.h) || mf_apart(by ?? (r.y - m.at.y), r.y - m.at.y) { return .None }
+        if by is .None { by = .Some(r.y - m.at.y) }
+    }
+    let went = by ?? mf_line(a, b, hi, a_h, b_h)
+    for g in b.frags {
+        if g.start == g.end || g.y + 0.5 >= hi + went || g.y + g.h <= lo + went + 0.5 || g.y >= b_h { continue }
+        let j = a.frag_from(g.start)
+        if j == a.frags.len() || a.frags[j].start != g.start || a.frags[j].y >= hi || a.frags[j].y + a.frags[j].h <= lo { return .None }
+    }
+    // Under its end the next message stands.
+    if (a_h < hi && mf_apart(b_h - a_h, went)) || (a_h >= hi && b_h < hi + went) { return .None }
+    .Some(went)
+}

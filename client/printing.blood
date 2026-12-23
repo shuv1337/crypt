@@ -2,18 +2,22 @@
 /// Rust app's native/print.rs and print.rs). Its subject once at the top. Each unfolded
 /// message prints with its header (From, To, Cc, Date) over its text and its files' names;
 /// each folded one prints as one line: who, when, how it starts. Nothing is fetched to print
-/// and nothing loads: a message whose text is not here prints its start and says so.
+/// and nothing loads: a message whose text is not here prints its start and says so, and a
+/// picture that is not loaded leaves its room.
 ///
-/// A message's text is the document the reader already holds (`Message.doc`, libs/paper): its
-/// blocks and runs set again in the page's own type, the ones the reader shows and the ones
-/// past its node budget alike. Quotations keep their bars, lists their markers, tables their
+/// A message with HTML prints as the page its sender made (libs/page), laid out again in light
+/// as wide as the paper has room for, its quoted history with it. Any other message's text is
+/// the document the reader already holds (`Message.doc`, libs/paper): its blocks and runs set
+/// again in the printout's own type, the ones the reader shows and the ones past its node budget
+/// alike. Quotations keep their bars, lists their markers, tables their
 /// cells; a web link's address is printed after its words, since paper takes no press.
 ///
-/// `print_plan` makes the whole printout as plain data (printing_wire.blood) and reads
-/// nothing but the model. The Mac's print view (mac/printing.m) lays that out, breaks it into
-/// pages and draws it. `print_conversation` shows the system's print panel, on the person's
-/// own Print… in a real window and nowhere else; `print_rehearse` is what a capture does in
-/// its place: the same pages laid out, no panel and no print job.
+/// `print_plan` makes the whole printout as plain data (printing_wire.blood) from the model and
+/// the window's fonts, for one width of the paper. The Mac's print view (mac/printing.m) asks for
+/// it through `print_relay`, again when the person picks another paper in the panel, lays it out,
+/// breaks it into pages and draws it. `print_conversation` shows the system's print panel, on the
+/// person's own Print… in a real window and nowhere else; `print_rehearse` is what a capture does
+/// in its place: the same pages laid out, no panel and no print job.
 namespace crypt
 
 /// Reader points to points on paper: the reader's 15 pt text is set at 10.5 pt.
@@ -50,6 +54,10 @@ const PR_LETTER_H: u64 = 792
 /// What the builder carries from one paragraph to the next.
 struct PrState {
     plan: PrintPlan
+    /// How wide the paper's column is in points, and the window whose fonts a page is measured by.
+    room: f32
+    host: u64
+    widths: page.Widths = page.Widths.new()
     /// The room the band above keeps under its words: the next paragraph stands that much lower.
     under: f32 = 0.0
     /// The band the last paragraph stands in (0: none) and how deep it is quoted: a neighbour
@@ -333,6 +341,58 @@ fn pr_document(mut st: PrState, m: Message, top: f32, pal: paper.Palette) {
     }
 }
 
+/// The picture the reader has loaded for `im` of message `m`, in `Pictures.items`: one the person
+/// hid again, or never let load, is not printed.
+fn pr_loaded(s: Shell, m: Message, im: paper.Image) -> Option<u64> {
+    if !im.shown || im.tracker || s.pictures.epoch != s.reader.epoch { return .None }
+    let at = match im.kind {
+        .Part => pic_find(s.pictures, m.id, pic_cid(im.src))?
+        .Remote => if photo_enabled(m) { photo_find(s.pictures, m.id, im.src)? } else { return .None }
+        _ => return .None
+    }
+    if s.pictures.items[at].state == PicState.Shown && s.pictures.items[at].bytes.len() > 0 { .Some(at) } else { .None }
+}
+
+/// A message's page, its first line `top` points under what stands over it: laid out for the paper
+/// in light, whole, in the sender's design or, where it has none, in the app's own light colours.
+fn pr_page(mut st: PrState, s: Shell, m: Message, p: MailPage, top: f32, pal: paper.Palette) needs { ui.WindowHost } {
+    // The system's face is spaced by its size: its words are as wide as they are on paper.
+    let measure = page.Scaled { m: page.HostMeasure { host: st.host, faces: s.faces }, k: PR_SCALE }
+    let made = page.make(p.src, page.Pane { w: st.room / PR_SCALE, pal }, s.faces, mut st.widths, measure)
+    if mp_blank(made.page) {
+        pr_note(mut st, "This message has no text.", top)
+        return
+    }
+    // Each picture goes once, however often the page shows it.
+    let here: Vec<u32> = []
+    let own: Vec<u64> = []
+    for im in made.page.images {
+        let n: u32 = 0
+        if pr_loaded(s, m, im) is .Some(at) {
+            let k: u64 = 0
+            while k < own.len() && own[k] != at { k += 1 }
+            if k == own.len() { own.push(at) }
+            n = k.to_u32() + 1
+        }
+        here.push(n)
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(std.num.max<f32>(made.page.w, made.page.reach).to_bits())
+    out.push_u32_le(made.page.h.to_bits())
+    out.push_u32_le(own.len().to_u32())
+    for at in own {
+        out.push_u32_le(pic_code(s.pictures.items[at].face.kind).to_u32())
+        out.push_u32_le(s.pictures.items[at].bytes.len().to_u32())
+        out.push_bytes(s.pictures.items[at].bytes)
+    }
+    let (list, left) = made.page.print(s.faces, measure, here)
+    out.push_bytes(list)
+    if pr_open(mut st, PrintPara { kind: PW_KIND_PAGE }, top) { st.plan.page(out) }
+    if made.page.truncated { pr_note(mut st, "This message is too large to print whole.", 6.0) }
+    let note = print_pictures(left)
+    if note != "" { pr_note(mut st, note, 6.0) }
+}
+
 /// Plain words whose document was never made: a line a paragraph, as written.
 fn pr_lines(mut st: PrState, text: str, top: f32) {
     let lines = std.text.lines(text)
@@ -344,8 +404,12 @@ fn pr_lines(mut st: PrState, text: str, top: f32) {
 
 /// A message's text, by its state as the reader has it: its document and what was left out
 /// of it; else its start, and why that is all there is (the Rust printout's own words).
-fn pr_text(mut st: PrState, m: Message, top: f32, pal: paper.Palette) {
+fn pr_text(mut st: PrState, s: Shell, m: Message, top: f32, pal: paper.Palette) needs { ui.WindowHost } {
     let here = m.state == TextState.Here
+    if here && (m.page is .Some(p)) {
+        pr_page(mut st, s, m, p, top, pal)
+        return
+    }
     if here && m.doc_ready && m.doc.blocks.len() + m.rest.len() > 0 {
         pr_document(mut st, m, top, pal)
         if m.doc.truncated { pr_note(mut st, "This message is too large to print whole.", 6.0) }
@@ -380,7 +444,7 @@ fn pr_row(mut st: PrState, key: str, value: str, gap: f32) -> bool {
 
 /// A message the reader shows in full: a rule over all but the first thing printed, its
 /// header kept with what follows it, its text, then its files' names and sizes.
-fn pr_message(mut st: PrState, m: Message, c: Clock, first: bool, after_folded: bool, pal: paper.Palette) {
+fn pr_message(mut st: PrState, s: Shell, m: Message, first: bool, after_folded: bool, pal: paper.Palette) needs { ui.WindowHost } {
     if !first {
         let _ = pr_open(mut st, PrintPara { kind: PW_KIND_RULE, flags: PW_KEEP, fill: paper.COLOR_SET | PR_RULE }, if after_folded { 4.5 } else { 15.0 })
     }
@@ -388,8 +452,8 @@ fn pr_message(mut st: PrState, m: Message, c: Clock, first: bool, after_folded: 
     let set = pr_row(mut st, "From", if from == "" && m.from_me { "Me" } else { from }, 10.5)
     if pr_row(mut st, "To", m.to, if set { 1.0 } else { 10.5 }) { set = true }
     if pr_row(mut st, "Cc", m.cc, if set { 1.0 } else { 10.5 }) { set = true }
-    if m.date_ms != 0 && pr_row(mut st, "Date", print_date(m.date_ms, c), if set { 1.0 } else { 10.5 }) { set = true }
-    pr_text(mut st, m, if set { 9.0 } else { 10.5 }, pal)
+    if m.date_ms != 0 && pr_row(mut st, "Date", print_date(m.date_ms, s.clock), if set { 1.0 } else { 10.5 }) { set = true }
+    pr_text(mut st, s, m, if set { 9.0 } else { 10.5 }, pal)
     let files = print_files(m.files)
     if files != "" {
         if pr_open(mut st, PrintPara { lead: PR_LEAD_TIGHT }, 7.5) { st.plan.words(pr_plain(PR_FINE, PR_SOFT), files) }
@@ -422,13 +486,12 @@ fn pr_folded(mut st: PrState, m: Message, c: Clock, gap: f32) {
 
 /// The printout of the conversation being read, as plain data for the print view: its
 /// subject, then every message the reader holds, oldest first, in full where the reader
-/// shows it in full and as one line where it is folded. Reads only the model.
-pub fn print_plan(s: Shell) -> PrintPlan { print_plan_all(s, false) }
-
-pub fn print_plan_all(s: Shell, all: bool) -> PrintPlan {
+/// shows it in full (or `all` asks for it) and as one line where it is folded. For a column `room`
+/// points wide, its pages measured by the fonts of the window `host`. Changes nothing.
+pub fn print_plan(s: Shell, all: bool, room: f32, host: u64) -> PrintPlan needs { ui.WindowHost } {
     let pal = paper.palette(false)
     let title = if s.reader.title.len() == 0 { "(No subject)" } else { s.reader.title }
-    let st = PrState { plan: PrintPlan.new(title, PR_QUOTE, paper.rgb_of(pal.bar), PR_RULE) }
+    let st = PrState { plan: PrintPlan.new(title, PR_QUOTE, paper.rgb_of(pal.bar), PR_RULE), room, host }
     if pr_open(mut st, PrintPara { flags: PW_KEEP, lead: 2.0 }, 0.0) {
         st.plan.words(PrintInk { face: PW_FACE_SEMIBOLD, size: PR_TITLE, color: PR_TEXT }, title)
     }
@@ -439,7 +502,7 @@ pub fn print_plan_all(s: Shell, all: bool) -> PrintPlan {
     let last: u8 = 0
     for i in 0..count {
         if all || s.reader.messages[i].open {
-            pr_message(mut st, s.reader.messages[i], s.clock, last == 0, last == 2, pal)
+            pr_message(mut st, s, s.reader.messages[i], last == 0, last == 2, pal)
             last = 1
         } else {
             pr_folded(mut st, s.reader.messages[i], s.clock, if last == 0 { 10.5 } else if last == 1 { 15.0 } else { 4.5 })
@@ -464,53 +527,89 @@ fn print_failed(mut s: Shell) {
     s.say("Couldn’t print this conversation.", .Warn, "", .Nothing, 6000)
 }
 
-/// How many pages `plan` makes on paper `w` by `h` points, as the print view breaks them; 0
-/// when it could not be laid out. No panel and no print job: the pages are only counted.
-pub fn print_pages(plan: PrintPlan, w: u64, h: u64) -> u64 needs { NativeDesktop } {
-    if std.os.macos() {
-        let storage = std.buf.filled<u8>(16, 0)
-        let first = std.buf.slice_mut<u8>(mut storage, 0, 16)
-        return NativeDesktop.print_pages(plan.bytes, w, h, mut first)
-    }
-    0
+/// What the print view asks for its plan with while it is up: the shell, lent to it for that long.
+struct PrintDesk {
+    s: Shell
+    host: u64
+    all: bool
+    /// The last plan it was given had no room for everything.
+    full: bool = false
 }
 
-/// The person's own Print… in a real window (`host`: its handle): the system's print panel
-/// over it, for the conversation being read. Only a window's own loop calls this, and the
-/// print view refuses any host that is not a window the person is in. What is printed,
-/// saved or put away there is the panel's business; the notice speaks only when it could
-/// not be shown.
-pub fn print_conversation(mut s: Shell, host: u64) needs { NativeDesktop } {
-    if !print_ready(s) { return }
-    let plan = print_plan(s)
-    if std.os.macos() {
-        if NativeDesktop.print_panel(host, plan.bytes) == 0 { print_failed(mut s) }
-        else if plan.full { s.say("This conversation is too long to print whole.", .Warn, "", .Nothing, 6000) }
+/// The print view's question (mac/printing.m `PrintRelay`): the plan for a column `width` points wide. It is
+/// handed over before this returns; 0 when there is none to give.
+@c_fn("blood_crypt_print_relay")
+pub fn print_relay(desk: u64, width: u64) -> u64 needs { ui.WindowHost, NativeDesktop } {
+    if desk == 0 { return 0 }
+    let slot: Option<PrintDesk> = std.hot.box_take<Option<PrintDesk>>(desk)
+    match slot {
+        Option.Some { value: st } => {
+            let plan = print_plan(st.s, st.all, width.to_f32(), st.host)
+            st.full = plan.full
+            // Exported on every system, though only the Mac has what it calls and what calls it.
+            let took: u64 = if std.os.macos() { NativeDesktop.print_take(plan.bytes) } else { 0 }
+            std.hot.box_put<Option<PrintDesk>>(desk, Option<PrintDesk>.Some { value: st })
+            took
+        }
+        Option.None => {
+            std.hot.box_put<Option<PrintDesk>>(desk, Option<PrintDesk>.None)
+            0
+        }
     }
+}
+
+/// Has the conversation laid out by the print view: in the system's panel over the window when
+/// `panel` says so, else on US Letter with nothing shown, only its pages counted. 0 when it could not be.
+fn print_run(mut s: Shell, mut sh: ui.WindowShell, all: bool, panel: bool) -> u64 needs { ui.WindowHost, NativeDesktop } {
+    // The faces of a message nobody unfolded yet are registered now.
+    let want: u64 = 0
+    for i in 0..s.reader.messages.len() {
+        if all { rich_ready(mut s.reader.messages[i]) } else if !s.reader.messages[i].open { continue }
+        if s.reader.messages[i].page is .Some(p) { want |= p.want }
+        page_dressed(mut s.reader.messages[i])
+    }
+    if (s.faces.tried | want) != s.faces.tried {
+        page.load_faces(mut sh, mut s.faces, want)
+        s.widths.clear()
+    }
+    // Names it for the linker: only the print view calls it.
+    if false { let _ = print_relay(0, 0) }
+    let host = sh.host_handle()
+    let desk = std.hot.box_new<Option<PrintDesk>>(Option<PrintDesk>.Some { value: PrintDesk { s: move s, host, all } })
+    let pages: u64 = 0
+    if std.os.macos() {
+        let relay = NativeDesktop.print_relay_sym()
+        if panel { pages = NativeDesktop.print_panel(host, relay, desk) } else {
+            let storage = std.buf.filled<u8>(16, 0)
+            let first = std.buf.slice_mut<u8>(mut storage, 0, 16)
+            pages = NativeDesktop.print_pages(relay, desk, PR_LETTER_W, PR_LETTER_H, mut first)
+        }
+    }
+    let back: Option<PrintDesk> = std.hot.box_take<Option<PrintDesk>>(desk)
+    std.hot.box_put<Option<PrintDesk>>(desk, Option<PrintDesk>.None)
+    std.hot.box_drop<Option<PrintDesk>>(desk)
+    let .Some { value: done } = back else {
+        s = start()
+        return 0
+    }
+    let PrintDesk { s: own, full, .. } = done
+    s = move own
+    if pages == 0 { print_failed(mut s) }
+    else if panel && full { s.say("This conversation is too long to print whole.", .Warn, "", .Nothing, 6000) }
+    pages
+}
+
+/// The person's own Print… in a real window: the system's print panel over it, for the
+/// conversation being read, every message of it unfolded when `all` asks for it. Only a window's own
+/// loop calls this, and the print view refuses any host that is not a window the person is in.
+/// What is printed, saved or put away there is the panel's business; the notice speaks only when
+/// it could not be shown.
+pub fn print_conversation(mut s: Shell, mut sh: ui.WindowShell, all: bool) needs { ui.WindowHost, NativeDesktop } {
+    if print_ready(s) { let _ = print_run(mut s, mut sh, all, true) }
 }
 
 /// What a capture does in the panel's place: the same pages laid out on US Letter, and
 /// nothing shown or printed. The notice speaks only when they could not be made.
-pub fn print_rehearse(mut s: Shell) needs { NativeDesktop } {
-    if !print_ready(s) { return }
-    let plan = print_plan(s)
-    if print_pages(plan, PR_LETTER_W, PR_LETTER_H) == 0 { print_failed(mut s) }
-}
-
-/// Prints every loaded message unfolded (including folded quoted text).
-pub fn print_all_conversation(mut s: Shell, host: u64) needs { NativeDesktop } {
-    if !print_ready(s) { return }
-    for msg in mut s.reader.messages { rich_ready(mut msg) }
-    let plan = print_plan_all(s, true)
-    if std.os.macos() {
-        if NativeDesktop.print_panel(host, plan.bytes) == 0 { print_failed(mut s) }
-        else if plan.full { s.say("This conversation is too long to print whole.", .Warn, "", .Nothing, 6000) }
-    }
-}
-
-pub fn print_rehearse_all(mut s: Shell) needs { NativeDesktop } {
-    if !print_ready(s) { return }
-    for msg in mut s.reader.messages { rich_ready(mut msg) }
-    let plan = print_plan_all(s, true)
-    if print_pages(plan, PR_LETTER_W, PR_LETTER_H) == 0 { print_failed(mut s) }
+pub fn print_rehearse(mut s: Shell, mut sh: ui.WindowShell, all: bool) needs { ui.WindowHost, NativeDesktop } {
+    if print_ready(s) { let _ = print_run(mut s, mut sh, all, false) }
 }

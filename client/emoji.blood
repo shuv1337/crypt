@@ -1,0 +1,151 @@
+/// Colour emoji in the app's own labels, on a Mac.
+///
+/// The toolkit sets a line of text in one colour, emoji too. It draws them in their own colours as icons
+/// (libs/page does so for mail), but an icon stands beside text and not in it, and what declares a frame can't
+/// measure where that would be. So a label with emoji is laid in two layers: its text, with a gap in each
+/// one's place, and over it for each of them a hidden copy of the text up to the end of its gap, with the icon
+/// at its right end. The copy breaks where the label does: an emoji there is no room for goes a line down with
+/// it, out of sight, as the words that don't fit do.
+///
+/// The other systems have their emoji as they were, and a label without any costs one look at its bytes.
+namespace crypt
+
+/// What stands in an emoji's place, and how wide it is in ems: about what the Mac gives one in small type, and in
+/// a heading, where its emoji are smaller beside the letters.
+const EMO_GAP: str = "\u{2003}\u{2005}\u{2006}"
+const EMO_SIDE: f32 = 1.38
+const EMO_GAP_LARGE: str = "\u{2003}\u{2006}"
+const EMO_SIDE_LARGE: f32 = 1.18
+const EMO_LARGE: f32 = 18.0
+/// How high a line of the system's face is, in ems, and what of it an icon is seen in: all of one on its line,
+/// nothing of one that went a line down.
+const EMO_LINE: f32 = 1.178
+const EMO_SEEN: f32 = 1.17
+/// Emoji a label draws; there is no room for more on any screen's line.
+const EMO_MOST: u64 = 48
+
+/// Whether `text` has emoji the client draws itself.
+pub fn emoji_in(text: str) -> bool { std.os.macos() && page.has_emoji(text, 0, text.len()) }
+
+/// Whether the character `text[a..b]` is one: a keycap is, a bare letter with an emoji's mark after it is not.
+fn emo_is(text: str, a: u64, b: u64) -> bool {
+    if text.byte(a) < 0xc2 && text.byte(b - 1) != 0xa3 { return false }
+    page.has_emoji(text, a, b)
+}
+
+/// The signs Apple's emoji are black alone for, which can't be seen on dark: without the emoji's mark after it each is a
+/// letter of the face, in the colour of the others.
+fn emo_sign(c: u32) -> bool {
+    match c {
+        0xa9 | 0xae | 0x2122 | 0x25aa | 0x25fc | 0x2640 | 0x2642 | 0x265f | 0x2660 | 0x2663 | 0x2695 | 0x2714 | 0x2716 | 0x3030 => true
+        _ => false
+    }
+}
+
+/// `text` with gaps for its emoji, and of each where it is in `text` and where its gap ends in `words`.
+struct EmojiSet { words: str = "", at: Vec<(u64, u64, u64)> = [] }
+
+fn emoji_set(text: str, pt: f32) -> EmojiSet {
+    let out = EmojiSet { words: std.text.with_capacity(text.len() + 32) }
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        // Only a longer character, or a digit before one, can start an emoji.
+        if text.byte(i) < 0xc2 && (i + 1 >= text.len() || text.byte(i + 1) < 0xc2) {
+            i += 1
+            continue
+        }
+        let next = std.num.min<u64>(std.text.next_grapheme(text, i), text.len())
+        let (first, long) = paper.char_at(text, i)
+        if emo_sign(first) {
+            out.words.push(text[from..i + long])
+            from = next
+        } else if emo_is(text, i, next) {
+            out.words.push(text[from..i])
+            out.words.push(if pt < EMO_LARGE { EMO_GAP } else { EMO_GAP_LARGE })
+            out.at.push((i, next, out.words.len()))
+            from = next
+        }
+        i = next
+    }
+    out.words.push(text[from..text.len()])
+    out
+}
+
+/// A label with emoji in it, in the box `line` and `label` (tokens.blood) give one without.
+pub fn emoji_line(mut v: ui.slab.View<Act>, key: str, text: str, w: ui.slab.Len, h: ui.slab.Len, f: ui.slab.Font, color: ui.Color) {
+    let pt = f.effective_pt()
+    let set = emoji_set(text, pt)
+    let left = ui.slab.Font.aligned(pt, f.face, ui.TextAlign.Left)
+    let cell = v.col(key, w, h, 0.0)
+    v.style(ui.slab.Style { clip_children: true })
+    let across = v.row("across", .Fill, .Hug, 0.0)
+    if !(f.align is .Left) { v.spacer("before", .Fill, .Fixed(1.0)) }
+    let box = v.stack("t", if f.align is .Left { .Fill } else { .Hug }, .Hug)
+    v.text_box("words", set.words, .Fill, .Hug, left)
+    ink(mut v, color)
+    let over = v.stack("over", .Fill, .Fixed(pt * EMO_SEEN))
+    v.style(ui.slab.Style { clip_children: true })
+    v.decorative()
+    let side = pt * (if pt < EMO_LARGE { EMO_SIDE } else { EMO_SIDE_LARGE })
+    for k in 0..std.num.min<u64>(set.at.len(), EMO_MOST) {
+        let (a, b, end) = set.at[k]
+        let spot = v.col_ix(k, .Hug, .Hug, 0.0)
+        v.text_box("to", set.words[0..end], .Fill, .Hug, left)
+        // The middle of an emoji is the middle of its line.
+        v.style(ui.slab.Style { ink_color: .Some(ui.Color.clear()), pad: insets(0.0, 0.0, 0.0, (side - pt * EMO_LINE) / 2.0) })
+        let end_of = v.aligned("end", .Fill, .Fixed(0.0), 0.0, .End)
+        v.spacer("lead", .Fill, .Fixed(0.0))
+        v.icon("emoji", text[a..b], ui.slab.Size { w: side, h: side }, ui.slab.IconSpec { kind: .Emoji, tint: .Native {} })
+        v.end(move end_of)
+        v.end(move spot)
+    }
+    v.end(move over)
+    v.end(move box)
+    if f.align is .Center { v.spacer("after", .Fill, .Fixed(1.0)) }
+    v.end(move across)
+    v.end(move cell)
+}
+
+/// The lines `text` breaks into where it is set `width` wide, for a heading with emoji: a label is one line. None when
+/// a word alone is wider.
+fn emoji_lines(text: str, f: ui.slab.Font, width: f32, sh: ui.WindowShell) -> Vec<str> needs { ui.WindowHost } {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    let to: u64 = 0
+    loop {
+        // The words up to the next space, with the ones already on the line.
+        let next = to
+        while next < text.len() && text.byte(next) == ' ' { next += 1 }
+        while next < text.len() && text.byte(next) != ' ' { next += 1 }
+        let long = next > from && sh.measure_text(emoji_set(text[from..next], f.effective_pt()).words, f.effective_pt(), f.face, "") > width
+        if long && to == from { return [] }
+        if long || next >= text.len() {
+            let end = if long { to } else { text.len() }
+            out.push(text[from..end].clone())
+            if !long { return out }
+            from = end
+            while from < text.len() && text.byte(from) == ' ' { from += 1 }
+            to = from
+            if from >= text.len() { return out }
+            continue
+        }
+        to = next
+    }
+}
+
+/// The open conversation's subject, broken into lines when it has emoji.
+pub struct Heading { of: u64 = 0, lines: Vec<str> = [] }
+
+/// Before a frame (shell.blood `prepare`): the lines of the subject for the column it stands in, `width` wide. True
+/// when they changed.
+pub fn emoji_heading(mut s: Shell, f: ui.slab.Font, width: f32, sh: ui.WindowShell) -> bool needs { ui.WindowHost } {
+    if !s.reader.open || !emoji_in(s.reader.title) {
+        if s.reader.heading.of != 0 { s.reader.heading = Heading {} }
+        return false
+    }
+    let of = std.hash.mix64(s.reader.title.hash() ^ (width * 16.0).to_u64()) | 1
+    if s.reader.heading.of == of { return false }
+    s.reader.heading = Heading { of, lines: emoji_lines(s.reader.title, f, width, sh) }
+    true
+}

@@ -10,6 +10,11 @@ pub struct PhotoSources {
     urls: Vec<str> = []
     ends: Vec<u32> = []
     denied: Vec<str> = []
+    /// Those of `urls` that are at a tracker's host and may be asked for all the same (`paper.Image.vouched`).
+    vouched: Vec<str> = []
+    /// `denied` as 0.2.7 and older had it, from libs/paper: what a copy they kept is found by. None until it is
+    /// known (photo_worker.blood), and nothing is fetched before that.
+    was: Option<Vec<str>> = .None
 }
 
 fn photo_sources(doc: paper.Document) -> PhotoSources {
@@ -24,8 +29,10 @@ fn photo_sources(doc: paper.Document) -> PhotoSources {
     for img in doc.images {
         if list.urls.len() >= PHOTO_MAX_URLS { break }
         if !(img.kind is .Remote) || img.tracker || !img.shown || img.src.len() >= paper.MAX_ATTR ||
-            list.urls.contains(img.src) || !provider.picture_allowed(img.src) { continue }
+            list.urls.contains(img.src) { continue }
+        if !(if img.vouched { provider.picture_allowed_vouched(img.src) } else { provider.picture_allowed(img.src) }) { continue }
         if list.denied.len() > 0 && list.denied.contains(letter.picture_key(img.src)) { continue }
+        if img.vouched { list.vouched.push(img.src.clone()) }
         list.urls.push(img.src.clone())
         list.ends.push(img.end)
     }
@@ -35,6 +42,10 @@ fn photo_sources(doc: paper.Document) -> PhotoSources {
 /// Only the runs in a visible block can ask for pixels. Paper retains the
 /// complete image table when a quotation or a long tail is put away.
 fn photo_end(m: Message) -> u32 {
+    // A page's pictures need no words round them: all but the ones in history put away show.
+    if m.page is .Some(_) {
+        return if m.quote.found && !m.quote.open { std.num.max<u32>(m.quote.at, 1) - 1 } else { page.NONE }
+    }
     let n = m.doc.blocks.len()
     if n == 0 { return 0 }
     m.doc.blocks[n - 1].end
@@ -44,6 +55,13 @@ fn photo_present(m: Message) -> bool {
     let end = photo_end(m)
     for pos in m.sources.ends { if pos <= end { return true } }
     false
+}
+
+/// Whether all the pictures `m` shows are in its quoted history.
+fn photo_quoted(m: Message) -> bool {
+    if !m.quote.found || !m.quote.open { return false }
+    for pos in m.sources.ends { if pos < m.quote.at { return false } }
+    true
 }
 
 fn photo_in_text(m: Message, src: str) -> bool {
@@ -64,6 +82,22 @@ pub struct PhotoPlan {
     left: u64 = PHOTO_MAX_BYTES
 }
 
+/// What may be fetched before a message is opened: the pictures its text shows and neither its text nor
+/// the page engine finds a tracker's address in. No width is known yet, so a picture for wide or for
+/// narrow windows alone waits for the page.
+fn photo_ahead(html: str) -> PhotoSources {
+    let doc = paper.render(html)
+    let text = photo_sources(doc)
+    let src = page.read(html)
+    let seen = paper.Document.new()
+    seen.truncated = src.dom.truncated
+    seen.blocked_images = doc.blocked_images
+    for im in src.images { seen.images.push(paper.Image { src: im.src.clone(), alt: "", shown: text.urls.contains(im.src), ..im }) }
+    let list = photo_sources(seen)
+    list.was = .Some(move text.denied)
+    list
+}
+
 /// Never parse a newsletter on the window thread just to warm its images.
 fn photo_arrivals(mut db: sqlite.Db, mut seen: i64, tx: std.sync.Sink<MailEvent>, host: u64)
     needs { sqlite.SqliteSys, std.sys.Time, MailWake } {
@@ -75,7 +109,7 @@ fn photo_arrivals(mut db: sqlite.Db, mut seen: i64, tx: std.sync.Sink<MailEvent>
     let rows = post.image_arrivals(mut db, after, upto, wall_ms()) ?? []
     let plans: Vec<PhotoPlan> = []
     for row in rows {
-        let sources = photo_sources(paper.render(row.html))
+        let sources = photo_ahead(row.html)
         if sources.urls.len() == 0 { continue }
         plans.push(PhotoPlan { account: row.account.clone(), message: row.message.clone(), thread: row.thread.clone(), sources })
     }

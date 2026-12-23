@@ -1330,13 +1330,23 @@ pub fn rich_fit(mut doc: paper.Document, own: u64, budget: u64) -> (Vec<paper.Bl
     (rest, used, taken)
 }
 
-/// Renders `msg.doc` from its HTML (or its plain text) under `RICH_SHARE`. The quoted history
-/// a reply ends in is put away first (quote.blood): the share is of what the person wrote.
+/// Reads `msg` as it is to be shown: its HTML as a page (mail_page.blood), or its plain text as a
+/// document when it has none or the person asked for that.
 pub fn rich_set(mut msg: Message) {
-    let (doc, rich) = if msg.plain_mode { rich_render("", msg.text) } else { rich_render(msg.html, msg.text) }
+    if !msg.plain_mode && msg.html.len() > 0 { mp_read(mut msg) } else { rich_paper(mut msg, "") }
+}
+
+/// Renders `msg.doc` from `html`, or from its plain text, under `RICH_SHARE`. The quoted history
+/// a reply ends in is put away first (quote.blood): the share is of what the person wrote.
+fn rich_paper(mut msg: Message, html: str) {
+    let (doc, rich) = rich_render(html, msg.text)
+    msg.page = .None
     msg.doc = move doc
     msg.rich = rich
-    if rich { msg.sources = photo_sources(msg.doc) }
+    if rich {
+        msg.sources = photo_sources(msg.doc)
+        msg.sources.was = .Some(msg.sources.denied.clone())
+    }
     let cut = quote_cut(msg.doc)
     let n = msg.doc.blocks.len()
     let found = cut.at < n
@@ -1352,7 +1362,7 @@ pub fn rich_set(mut msg: Message) {
     msg.doc_ready = true
 }
 
-/// The document of a message that is being unfolded, or arrives unfolded: rendered now if it
+/// The page or document of a message that is being unfolded, or arrives unfolded: read now if it
 /// has not been, and only when its text is here. A folded message costs nothing until then.
 pub fn rich_ready(mut msg: Message) {
     if msg.state == TextState.Here && !msg.doc_ready { rich_set(mut msg) }
@@ -1361,6 +1371,7 @@ pub fn rich_ready(mut msg: Message) {
 /// When `old` holds the same HTML and plain text as `msg`, moves its document over without parsing.
 pub fn rich_keep(mut msg: Message, mut old: Message) -> bool {
     if !old.doc_ready || old.html != msg.html || old.text != msg.text { return false }
+    std.mem.swap(mut msg.page, mut old.page)
     std.mem.swap(mut msg.doc, mut old.doc)
     std.mem.swap(mut msg.sources, mut old.sources)
     std.mem.swap(mut msg.rest, mut old.rest)

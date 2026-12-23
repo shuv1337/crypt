@@ -228,6 +228,10 @@ pub fn ink(mut v: ui.slab.View<Act>, color: ui.Color) {
 
 /// A short label that hugs its words.
 pub fn label(mut v: ui.slab.View<Act>, key: str, text: str, f: ui.slab.Font, color: ui.Color) {
+    if emoji_in(text) {
+        emoji_line(mut v, key, text, .Hug, .Hug, f, color)
+        return
+    }
     v.text_box(key, text, .Hug, .Hug, f)
     ink(mut v, color)
 }
@@ -236,6 +240,10 @@ pub fn label(mut v: ui.slab.View<Act>, key: str, text: str, f: ui.slab.Font, col
 /// word. Every sender, subject, preview, name and address goes through this, since the toolkit
 /// wraps long text instead of cutting it.
 pub fn line(mut v: ui.slab.View<Act>, key: str, text: str, w: ui.slab.Len, h: f32, f: ui.slab.Font, color: ui.Color) {
+    if emoji_in(text) {
+        emoji_line(mut v, key, text, w, .Fixed(h), f, color)
+        return
+    }
     let cell = v.col(key, w, .Fixed(h), 0.0)
     v.style(ui.slab.Style { clip_children: true })
     v.text_box("t", text, .Fill, .Hug, f)
@@ -369,7 +377,11 @@ pub fn keycap(mut v: ui.slab.View<Act>, key: str, text: str, k: Look) {
 /// A labelled key the pointer presses (band and sheet buttons): `label` on a key face, `height`
 /// tall, hugging its words and vertically centred on one line. Returns its id.
 pub fn key_button(mut v: ui.slab.View<Act>, key: str, text: str, height: f32, s: Shell, move msg: Act) -> ui.Id {
-    let k = s.look()
+    key_button_in(mut v, key, text, height, s, s.look(), move msg)
+}
+
+/// `key_button` in the look `k`: the reader's may not be the app's (pane_tone.blood).
+pub fn key_button_in(mut v: ui.slab.View<Act>, key: str, text: str, height: f32, s: Shell, k: Look, move msg: Act) -> ui.Id {
     v.button_box(key, text, .Hug, .Fixed(height), font_mid(PT_CONTROL, ui.FACE_MEDIUM), move msg)
     let id = v.last_id()
     let y = ui.nonneg_f32((height - LH_CONTROL) / 2.0)
@@ -434,8 +446,7 @@ fn keycaps_inline(mut v: ui.slab.View<Act>, caps: str, k: Look, primary: bool) {
     v.end(move row)
 }
 
-fn cap_button(mut v: ui.slab.View<Act>, key: str, text: str, height: f32, pad_x: f32, caps: str, primary: bool, s: Shell, move msg: Act) -> ui.Id {
-    let k = s.look()
+fn cap_button(mut v: ui.slab.View<Act>, key: str, text: str, height: f32, pad_x: f32, caps: str, primary: bool, s: Shell, k: Look, move msg: Act) -> ui.Id {
     let box = v.stack(key, .Hug, .Fixed(height))
     v.button_box("hit", "", .Fill, .Fill, ui.slab.Font.body(), move msg)
     let id = v.last_id()
@@ -458,15 +469,20 @@ fn cap_button(mut v: ui.slab.View<Act>, key: str, text: str, height: f32, pad_x:
 
 /// A secondary key with optional space-separated shortcut caps nested inside its right edge.
 pub fn key_button_caps(mut v: ui.slab.View<Act>, key: str, text: str, height: f32, pad_x: f32, caps: str, s: Shell, move msg: Act) -> ui.Id {
+    key_button_caps_in(mut v, key, text, height, pad_x, caps, s, s.look(), move msg)
+}
+
+/// `key_button_caps` in the look `k`.
+pub fn key_button_caps_in(mut v: ui.slab.View<Act>, key: str, text: str, height: f32, pad_x: f32, caps: str, s: Shell, k: Look, move msg: Act) -> ui.Id {
     if caps.len() == 0 {
-        let id = key_button(mut v, key, text, height, s, move msg)
+        let id = key_button_in(mut v, key, text, height, s, k, move msg)
         if pad_x != 12.0 {
             let y = ui.nonneg_f32((height - LH_CONTROL) / 2.0)
             v.pad(ui.slab.Insets.xy(pad_x, y))
         }
         return id
     }
-    cap_button(mut v, key, text, height, pad_x, caps, false, s, move msg)
+    cap_button(mut v, key, text, height, pad_x, caps, false, s, k, move msg)
 }
 
 /// A primary solid button with optional space-separated shortcut caps nested inside its right edge.
@@ -480,7 +496,7 @@ pub fn primary_button_caps(mut v: ui.slab.View<Act>, key: str, text: str, height
         v.style(ui.slab.Style { pad: insets(pad_x, y, pad_x, y), focus_for: id, ..solid })
         return id
     }
-    cap_button(mut v, key, text, height, pad_x, caps, true, s, move msg)
+    cap_button(mut v, key, text, height, pad_x, caps, true, s, s.look(), move msg)
 }
 
 /// A narrow list needs the second line for its subject, even when no reader is beside it.

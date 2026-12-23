@@ -11,7 +11,8 @@
 /// (reader_selection_wrap.blood). What is copied is `paper.Document.copy_text` of the words
 /// that are drawn and marked, and nothing else: never a folded message, what waits under
 /// "Show more", history that is put away, a picture's description, or text the frame
-/// doesn't hold. Only Command-C copies, and never in a capture, which is drawn offscreen and
+/// doesn't hold. A message that is a page (mail_page.blood) is asked instead where its words stand:
+/// it knows without the frame, so what is selected in it may run past what is declared. Only Command-C copies, and never in a capture, which is drawn offscreen and
 /// leaves the pasteboard alone.
 namespace crypt
 
@@ -124,6 +125,8 @@ pub struct RsRect {
     h: f32
     from: u32
     to: u32
+    /// In a page: its words stand on something dark, whatever the pane is (mail_page.blood `mp_on_dark`).
+    dark: bool = false
 }
 
 /// The selection in the conversation being read (`Reader.sel`).
@@ -239,7 +242,8 @@ fn rs_key(s: Shell, m: Metrics, index: u64) -> u64 {
     for i in 0..index {
         if s.reader.messages[i].open { slot += 1 }
     }
-    rd_stamp(s.reader.messages[index], rd_measure(m), s.look().dark, slot) ^ rf_memo(s, rf_doc(s, s.reader.messages[index], index))
+    if s.reader.messages[index].page is .Some(_) { return mpv_key(s.reader.messages[index], rd_measure(m), tone_dark(s)) }
+    rd_stamp(s.reader.messages[index], rd_measure(m), tone_dark(s), slot) ^ rf_memo(s, rf_doc(s, s.reader.messages[index], index))
 }
 
 /// The node declared with `id` among the nodes `from..to` of the frame the window holds.
@@ -278,6 +282,12 @@ fn rs_at(s: Shell, w: ui.slab.Window<Act>, m: Metrics, x: f32, y: f32) -> Option
         if rs_find(w, view + 1, last, rd_message_id(s, m, i)) is .Some(box) {
             if box >= shown || !w.slab.shown.presented[box].contains(x, y) { continue }
             let end = w.slab.v.decl.end[box].to_u64()
+            if s.reader.messages[i].page is .Some(_) {
+                if rs_find(w, box + 1, end, rs_part_id(s, m, i, 0).child("cut")) is .Some(root) {
+                    if root < shown && w.slab.shown.presented[root].contains(x, y) { return .Some(i) }
+                }
+                continue
+            }
             for part in 0..2u64 {
                 if rs_find(w, box + 1, end, rs_part_id(s, m, i, part).child("paper")) is .Some(root) {
                     if root < shown && w.slab.shown.presented[root].contains(x, y) { return .Some(i) }
@@ -324,7 +334,9 @@ pub fn rs_press(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell
             let pin: Option<u32> = if same && shift { .Some(s.reader.sel.anchor) } else { .None }
             let lay = RsLay {}
             std.mem.swap(mut lay, mut s.reader.sel.lay)
-            if (same && lay.nodes.len() > 0) || rs_build(s, w, sh, m, i, mut lay) {
+            if s.reader.messages[i].page is .Some(_) {
+                hit = page_hit(s, w, sh, m, i, x, y)
+            } else if (same && lay.nodes.len() > 0) || rs_build(s, w, sh, m, i, mut lay) {
                 hit = rs_hit(s, w, sh, m, i, x, y, pin, mut lay)
             }
             std.mem.swap(mut lay, mut s.reader.sel.lay)
@@ -377,7 +389,8 @@ pub fn rs_drag(mut s: Shell, mut w: ui.slab.Window<Act>, sh: ui.WindowShell, ev:
     let pin: Option<u32> = .Some(s.reader.sel.anchor)
     let lay = RsLay {}
     std.mem.swap(mut lay, mut s.reader.sel.lay)
-    let hit = rs_hit(s, w, sh, m, index, x, y, pin, mut lay)
+    let hit = if s.reader.messages[index].page is .Some(_) { page_hit(s, w, sh, m, index, x, y) }
+        else { rs_hit(s, w, sh, m, index, x, y, pin, mut lay) }
     std.mem.swap(mut lay, mut s.reader.sel.lay)
     if hit is .Some(p) && p != s.reader.sel.focus {
         s.reader.sel.focus = p
@@ -464,15 +477,17 @@ fn rs_text(s: Shell) -> str {
     let i = s.reader.sel.msg
     if rs_key(s, metrics(s), i) != s.reader.sel.key { return "" }
     if rs_print(s.reader.messages[i].doc.text) != s.reader.sel.text { return "" }
+    let paged = s.reader.messages[i].page is .Some(_)
     let n = s.reader.sel.lay.nodes.len()
-    if n == 0 { return "" }
-    let first = s.reader.sel.lay.nodes[0].at
-    let last = s.reader.sel.lay.nodes[n - 1].at + s.reader.sel.lay.nodes[n - 1].len
+    if n == 0 && !paged { return "" }
+    let (first, last) = if paged { page_shown(s.reader.messages[i]) }
+        else { (s.reader.sel.lay.nodes[0].at, s.reader.sel.lay.nodes[n - 1].at + s.reader.sel.lay.nodes[n - 1].len) }
     let lo = if s.reader.sel.anchor < s.reader.sel.focus { s.reader.sel.anchor } else { s.reader.sel.focus }
     let hi = if s.reader.sel.anchor < s.reader.sel.focus { s.reader.sel.focus } else { s.reader.sel.anchor }
     if lo < first { lo = first }
     if hi > last { hi = last }
     if hi <= lo { return "" }
+    if s.reader.messages[i].page is .Some(p) { return p.made.page.copy_text(lo, hi).replace("\u{2060}", "").replace("\u{200b}", "") }
     rs_words(s.reader.messages[i].doc, s.reader.sel.lay.nodes, lo, hi).replace("\u{2060}", "").replace("\u{200b}", "")
 }
 
@@ -570,15 +585,15 @@ pub fn rs_sync(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell)
     if !fresh && !s.reader.sel.stale { return false }
     let lay = RsLay {}
     std.mem.swap(mut lay, mut s.reader.sel.lay)
-    if fresh { let _ = rs_build(s, w, sh, m, index, mut lay) }
+    let paged = s.reader.messages[index].page is .Some(_)
+    if fresh && !paged { let _ = rs_build(s, w, sh, m, index, mut lay) }
     let n = lay.nodes.len()
-    if n == 0 {
+    if n == 0 && !paged {
         rs_drop(mut s)
         return true
     }
     // Only words that are drawn are selected: the range is kept inside them.
-    let lo = lay.nodes[0].at
-    let hi = lay.nodes[n - 1].at + lay.nodes[n - 1].len
+    let (lo, hi) = if paged { page_shown(s.reader.messages[index]) } else { (lay.nodes[0].at, lay.nodes[n - 1].at + lay.nodes[n - 1].len) }
     let anchor = s.reader.sel.anchor
     let focus = s.reader.sel.focus
     if anchor < lo { anchor = lo }
@@ -589,13 +604,13 @@ pub fn rs_sync(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell)
     if anchor != focus {
         let from = if anchor < focus { anchor } else { focus }
         let to = if anchor < focus { focus } else { anchor }
-        rs_rects(s, sh, index, from, to, mut lay, mut rects)
-        if rects.len() >= RS_RECTS_MAX {
+        if paged { page_rects(s, sh, index, from, to, mut rects) } else { rs_rects(s, sh, index, from, to, mut lay, mut rects) }
+        if !paged && rects.len() >= RS_RECTS_MAX {
             // No more marks than these are painted: nothing past the last of them is selected.
             let end = rects[rects.len() - 1].to
             if anchor < focus { focus = end } else { anchor = end }
         }
-        rs_join(s.reader.messages[index].doc.text, mut rects)
+        if !paged { rs_join(s.reader.messages[index].doc.text, mut rects) }
     }
     std.mem.swap(mut lay, mut s.reader.sel.lay)
     s.reader.sel.anchor = anchor
@@ -645,13 +660,19 @@ fn rs_wash(k: Look) -> ui.Color {
 /// for the document as it is declared now: `stamp` is its memo's.
 pub fn rs_draw(s: Shell, k: Look, index: u64, part: u8, stamp: u64, mut v: ui.slab.View<Act>) {
     let over = v.col("sel", .Fill, .Fill, 0.0)
+    rs_paint(s, k, k, index, part, stamp, mut v)
+    v.end(move over)
+}
+
+/// Those marks, on the group that is open: in `night`'s wash where the words stand on something dark.
+fn rs_paint(s: Shell, k: Look, night: Look, index: u64, part: u8, stamp: u64, mut v: ui.slab.View<Act>) {
     if s.reader.sel.on && s.reader.sel.msg == index && index < s.reader.messages.len() && s.reader.messages[index].id == s.reader.sel.id && s.reader.sel.key == stamp && s.reader.sel.anchor != s.reader.sel.focus {
-        let fill = rs_wash(k)
+        let light = rs_wash(k)
+        let dark = rs_wash(night)
         for r in s.reader.sel.rects {
             if r.part == part {
-                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(r.x, r.y, r.w, r.h), fill })
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(r.x, r.y, r.w, r.h), fill: if r.dark { dark } else { light } })
             }
         }
     }
-    v.end(move over)
 }

@@ -1,0 +1,129 @@
+/// Development only: the app's motion as pictures, frame by frame on a clock of its own. Only the
+/// developer's own program calls it (libs/motion_probe), so nothing a shipped build is asked reaches it:
+///
+///     ./scripts/b build motion_probe.main -o out/crypt-motion --release
+///     CRYPT_MOTION="wait:800 key:j film:light:16:20" out/crypt-motion --profile DIR --offline --capture DIR/x.png ...
+///
+/// It takes a capture's own arguments (launch.blood). Once their gestures are through, the steps in
+/// CRYPT_MOTION are taken one after another:
+///
+///     wait:MS             the app runs on for as long
+///     key:CHORD           a key, as `--key` takes one
+///     click:X,Y           a press
+///     film:NAME:MS:COUNT  COUNT pictures, one every MS, to NAME-000.png and on beside the capture's file,
+///                         and on stderr how long the longest turn between them took
+///     still / moving      Reduce Motion on, or off as it starts
+///
+/// Between pictures the app is stepped as the window's own loop steps it, every 8 ms.
+namespace crypt
+
+const MOT_STEP_MS: u64 = 8
+
+/// Runs a capture with the steps it is to be filmed in.
+pub fn motion_main() -> u8
+    needs { provider.NativeMail, provider.MailWire, ui.WindowHost, NativeDesktop, NativeKeychain, NativeBg, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Env, std.sys.Net, std.sys.Poll,
+            std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Zone, std.sys.Dns, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Sleep, std.sys.Signals } {
+    let .Some(l) = parse_launch() else { usage(); return 2 }
+    l.motion = std.sys.Env.var("CRYPT_MOTION") ?? ""
+    if !(l.mode is .Capture) || l.profile == "" || l.online || l.motion == "" { return 2 }
+    let .Some(b) = backend(l) else { return 2 }
+    start_client(l, b)
+}
+
+struct Motion {
+    now: u64
+    ns: u64
+    /// The longest a turn took to lay out and declare, in microseconds, since it was last told.
+    worst: u64 = 0
+}
+
+/// The steps `l.motion` names, after a capture's gestures. False when one can't be read or drawn.
+fn motion_run(l: Launch, mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell, mut p: Pump, now: u64, ns: u64,
+              tx: std.sync.Sink<Work>, ro_tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+              fetch: std.sync.Sink<PhotoJob>, loaded: std.sync.Channel<PhotoReply>,
+              look: std.sync.Sink<PhotoLook>, known: std.sync.Channel<PhotoKnown>) -> bool
+    needs { ui.WindowHost, NativeDesktop, NativeKeychain, std.sys.Stdio, std.sys.Fs } {
+    w.prefer(.Full)
+    s.tone.prompt = false
+    let at = Motion { now, ns }
+    let dir = std.path.parent(l.capture) ?? "."
+    for step in l.motion.split(" ") {
+        if step == "" { continue }
+        let part = step.split(":")
+        match part[0] {
+            "still" => w.prefer(.Instant)
+            "moving" => w.prefer(.Full)
+            "wait" => {
+                let left = std.num.parse_u64(if part.len() == 2 { part[1] } else { "" }) ?? 0
+                while left > 0 {
+                    let dt = std.num.min<u64>(left, MOT_STEP_MS)
+                    if !motion_step(mut s, mut w, mut sh, mut p, mut at, dt, tx, ro_tx, rx, fetch, loaded, look, known) { return false }
+                    left -= dt
+                }
+            }
+            "key" | "click" => {
+                if part.len() != 2 { return false }
+                let g = if part[0] == "key" { launch_chord(part[1]) } else { motion_click(part[1]) }
+                let .Some(go) = g else { return false }
+                if !capture_input(mut s, mut w, mut sh, go, at.ns) { return false }
+            }
+            "film" => {
+                if part.len() != 4 { return false }
+                let every = std.num.parse_u64(part[2]) ?? 0
+                let count = std.num.parse_u64(part[3]) ?? 0
+                at.worst = 0
+                for i in 0..count {
+                    // The first picture is the frame right after what came before.
+                    let left = if i == 0 { 0 } else { every }
+                    loop {
+                        let dt = std.num.min<u64>(left, MOT_STEP_MS)
+                        if !motion_step(mut s, mut w, mut sh, mut p, mut at, dt, tx, ro_tx, rx, fetch, loaded, look, known) { return false }
+                        left -= dt
+                        if left == 0 { break }
+                    }
+                    let n = if i < 10 { "00${i}" } else if i < 100 { "0${i}" } else { "${i}" }
+                    if !sh.screenshot("${dir}/${part[1]}-${n}.png") { return false }
+                }
+                std.sys.Stdio.eprintln("${part[1]}: longest turn ${at.worst} us")
+            }
+            _ => return false
+        }
+    }
+    true
+}
+
+fn motion_click(at: str) -> Option<Gesture> {
+    let ends = at.split(",")
+    if ends.len() != 2 { return .None }
+    let x = std.num.parse_u64(ends[0]) ?? 99999u64
+    let y = std.num.parse_u64(ends[1]) ?? 99999u64
+    if x > 4096 || y > 4096 { return .None }
+    .Some(.Click { x: x.to_i32(), y: y.to_i32(), mods: 0 })
+}
+
+/// One turn of the window's loop, `dt` later.
+priv fn motion_step(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell, mut p: Pump, mut at: Motion, dt: u64,
+              tx: std.sync.Sink<Work>, ro_tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+              fetch: std.sync.Sink<PhotoJob>, loaded: std.sync.Channel<PhotoReply>,
+              look: std.sync.Sink<PhotoLook>, known: std.sync.Channel<PhotoKnown>) -> bool
+    needs { ui.WindowHost, NativeDesktop, NativeKeychain } {
+    at.now += dt
+    at.ns += dt * 1_000_000
+    w.input(mut s, .Tick { now_ns: at.ns })
+    if clock(mut s, at.now) { w.invalidate() }
+    if !pump(mut p, mut s, mut w, tx, ro_tx, rx, true) { return false }
+    while pictures_turn(mut s, mut sh) {
+        w.invalidate()
+        if !pump(mut p, mut s, mut w, tx, ro_tx, rx, true) { return false }
+    }
+    photo_capture(mut s, mut sh, fetch, loaded, look, known)
+    let from = std.perf.now_ns()
+    prepare(mut s, mut w, mut sh)
+    let k = page_step(mut s, mut w, mut sh)
+    at.worst = std.num.max<u64>(at.worst, (std.perf.now_ns() - from) / 1000)
+    if !(k is .Idle) {
+        let _ = sh.flush_offscreen(w.slab.v.decl.bytes.view_of(), k, false)
+        after_present(mut s, mut sh)
+    }
+    true
+}

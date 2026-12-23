@@ -97,12 +97,12 @@ fn mv_answer(s: Shell, k: Look, at: MeetAt, inv: Invite, title: str, mut v: ui.s
                 // its own only for a reply found still held from before: an earlier run, or an
                 // answer followed since by another.
                 if s.meet.hold.op != inv.held && s.meet.taking != inv.held {
-                    let _ = key_button(mut v, "undo", "Undo", MV_KEY_H, s, Act.Meet { act: .TakeBack { op: inv.held } })
+                    let _ = key_button_in(mut v, "undo", "Undo", MV_KEY_H, s, k, Act.Meet { act: .TakeBack { op: inv.held } })
                     rd_centre(MV_KEY_H, mut v)
                     v.describe(0, "Take back your answer to ${title}")
                 }
             } else {
-                let _ = key_button(mut v, "change", "Change answer", MV_KEY_H, s,
+                let _ = key_button_in(mut v, "change", "Change answer", MV_KEY_H, s, k,
                     Act.Meet { act: .Change { message: message.clone() } })
                 rd_centre(MV_KEY_H, mut v)
                 v.describe(0, title)
@@ -119,15 +119,15 @@ fn mv_answer(s: Shell, k: Look, at: MeetAt, inv: Invite, title: str, mut v: ui.s
     }
     v.spacer("over_keys", .Fill, .Fixed(MV_OVER_ANSWER - MV_PITCH))
     let row = v.aligned("answers", .Fill, .Fixed(MV_KEY_H), 6.0, .Center)
-    mv_key(s, at, "accept", "Accept", Rsvp.Accepted, title, mut v)
-    mv_key(s, at, "maybe", "Maybe", Rsvp.Tentative, title, mut v)
-    mv_key(s, at, "decline", "Decline", Rsvp.Declined, title, mut v)
+    mv_key(s, k, at, "accept", "Accept", Rsvp.Accepted, title, mut v)
+    mv_key(s, k, at, "maybe", "Maybe", Rsvp.Tentative, title, mut v)
+    mv_key(s, k, at, "decline", "Decline", Rsvp.Declined, title, mut v)
     v.end(move row)
 }
 
 /// One answer: a key that says what it answers and, to a screen reader, which event.
-fn mv_key(s: Shell, at: MeetAt, key: str, words: str, answer: Rsvp, title: str, mut v: ui.slab.View<Act>) {
-    let _ = key_button(mut v, key, words, MV_KEY_H, s, Act.Meet { act: .Answer { ask: meet_ask(s, at, answer) } })
+fn mv_key(s: Shell, k: Look, at: MeetAt, key: str, words: str, answer: Rsvp, title: str, mut v: ui.slab.View<Act>) {
+    let _ = key_button_in(mut v, key, words, MV_KEY_H, s, k, Act.Meet { act: .Answer { ask: meet_ask(s, at, answer) } })
     rd_centre(MV_KEY_H, mut v)
     v.describe(0, title)
 }

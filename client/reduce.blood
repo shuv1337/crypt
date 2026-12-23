@@ -206,7 +206,8 @@ fn red_quote(mut s: Shell, index: u64) {
         let _ = quote_hide(mut s.reader.messages[index])
         return
     }
-    if s.reader.messages[index].nodes + RICH_SHARE > RICH_FRAME_MAX {
+    // A page declares only what the window shows of it, so its history always has room.
+    if (s.reader.messages[index].page is .None) && s.reader.messages[index].nodes + RICH_SHARE > RICH_FRAME_MAX {
         s.say("That's as much of this message as fits here.", .Quiet, "", .Nothing, 4000)
         return
     }
@@ -231,7 +232,7 @@ fn red_link(mut s: Shell, slot: u64, link: u64) {
         s.say("This email address isn’t valid.", .Warn, "", .Nothing, 4000)
         return
     }
-    let label = red_link_label(s.reader.messages[i].doc.text, l.start.to_u64(), l.end.to_u64())
+    let label = msg_link_label(s.reader.messages[i], link)
     let msg_from = s.reader.messages[i].from_name.clone()
     let msg_addr = s.reader.messages[i].from_address.clone()
     s.link = LinkCard {
@@ -1427,7 +1428,7 @@ pub fn reduce(mut s: Shell, act: Act) -> ui.Cmd<Act> {
 pub fn clock_tick(mut s: Shell, now_ms: u64) -> bool {
     s.clock.now_ms = now_ms
     people_tick(mut s, now_ms)
-    let repaint = pane_notice_up(s)
+    let repaint = pane_notice_up(s) || tone_moves(s)
     discard_expire(mut s)
     if find_tick(mut s, now_ms) { repaint = true }
     if s.notice.on && now_ms >= s.notice.born_ms && now_ms - s.notice.born_ms >= s.notice.life_ms {

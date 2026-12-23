@@ -1,0 +1,2182 @@
+/// Style sheets, `style` attributes and the values in them, read into `Rules`.
+///
+/// Gmail decides what counts. Of the message's `<style>` text it reads the head's, up to 16,384
+/// characters: a block in the body, the block that crosses that size and every later one, and a
+/// block its parser refuses are dropped whole. Of a kept block it reads plain rules and `@media`
+/// with the few features `Media` holds, and of a declaration the properties `Prop` holds. The one
+/// thing kept that Gmail drops: rules under `prefers-color-scheme`, from any block, with any selector.
+namespace page
+
+// ---- Reading CSS text. A string, a comment or a pair of brackets is one thing. ----
+
+priv fn css_space(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && paper.is_space(s.byte(i)) { i += 1 }
+    i
+}
+
+/// Past the string that opens at `at`. One that is never closed ends with its line.
+priv fn css_string(s: str, at: u64) -> u64 {
+    let q = s.byte(at)
+    let i = at + 1
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '\n' { break }
+        i += 1
+        if b == q { break }
+        if b == 92 && i < s.len() { i += 1 }
+    }
+    i
+}
+
+/// The first `want` at or after `at` that is in no string, no brackets and not escaped, `stop` when there is none.
+/// A space asks for any white space.
+priv fn css_seek(s: str, at: u64, stop: u64, want: u8) -> u64 { css_until(s, at, stop, want, want) }
+
+/// The same for whichever of two comes first.
+priv fn css_until(s: str, at: u64, stop: u64, want: u8, other: u8) -> u64 {
+    let i = at
+    let depth: u64 = 0
+    while i < stop {
+        let b = s.byte(i)
+        if b == '"' || b == 39 {
+            i = css_string(s, i)
+            continue
+        }
+        if b == 92 {
+            i += 2
+            continue
+        }
+        if depth == 0 && (b == want || b == other || (want == ' ' && paper.is_space(b))) { return i }
+        if b == '(' || b == '[' || b == '{' { depth += 1 }
+        else if depth > 0 && (b == ')' || b == ']' || b == '}') { depth -= 1 }
+        i += 1
+    }
+    if i > stop { stop } else { i }
+}
+
+/// `raw` without its comments.
+priv fn css_clean(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    if !raw.contains("/*") {
+        out.push_str(raw)
+        return out.to_str() ?? ""
+    }
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == '"' || b == 39 { i = css_string(raw, i) }
+        else if b == '/' && paper.word_at(raw, i, "/*") {
+            out.push_str_range(raw, from, i - from)
+            i += 2
+            while i < raw.len() && !paper.word_at(raw, i, "*/") { i += 1 }
+            i = if i < raw.len() { i + 2 } else { i }
+            from = i
+        } else { i += 1 }
+    }
+    if from < raw.len() { out.push_str_range(raw, from, raw.len() - from) }
+    out.to_str() ?? ""
+}
+
+/// `s` with its ASCII letters in lower case, byte for byte as long: a place in one is the same place in the other.
+priv fn css_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() { out.push_byte(paper.lower(s.byte(i))) }
+    out.to_str() ?? ""
+}
+
+/// The first of the values in `v` that are parted by commas: of a list with one for every background picture, for a page
+/// keeps one of those.
+priv fn css_first(v: str) -> view str {
+    let e = css_seek(v, 0, v.len(), ',')
+    while e > 0 && paper.is_space(v.byte(e - 1)) { e -= 1 }
+    v[0..e]
+}
+
+/// Whether `v` is a list of font names: in quotes, or of words that start with a letter. One that is not ("Source Sans 3"
+/// without quotes, a comma too many, `inherit` among names) is dropped whole, and what was said before stands.
+pub fn is_stack(v: str) -> bool {
+    let i: u64 = 0
+    loop {
+        i = css_space(v, i)
+        if i >= v.len() { return false }
+        let from = i
+        let words: u64 = 0
+        if v.byte(i) == '"' || v.byte(i) == 39 { i = css_space(v, css_string(v, i)) } else {
+            while i < v.len() && v.byte(i) != ',' {
+                let k = i
+                while k < v.len() && k < i + 2 && v.byte(k) == '-' { k += 1 }
+                if k < i + 2 && (k >= v.len() || paper.is_digit(v.byte(k)) || v.byte(k) == '-') { return false }
+                let e = i
+                while e < v.len() && css_ident(v.byte(e)) { e += if v.byte(e) == 92 { 2 } else { 1 } }
+                if e == i || (e < v.len() && v.byte(e) != ',' && !paper.is_space(v.byte(e))) { return false }
+                words += 1
+                i = css_space(v, e)
+            }
+            if words == 0 { return false }
+        }
+        if words == 1 {
+            match v[from..std.num.min<u64>(i, v.len())].trim_view().lower() {
+                "inherit" | "initial" | "unset" | "revert" | "revert-layer" | "default" => return false
+                _ => ()
+            }
+        }
+        if i >= v.len() { return true }
+        if v.byte(i) != ',' { return false }
+        i += 1
+    }
+}
+
+priv fn css_ident(b: u8) -> bool { paper.is_alpha(b) || paper.is_digit(b) || b == '-' || b == '_' || b >= 128 || b == 92 }
+
+/// The number at `at` and the byte after it; the byte is `at` when there is none.
+priv fn css_number(s: str, at: u64) -> (f32, u64) {
+    let i = at
+    let minus = i < s.len() && s.byte(i) == '-'
+    if minus || (i < s.len() && s.byte(i) == '+') { i += 1 }
+    // All digits as one whole number, divided once: 1.35 added up digit by digit is a hair less.
+    let digits: f64 = 0.0
+    let any = false
+    while i < s.len() && paper.is_digit(s.byte(i)) {
+        if digits < 100000000.0 { digits = digits * 10.0 + (s.byte(i) - '0').to_f64() }
+        any = true
+        i += 1
+    }
+    let v = digits.to_f32()
+    if i + 1 < s.len() && s.byte(i) == '.' && paper.is_digit(s.byte(i + 1)) {
+        i += 1
+        let scale: f64 = 1.0
+        while i < s.len() && paper.is_digit(s.byte(i)) {
+            if digits < 100000000000000.0 {
+                digits = digits * 10.0 + (s.byte(i) - '0').to_f64()
+                scale *= 10.0
+            }
+            any = true
+            i += 1
+        }
+        v = (digits / scale).to_f32()
+    }
+    if !any { return (0.0, at) }
+    // "1e3", but not "1em".
+    if i + 1 < s.len() && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+        let k = i + 1
+        let down = s.byte(k) == '-'
+        if down || s.byte(k) == '+' { k += 1 }
+        if k < s.len() && paper.is_digit(s.byte(k)) {
+            let tens: u64 = 0
+            while k < s.len() && paper.is_digit(s.byte(k)) {
+                if tens < 40 { tens = tens * 10 + (s.byte(k) - '0').to_u64() }
+                k += 1
+            }
+            for _ in 0..(if tens > 40 { 40 } else { tens }) { if down { v = v / 10.0 } else if v < 100000000.0 { v = v * 10.0 } }
+            i = k
+        }
+    }
+    (if minus { 0.0 - v } else { v }, i)
+}
+// ---- Colours ----
+
+priv fn css_hex(s: str) -> Option<u32> {
+    let n = s.len()
+    if n != 3 && n != 4 && n != 6 && n != 8 { return .None }
+    let v: u32 = 0
+    for i in 0..n {
+        let b = paper.lower(s.byte(i))
+        let d: u32 = if paper.is_digit(b) { (b - '0').to_u32() }
+            else if b >= 'a' && b <= 'f' { (b - 'a').to_u32() + 10 }
+            else { return .None }
+        v = if n <= 4 { (v << 8) | (d * 17) } else { (v << 4) | d }
+    }
+    if n == 4 || n == 8 { return .Some((v >> 8) | ((v & 255) << 24)) }
+    .Some(0xff000000 | v)
+}
+
+priv fn css_byte(v: f32) -> u32 { if v <= 0.0 { 0 } else if v >= 255.0 { 255 } else { (v + 0.5).to_u32() } }
+
+/// The arguments of `rgb()`, `rgba()`, `hsl()` and `hsla()`, commas or spaces between them.
+priv fn css_channels(s: str, hsl: bool) -> Option<u32> {
+    let v: [f32; 4] = [0.0, 0.0, 0.0, 1.0]
+    let i: u64 = 0
+    let n: u64 = 0
+    while n < 4 {
+        i = css_space(s, i)
+        let (x, e) = css_number(s, i)
+        if e == i { return .None }
+        i = e
+        let part = i < s.len() && s.byte(i) == '%'
+        if part { i += 1 }
+        while i < s.len() && paper.is_alpha(s.byte(i)) { i += 1 }
+        v[n] = if part { if n == 3 || hsl { x / 100.0 } else { x * 2.55 } } else { x }
+        n += 1
+        i = css_space(s, i)
+        if i >= s.len() { break }
+        if s.byte(i) == ',' || s.byte(i) == '/' { i += 1 }
+    }
+    if n < 3 || css_space(s, i) < s.len() { return .None }
+    let a = css_byte(v[3] * 255.0) << 24
+    if !hsl { return .Some(a | (css_byte(v[0]) << 16) | (css_byte(v[1]) << 8) | css_byte(v[2])) }
+    let h = v[0] / 60.0
+    h = h - std.f32.floor(h / 6.0) * 6.0
+    let c = (1.0 - std.f32.abs(2.0 * v[2] - 1.0)) * v[1]
+    let x = c * (1.0 - std.f32.abs(h - std.f32.floor(h / 2.0) * 2.0 - 1.0))
+    let m = v[2] - c / 2.0
+    let none: f32 = 0.0
+    let (r, g, b) = if h < 1.0 { (c, x, none) } else if h < 2.0 { (x, c, none) } else if h < 3.0 { (none, c, x) }
+        else if h < 4.0 { (none, x, c) } else if h < 5.0 { (x, none, c) } else { (c, none, x) }
+    .Some(a | (css_byte((r + m) * 255.0) << 16) | (css_byte((g + m) * 255.0) << 8) | css_byte((b + m) * 255.0))
+}
+
+/// A CSS colour in lower case: hex, `rgb()`, `hsl()` or a name. `transparent` is 0. `None` for anything
+/// else, `currentcolor` included.
+pub fn colour(s: str) -> Option<u32> {
+    let n = s.len()
+    if n == 0 { return .None }
+    if s.byte(0) == '#' { return css_hex(s[1..n]) }
+    if s.byte(n - 1) == ')' {
+        let open = std.bytes.find_byte(s, 0, n, '(')
+        return match s[0..open] {
+            "rgb" | "rgba" => css_channels(s[open + 1..n - 1], false)
+            "hsl" | "hsla" => css_channels(s[open + 1..n - 1], true)
+            _ => .None
+        }
+    }
+    // The system's colours, as they are on a light page: Outlook writes `windowtext`.
+    match s {
+        "windowtext" | "canvastext" | "buttontext" | "fieldtext" | "infotext" | "menutext" | "captiontext" => return .Some(0xff000000)
+        "window" | "canvas" | "field" | "infobackground" | "background" => return .Some(0xffffffff)
+        "linktext" => return .Some(0xff0000ee)
+        "graytext" => return .Some(0xff808080)
+        _ => ()
+    }
+    let c = paper.css_named(s)
+    if c == 1 { .None } else { .Some(c) }
+}
+
+/// The colour of an HTML attribute (`bgcolor`, `color`), which any text but none is one of: a name, or the digits
+/// that are in it, whatever stands between them.
+pub fn attribute_colour(raw: str) -> Option<u32> {
+    let s = raw.trim_view().lower()
+    if s.len() == 0 || s == "transparent" { return .None }
+    let named = paper.css_named(s)
+    if named != 1 { return .Some(named | 0xff000000) }
+    if s.len() == 4 && s.byte(0) == '#' && css_hex(s[1..4]) is .Some(c) { return .Some(c) }
+    // What is no digit counts as 0. Then three equal parts, of each the last eight digits, and of those the first
+    // two once zeros all three start with are gone.
+    let digits: [u32; 132] = [0; 132]
+    let n: u64 = 0
+    let i: u64 = if s.byte(0) == '#' { 1 } else { 0 }
+    let most: u64 = if i == 1 { 127 } else { 128 }
+    while i < s.len() && n < most {
+        let k = paper.char_len(s.byte(i))
+        let d = css_digit(s.byte(i))
+        digits[n] = if d < 16 { d } else { 0 }
+        // Beyond the first 65,536 a character is two.
+        n += if k == 4 { 2 } else { 1 }
+        i += k
+    }
+    if n > most { n = most }
+    while n == 0 || n % 3 != 0 { n += 1 }
+    let part = n / 3
+    let from: u64 = if part > 8 { part - 8 } else { 0 }
+    while part - from > 2 && digits[from] == 0 && digits[part + from] == 0 && digits[part * 2 + from] == 0 { from += 1 }
+    let ink: u32 = 255
+    for k in 0..3u64 {
+        let at = part * k + from
+        ink = (ink << 8) | (if part - from == 1 { digits[at] } else { digits[at] * 16 + digits[at + 1] })
+    }
+    .Some(ink)
+}
+// ---- Lengths ----
+
+/// One number with its unit. A bare number is a length only when it is 0.
+priv fn css_unit(v: f32, unit: str) -> Option<Dim> {
+    match unit {
+        "px" => .Some(Dim { px: v })
+        "%" => .Some(Dim { pct: v })
+        "em" => .Some(Dim { em: v })
+        "rem" => .Some(Dim { rem: v })
+        "ex" => .Some(Dim { ex: v })
+        "ch" => .Some(Dim { em: v * 0.5 })
+        "pt" => .Some(Dim { px: v * 96.0 / 72.0 })
+        "pc" => .Some(Dim { px: v * 16.0 })
+        "in" => .Some(Dim { px: v * 96.0 })
+        "cm" => .Some(Dim { px: v * 96.0 / 2.54 })
+        "mm" => .Some(Dim { px: v * 96.0 / 25.4 })
+        "vw" => .Some(Dim { vw: v })
+        "vh" => .Some(Dim { vh: v })
+        "" => if v == 0.0 { .Some(Dim {}) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn css_scaled(d: Dim, k: f32) -> Dim {
+    Dim { px: d.px * k, pct: d.pct * k, em: d.em * k, rem: d.rem * k, ex: d.ex * k, vw: d.vw * k, vh: d.vh * k }
+}
+
+priv fn css_sum(a: Dim, b: Dim) -> Dim {
+    Dim { px: a.px + b.px, pct: a.pct + b.pct, em: a.em + b.em, rem: a.rem + b.rem, ex: a.ex + b.ex, vw: a.vw + b.vw, vh: a.vh + b.vh }
+}
+
+/// What a sum comes to: a plain number, or a length.
+@derive(Copy)
+priv struct CssSum { n: f32 = 0.0, d: Dim = Dim {}, len: bool = false }
+
+/// Terms with `+` and `-` between them, from `at`, which is moved past them. The spaces round the sign are part of it.
+priv fn css_sum_at(s: str, mut at: u64, depth: u64) -> Option<CssSum> {
+    let .Some(total) = css_product_at(s, mut at, depth) else { return .None }
+    loop {
+        let i = css_space(s, at)
+        if i >= s.len() || (s.byte(i) != '+' && s.byte(i) != '-') { return .Some(total) }
+        if i == at || i + 1 >= s.len() || !paper.is_space(s.byte(i + 1)) { return .None }
+        let k: f32 = if s.byte(i) == '+' { 1.0 } else { -1.0 }
+        at = i + 1
+        let .Some(next) = css_product_at(s, mut at, depth) else { return .None }
+        if next.len != total.len { return .None }
+        total = CssSum { n: total.n + k * next.n, d: css_sum(total.d, css_scaled(next.d, k)), len: total.len }
+    }
+}
+
+/// Factors with `*` and `/` between them: only one of them may be a length, and none is divided by one.
+priv fn css_product_at(s: str, mut at: u64, depth: u64) -> Option<CssSum> {
+    let .Some(total) = css_term_at(s, mut at, depth) else { return .None }
+    loop {
+        let i = css_space(s, at)
+        if i >= s.len() || (s.byte(i) != '*' && s.byte(i) != '/') { return .Some(total) }
+        let over = s.byte(i) == '/'
+        at = i + 1
+        let .Some(next) = css_term_at(s, mut at, depth) else { return .None }
+        if (next.len && (over || total.len)) || (over && next.n == 0.0) { return .None }
+        let k = if over { 1.0 / next.n } else { next.n }
+        total = if next.len { CssSum { d: css_scaled(next.d, total.n), len: true } } else { CssSum { n: total.n * k, d: css_scaled(total.d, k), len: total.len } }
+    }
+}
+
+/// A number, a length, or brackets, with `calc`, `min`, `max` or `clamp` before them or nothing.
+priv fn css_term_at(s: str, mut at: u64, depth: u64) -> Option<CssSum> {
+    if depth > 16 { return .None }
+    let i = css_space(s, at)
+    let (v, e) = css_number(s, i)
+    let u = e
+    while u < s.len() && (paper.is_alpha(s.byte(u)) || s.byte(u) == '%') { u += 1 }
+    if e > i {
+        at = u
+        if u == e { return .Some(CssSum { n: v }) }
+        let .Some(d) = css_unit(v, s[e..u]) else { return .None }
+        return .Some(CssSum { d, len: true })
+    }
+    if u >= s.len() || s.byte(u) != '(' { return .None }
+    at = u + 1
+    if u > i && s[i..u] != "calc" {
+        // Inside a sum only what is one length whatever the page's width.
+        let .Some(range) = css_range_at(s, s[i..u], mut at, depth + 1) else { return .None }
+        return if range.free() { .Some(CssSum { n: range.n, d: range.v, len: range.len }) } else { .None }
+    }
+    let .Some(inside) = css_sum_at(s, mut at, depth + 1) else { return .None }
+    let close = css_space(s, at)
+    if close >= s.len() || s.byte(close) != ')' { return .None }
+    at = close + 1
+    .Some(inside)
+}
+
+/// A length held between two others; or, with `len` off, a plain number.
+@derive(Copy)
+priv struct CssRange { lo: Dim, v: Dim, hi: Dim, n: f32, len: bool }
+
+/// One that nothing holds.
+priv fn css_alone(x: CssSum) -> CssRange { CssRange { lo: Dim { px: 0.0 - MAX_PX }, v: x.d, hi: Dim { px: MAX_PX }, n: x.n, len: x.len } }
+
+/// Whether nothing holds it.
+priv fn CssRange.free(r: CssRange) -> bool { r.lo.px == 0.0 - MAX_PX && r.hi.px == MAX_PX }
+
+/// How `a` stands to `b` whatever the font and the page are: 1 never less, -1 never more, 0 that depends.
+priv fn css_order(a: Dim, b: Dim) -> i32 {
+    let d = css_sum(a, css_scaled(b, -1.0))
+    if d.px >= 0.0 && d.pct >= 0.0 && d.em >= 0.0 && d.rem >= 0.0 && d.ex >= 0.0 && d.vw >= 0.0 && d.vh >= 0.0 { return 1 }
+    if d.px <= 0.0 && d.pct <= 0.0 && d.em <= 0.0 && d.rem <= 0.0 && d.ex <= 0.0 && d.vw <= 0.0 && d.vh <= 0.0 { return -1 }
+    0
+}
+
+/// The arguments of `min()`, `max()` or `clamp()` from `at`, which is moved past the closing bracket. Those that can be
+/// told apart now are; two of `min` and `max` may be left.
+priv fn css_range_at(s: str, name: str, mut at: u64, depth: u64) -> Option<CssRange> {
+    let sign: i32 = match name {
+        "min" => -1
+        "max" => 1
+        "clamp" => 0
+        _ => return .None
+    }
+    let v: [CssSum; 3] = [CssSum {}; 3]
+    let n: u64 = 0
+    loop {
+        let .Some(x) = css_sum_at(s, mut at, depth) else { return .None }
+        if n > 0 && x.len != v[0].len { return .None }
+        // A plain number is compared as if it were pixels.
+        if !x.len { x.d = Dim { px: x.n } }
+        let known = false
+        if sign != 0 {
+            for k in 0..n {
+                let o = css_order(x.d, v[k].d)
+                if o == 0 { continue }
+                if o == sign { v[k] = x }
+                known = true
+                break
+            }
+        }
+        if !known {
+            if n == (if sign == 0 { 3 } else { 2 }) { return .None }
+            v[n] = x
+            n += 1
+        }
+        let i = css_space(s, at)
+        if i >= s.len() || (s.byte(i) != ',' && s.byte(i) != ')') { return .None }
+        at = i + 1
+        if s.byte(i) == ')' { break }
+    }
+    let out = css_alone(v[0])
+    out.n = v[0].d.px
+    if sign == 0 {
+        if n != 3 { return .None }
+        out = CssRange { lo: v[0].d, v: v[1].d, hi: v[2].d, n: 0.0, len: v[0].len }
+        let a = css_order(v[1].d, v[2].d)
+        let least = if a > 0 { v[2].d } else { v[1].d }
+        let b = css_order(least, v[0].d)
+        if a != 0 && b != 0 {
+            let d = if b > 0 { least } else { v[0].d }
+            out = css_alone(CssSum { n: d.px, d, len: out.len })
+        }
+    } else if n == 2 { if sign < 0 { out.hi = v[1].d } else { out.lo = v[1].d } }
+    .Some(out)
+}
+
+/// The whole of `s`, in lower case: a number with its unit, a sum or a choice.
+priv fn css_math(s0: str) -> Option<CssRange> {
+    let s = s0.clone()
+    // `calc()` round a choice alone adds nothing.
+    let k: u64 = 0
+    while k < 8 && s.starts_with("calc(") && css_seek(s, 5, s.len(), ')') + 1 == s.len() {
+        let inside = s[5..s.len() - 1]
+        s = inside.trim()
+        k += 1
+    }
+    let open = std.bytes.find_byte(s, 0, s.len(), '(')
+    let at = open + 1
+    if open < s.len() && css_range_at(s, s[0..open], mut at, 0) is .Some(r) { if at == s.len() { return .Some(r) } }
+    at = 0
+    let .Some(x) = css_sum_at(s, mut at, 0) else { return .None }
+    if css_space(s, at) < s.len() || !css_finite(x.d) { return .None }
+    .Some(css_alone(x))
+}
+
+priv fn css_finite(d: Dim) -> bool { std.f32.is_finite(d.px + d.pct + d.em + d.rem + d.ex + d.vw + d.vh) }
+
+/// A length or percentage in lower case, sums included, but not one that depends on the page's width.
+pub fn length(s: str) -> Option<Dim> {
+    if s.ends_with(")") {
+        let .Some(r) = css_math(s) else { return .None }
+        return if r.len && r.free() { .Some(r.v) } else { .None }
+    }
+    let (v, e) = css_number(s, 0)
+    if e == 0 { return .None }
+    css_unit(v, s[e..s.len()])
+}
+pub fn Rules.add_dim(mut r: Rules, d: Dim) -> u32 {
+    r.dims.push(d)
+    (r.dims.len() - 1).to_u32()
+}
+
+/// Adds one declaration to the end of `Rules.decls`.
+pub fn Rules.say(mut r: Rules, prop: Prop, important: bool, value: Value) {
+    if r.decls.len() >= MAX_DECLS {
+        r.truncated = true
+        return
+    }
+    r.decls.push(Decl { prop, important, value })
+}
+
+/// A length, percentage, `min()`, `max()` or `clamp()` as a value; `None` when it is none of them, or
+/// below 0 where that is refused.
+priv fn css_size(mut r: Rules, s: str, minus: bool) -> Option<Value> {
+    if length(s) is .Some(d) {
+        if !minus && (d.px < 0.0 || d.pct < 0.0 || d.em < 0.0 || d.rem < 0.0) && !s.ends_with(")") { return .None }
+        // A sum that comes to less than nothing is nothing.
+        return .Some(Value.Size { at: r.add_dim(if !minus && css_order(d, Dim {}) < 0 { Dim {} } else { d }) })
+    }
+    if !s.ends_with(")") { return .None }
+    let .Some(range) = css_math(s) else { return .None }
+    if !range.len || !css_finite(range.lo) || !css_finite(range.v) || !css_finite(range.hi) { return .None }
+    let at = r.add_dim(range.lo)
+    let _ = r.add_dim(range.v)
+    let _ = r.add_dim(range.hi)
+    .Some(Value.Range { at })
+}
+// ---- Keywords ----
+
+priv fn css_word(s: str) -> Option<Word> {
+    match s {
+        "auto" => .Some(.Auto)
+        "none" => .Some(.None)
+        "normal" => .Some(.Normal)
+        "left" => .Some(.Left)
+        "right" => .Some(.Right)
+        "center" => .Some(.Center)
+        "both" => .Some(.Both)
+        "start" => .Some(.Start)
+        "end" => .Some(.End)
+        "justify" => .Some(.Justify)
+        "-webkit-left" | "-moz-left" => .Some(.BoxLeft)
+        "-webkit-center" | "-moz-center" => .Some(.BoxCenter)
+        "-webkit-right" | "-moz-right" => .Some(.BoxRight)
+        "top" => .Some(.Top)
+        "middle" => .Some(.Middle)
+        "bottom" => .Some(.Bottom)
+        "baseline" => .Some(.Baseline)
+        "sub" => .Some(.Sub)
+        "super" => .Some(.Super)
+        "text-top" => .Some(.TextTop)
+        "text-bottom" => .Some(.TextBottom)
+        "block" | "flow-root" | "grid" => .Some(.Block)
+        "inline" | "contents" => .Some(.Inline)
+        "inline-block" | "inline-grid" => .Some(.InlineBlock)
+        "list-item" => .Some(.ListItem)
+        "flex" | "-webkit-flex" | "-webkit-box" => .Some(.Flex)
+        "inline-flex" | "-webkit-inline-flex" => .Some(.InlineFlex)
+        "table" => .Some(.Table)
+        "inline-table" => .Some(.InlineTable)
+        "table-caption" => .Some(.Caption)
+        "table-column-group" => .Some(.ColumnGroup)
+        "table-column" => .Some(.Column)
+        "table-header-group" => .Some(.HeadGroup)
+        "table-row-group" => .Some(.RowGroup)
+        "table-footer-group" => .Some(.FootGroup)
+        "table-row" => .Some(.Row)
+        "table-cell" => .Some(.Cell)
+        "bolder" => .Some(.Bolder)
+        "lighter" => .Some(.Lighter)
+        "italic" | "oblique" => .Some(.Italic)
+        "uppercase" => .Some(.Upper)
+        "lowercase" => .Some(.Lower)
+        "capitalize" => .Some(.Title)
+        "nowrap" => .Some(.NoWrap)
+        "pre" => .Some(.Pre)
+        "pre-wrap" | "break-spaces" => .Some(.PreWrap)
+        "pre-line" => .Some(.PreLine)
+        "break-word" => .Some(.BreakWord)
+        "break-all" => .Some(.BreakAll)
+        "keep-all" => .Some(.KeepAll)
+        "anywhere" => .Some(.Anywhere)
+        "smaller" => .Some(.Smaller)
+        "larger" => .Some(.Larger)
+        "ltr" => .Some(.Ltr)
+        "rtl" => .Some(.Rtl)
+        "ellipsis" => .Some(.Dots)
+        "collapse" => .Some(.Collapse)
+        "separate" => .Some(.Separate)
+        "fixed" => .Some(.Fixed)
+        "border-box" => .Some(.BorderBox)
+        "content-box" => .Some(.ContentBox)
+        "hidden" | "clip" => .Some(.Hidden)
+        "visible" => .Some(.Visible)
+        "scroll" => .Some(.Hidden)
+        "solid" => .Some(.Solid)
+        "dashed" => .Some(.Dashed)
+        "dotted" => .Some(.Dotted)
+        "double" => .Some(.Double)
+        "groove" => .Some(.Groove)
+        "ridge" => .Some(.Ridge)
+        "inset" => .Some(.Inset)
+        "outset" => .Some(.Outset)
+        "fill" => .Some(.Fill)
+        "contain" => .Some(.Contain)
+        "cover" => .Some(.Cover)
+        "scale-down" => .Some(.ScaleDown)
+        "repeat" | "round" | "space" => .Some(.Repeat)
+        "repeat-x" => .Some(.RepeatX)
+        "repeat-y" => .Some(.RepeatY)
+        "no-repeat" => .Some(.NoRepeat)
+        "disc" => .Some(.Disc)
+        "circle" => .Some(.Circle)
+        "square" => .Some(.Square)
+        "decimal" => .Some(.Decimal)
+        "lower-alpha" | "lower-latin" => .Some(.LowerAlpha)
+        "upper-alpha" | "upper-latin" => .Some(.UpperAlpha)
+        "lower-roman" => .Some(.LowerRoman)
+        "upper-roman" => .Some(.UpperRoman)
+        "inside" => .Some(.Inside)
+        "outside" => .Some(.Outside)
+        "currentcolor" => .Some(.Current)
+        "-page-link" => .Some(.LinkInk)
+        _ => .None
+    }
+}
+
+/// Whether `w` means something to `p`: what keeps nonsense out of the cascade.
+priv fn css_takes(p: Prop, w: Word) -> bool {
+    match p {
+        .Display => w is .None | .Block | .Inline | .InlineBlock | .ListItem | .Flex | .InlineFlex | .Table | .InlineTable | .Caption
+            | .ColumnGroup | .Column | .HeadGroup | .RowGroup | .FootGroup | .Row | .Cell
+        .Float => w is .None | .Left | .Right
+        .Clear => w is .None | .Left | .Right | .Both
+        .TextAlign => w is .Left | .Right | .Center | .Start | .End | .Justify | .BoxLeft | .BoxCenter | .BoxRight
+        .VerticalAlign => w is .Top | .Middle | .Bottom | .Baseline | .Sub | .Super | .TextTop | .TextBottom
+        .FontWeight => w is .Normal | .Bolder | .Lighter
+        .FontStyle => w is .Normal | .Italic
+        .FontSize => w is .Smaller | .Larger
+        .LineHeight | .LetterSpacing | .WordSpacing | .ColumnGap => w is .Normal
+        .TextTransform => w is .None | .Upper | .Lower | .Title
+        .WhiteSpace => w is .Normal | .NoWrap | .Pre | .PreWrap | .PreLine
+        .WordBreak => w is .Normal | .BreakAll | .KeepAll | .BreakWord
+        .OverflowWrap => w is .Normal | .BreakWord | .Anywhere
+        .Direction => w is .Ltr | .Rtl
+        .ListStyleType => w is .None | .Disc | .Circle | .Square | .Decimal | .LowerAlpha | .UpperAlpha | .LowerRoman | .UpperRoman
+        .ListStylePosition => w is .Inside | .Outside
+        .BorderCollapse => w is .Collapse | .Separate
+        .BoxSizing => w is .BorderBox | .ContentBox
+        .Overflow => w is .Visible | .Hidden | .Auto
+        .Visibility => w is .Visible | .Hidden | .Collapse
+        .TextOverflow => w is .Dots | .Hidden
+        .TableLayout => w is .Auto | .Fixed
+        .ObjectFit => w is .Fill | .Contain | .Cover | .None | .ScaleDown
+        .Width | .Height | .MinWidth | .MinHeight | .MarginTop | .MarginRight | .MarginBottom | .MarginLeft | .ColumnCount => w is .Auto
+        .MaxWidth | .MaxHeight => w is .None
+        .BorderTopStyle | .BorderRightStyle | .BorderBottomStyle | .BorderLeftStyle => css_pen(w)
+        .BackgroundImage => w is .None
+        .BackgroundWidth | .BackgroundHeight => w is .Auto | .Cover | .Contain
+        .BackgroundRepeat => w is .Repeat | .RepeatX | .RepeatY | .NoRepeat
+        .Color | .BackgroundColor | .BorderTopColor | .BorderRightColor | .BorderBottomColor | .BorderLeftColor => w is .Current | .LinkInk
+        _ => false
+    }
+}
+
+priv fn css_pen(w: Word) -> bool {
+    w is .None | .Hidden | .Solid | .Dashed | .Dotted | .Double | .Groove | .Ridge | .Inset | .Outset
+}
+
+/// Whether the property hands itself to children, which is what `unset` turns on.
+pub fn Prop.inherits(p: Prop) -> bool {
+    match p {
+        .FontSize | .FontFamily | .FontWeight | .FontStyle | .FontStretch | .LineHeight | .Color | .LetterSpacing | .WordSpacing | .TextAlign
+        | .TextIndent | .TextTransform | .WhiteSpace | .WordBreak | .OverflowWrap | .Direction | .ListStyleType
+        | .ListStylePosition | .BorderCollapse | .SpacingX | .SpacingY => true
+        _ => false
+    }
+}
+
+// ---- Declarations ----
+
+const CSS_MARGIN: [Prop; 4] = [Prop.MarginTop, Prop.MarginRight, Prop.MarginBottom, Prop.MarginLeft]
+const CSS_PADDING: [Prop; 4] = [Prop.PaddingTop, Prop.PaddingRight, Prop.PaddingBottom, Prop.PaddingLeft]
+const CSS_PEN_W: [Prop; 4] = [Prop.BorderTopWidth, Prop.BorderRightWidth, Prop.BorderBottomWidth, Prop.BorderLeftWidth]
+const CSS_PEN_S: [Prop; 4] = [Prop.BorderTopStyle, Prop.BorderRightStyle, Prop.BorderBottomStyle, Prop.BorderLeftStyle]
+const CSS_PEN_C: [Prop; 4] = [Prop.BorderTopColor, Prop.BorderRightColor, Prop.BorderBottomColor, Prop.BorderLeftColor]
+const CSS_RADIUS: [Prop; 4] = [Prop.RadiusTopLeft, Prop.RadiusTopRight, Prop.RadiusBottomRight, Prop.RadiusBottomLeft]
+
+/// One value of one longhand. Nothing is said when it is not one of the property's.
+priv fn css_one(mut r: Rules, p: Prop, v: str, important: bool) -> bool {
+    let value: Option<Value> = match v {
+        "inherit" => .Some(Value.Inherit)
+        "initial" => .Some(Value.Initial)
+        "unset" => .Some(if p.inherits() { Value.Inherit } else { Value.Initial })
+        "revert" | "revert-layer" => .Some(Value.Revert)
+        _ => css_value(mut r, p, v)
+    }
+    let .Some(x) = value else { return false }
+    r.say(p, important, x)
+    true
+}
+
+priv fn css_value(mut r: Rules, p: Prop, v: str) -> Option<Value> {
+    if css_word(v) is .Some(w) {
+        if css_takes(p, w) { return .Some(Value.Word { w }) }
+    }
+    match p {
+        .Color | .BackgroundColor | .BorderTopColor | .BorderRightColor | .BorderBottomColor | .BorderLeftColor => {
+            let .Some(c) = colour(v) else { return .None }
+            .Some(Value.Color { c })
+        }
+        .FontWeight => {
+            if v == "bold" { return .Some(Value.Number { n: 700.0 }) }
+            let (n, e) = css_number(v, 0)
+            if e == v.len() && n >= 1.0 && n <= 1000.0 { .Some(Value.Number { n }) } else { .None }
+        }
+        .FontStretch => {
+            // How wide in hundredths.
+            let n: f32 = match v {
+                "normal" => 100.0
+                "ultra-condensed" => 50.0
+                "extra-condensed" => 62.5
+                "condensed" => 75.0
+                "semi-condensed" => 87.5
+                "semi-expanded" => 112.5
+                "expanded" => 125.0
+                "extra-expanded" => 150.0
+                "ultra-expanded" => 200.0
+                _ => {
+                    let (x, e) = css_number(v, 0)
+                    if e == 0 || x < 0.0 || v[e..v.len()] != "%" { return .None }
+                    x
+                }
+            }
+            .Some(Value.Number { n })
+        }
+        .FontSize => {
+            // The keywords go by number: how large they are waits for the font (cascade.blood).
+            let n: f32 = match v {
+                "xx-small" => 0.0
+                "x-small" => 1.0
+                "small" => 2.0
+                "medium" => 3.0
+                "large" => 4.0
+                "x-large" => 5.0
+                "xx-large" => 6.0
+                "xxx-large" => 7.0
+                _ => return css_size(mut r, v, false)
+            }
+            .Some(Value.Number { n })
+        }
+        .LineHeight => {
+            let (n, e) = css_number(v, 0)
+            if e > 0 && e == v.len() && n >= 0.0 { return .Some(Value.Number { n }) }
+            if v.ends_with(")") && css_math(v) is .Some(x) { if !x.len && x.free() { return .Some(Value.Number { n: greater(0.0, x.n) }) } }
+            css_size(mut r, v, false)
+        }
+        .Opacity => {
+            let (n, e) = css_number(v, 0)
+            if e == 0 { return .None }
+            let part = e + 1 == v.len() && v.byte(e) == '%'
+            if e < v.len() && !part { return .None }
+            .Some(Value.Number { n: between(0.0, if part { n / 100.0 } else { n }, 1.0) })
+        }
+        .ColumnCount => {
+            let (n, e) = css_number(v, 0)
+            if e > 0 && e == v.len() && n >= 1.0 && n == std.f32.floor(n) { .Some(Value.Number { n }) } else { .None }
+        }
+        .MarginTop | .MarginRight | .MarginBottom | .MarginLeft | .LetterSpacing | .WordSpacing | .TextIndent | .VerticalAlign
+        | .BackgroundX | .BackgroundY | .ObjectX | .ObjectY => css_size(mut r, v, true)
+        .Width | .Height | .MinWidth | .MaxWidth | .MinHeight | .MaxHeight | .PaddingTop | .PaddingRight | .PaddingBottom | .PaddingLeft
+        | .SpacingX | .SpacingY | .ColumnGap | .RadiusTopLeft | .RadiusTopRight | .RadiusBottomRight | .RadiusBottomLeft
+        | .BackgroundWidth | .BackgroundHeight => css_size(mut r, v, false)
+        .BorderTopWidth | .BorderRightWidth | .BorderBottomWidth | .BorderLeftWidth => {
+            let px: f32 = match v {
+                "thin" => 1.0
+                "medium" => 3.0
+                "thick" => 5.0
+                _ => return if v.contains("%") { .None } else { css_size(mut r, v, false) }
+            }
+            .Some(Value.Size { at: r.add_dim(Dim { px }) })
+        }
+        _ => .None
+    }
+}
+
+/// One to four values for the four sides, by the usual rule for the missing ones. Refused whole when
+/// one of them is not understood.
+priv fn css_four(mut r: Rules, props: [Prop; 4], v: str, important: bool) {
+    let at: [u64; 4] = [0; 4]
+    let end: [u64; 4] = [0; 4]
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < v.len() {
+        if n == 4 { return }
+        let e = css_seek(v, i, v.len(), ' ')
+        at[n] = i
+        end[n] = e
+        n += 1
+        i = css_space(v, e)
+    }
+    if n == 0 { return }
+    let mark = r.decls.len()
+    for k in 0..4u64 {
+        let from: u64 = if k < n { k } else if k == 3 && n > 1 { 1 } else if k == 2 { 0 } else { 0 }
+        if !css_one(mut r, props[k], v[at[from]..end[from]], important) {
+            r.decls.truncate(mark)
+            return
+        }
+    }
+}
+
+/// `border`, `border-top`...: a width, a style and a colour in any order; what is missing is reset.
+priv fn css_edge(mut r: Rules, sides: Slice, v: str, important: bool) {
+    let width: Value = Value.Initial
+    let style: Value = Value.Word { w: .None }
+    let ink: Value = Value.Word { w: .Current }
+    if v == "inherit" {
+        width = Value.Inherit
+        style = Value.Inherit
+        ink = Value.Inherit
+    } else if v != "initial" && v != "unset" {
+        let i: u64 = 0
+        let said = [false; 3]
+        while i < v.len() {
+            let e = css_seek(v, i, v.len(), ' ')
+            let part = v[i..e]
+            i = css_space(v, e)
+            let k: u64 = 0
+            if css_word(part) is .Some(w) && css_pen(w) { style = Value.Word { w } }
+            else if css_value(mut r, .BorderTopWidth, part) is .Some(x) {
+                width = x
+                k = 1
+            } else if css_value(mut r, .BorderTopColor, part) is .Some(x) {
+                ink = x
+                k = 2
+            } else { return }
+            // Each once.
+            if said[k] { return }
+            said[k] = true
+        }
+    }
+    for k in sides.at.to_u64()..(sides.at + sides.n).to_u64() {
+        r.say(CSS_PEN_W[k], important, width)
+        r.say(CSS_PEN_S[k], important, style)
+        r.say(CSS_PEN_C[k], important, ink)
+    }
+}
+
+/// A font stack, by its place in `Rules.stacks`.
+pub fn Rules.add_stack(mut r: Rules, v: str) -> u32 {
+    for i in 0..r.stacks.len() { if r.stacks[i] == v { return i.to_u32() } }
+    if r.stacks.len() >= 4096 { return 0 }
+    r.stacks.push(v.clone())
+    (r.stacks.len() - 1).to_u32()
+}
+
+/// `font: [style] [variant] [weight] [stretch] size[/line-height] family`.
+priv fn css_font(mut r: Rules, v: str, raw: str, important: bool) {
+    if v == "inherit" || v == "initial" || v == "unset" {
+        for p in [Prop.FontStyle, Prop.FontWeight, Prop.FontStretch, Prop.FontSize, Prop.LineHeight, Prop.FontFamily] { let _ = css_one(mut r, p, v, important) }
+        return
+    }
+    let mark = r.decls.len()
+    r.say(.FontStyle, important, Value.Word { w: .Normal })
+    r.say(.FontWeight, important, Value.Word { w: .Normal })
+    r.say(.FontStretch, important, Value.Number { n: 100.0 })
+    let i: u64 = 0
+    while i < v.len() {
+        let e = css_seek(v, i, v.len(), ' ')
+        let slash = css_seek(v, i, e, '/')
+        let part = v[i..slash]
+        if part == "italic" || part == "oblique" { let _ = css_one(mut r, .FontStyle, part, important) }
+        else if part == "normal" || part == "small-caps" { () }
+        else if part.ends_with("condensed") || part.ends_with("expanded") { let _ = css_one(mut r, .FontStretch, part, important) }
+        else if css_value(mut r, .FontSize, part) is .Some(x) && !(css_number(part, 0).1 == part.len() && part != "0") {
+            r.say(.FontSize, important, x)
+            let rest = css_space(v, e)
+            // "/ 1.5", with or without spaces round the slash.
+            let at = if slash < e { slash } else { rest }
+            if at < v.len() && v.byte(at) == '/' {
+                let line = css_space(v, at + 1)
+                let stop = css_seek(v, line, v.len(), ' ')
+                if !css_one(mut r, .LineHeight, v[line..stop], important) {
+                    r.decls.truncate(mark)
+                    return
+                }
+                rest = css_space(v, stop)
+            } else { r.say(.LineHeight, important, Value.Word { w: .Normal }) }
+            if rest < v.len() && is_stack(raw[rest..raw.len()]) {
+                let family = raw[rest..raw.len()].clone()
+                let at = r.add_stack(family)
+                r.say(.FontFamily, important, Value.Stack { at })
+                return
+            }
+            break
+        }
+        else if !css_one(mut r, .FontWeight, part, important) { break }
+        i = css_space(v, e)
+    }
+    // A font without a size and a family is no font.
+    r.decls.truncate(mark)
+}
+
+/// The address in `url(...)`, as written.
+priv fn css_url(raw: str) -> view str {
+    let a = css_space(raw, 4)
+    let b = raw.len()
+    if b > a && raw.byte(b - 1) == ')' { b -= 1 }
+    while b > a && paper.is_space(raw.byte(b - 1)) { b -= 1 }
+    if b > a + 1 && (raw.byte(a) == '"' || raw.byte(a) == 39) && raw.byte(b - 1) == raw.byte(a) {
+        a += 1
+        b -= 1
+    }
+    raw[a..b]
+}
+
+/// The angle a gradient's direction means, `None` when `s` is none. The `old` spelling, `-webkit-linear-gradient`, names
+/// the side it starts from and counts from the right against the clock; without the prefix a bare side means nothing.
+priv fn css_direction(s: str, old: bool) -> Option<f32> {
+    let (a, k) = css_number(s, 0)
+    if k > 0 { return if s[k..s.len()] == "deg" { .Some(if old { 90.0 - a } else { a }) } else { .None } }
+    if old {
+        return match s {
+            "bottom" => .Some(0.0)
+            "left" => .Some(90.0)
+            "top" => .Some(180.0)
+            "right" => .Some(270.0)
+            "bottom left" | "left bottom" => .Some(45.0)
+            "top left" | "left top" => .Some(135.0)
+            "top right" | "right top" => .Some(225.0)
+            "bottom right" | "right bottom" => .Some(315.0)
+            _ => .None
+        }
+    }
+    match s {
+        "to top" => .Some(0.0)
+        "to right" => .Some(90.0)
+        "to bottom" => .Some(180.0)
+        "to left" => .Some(270.0)
+        "to top right" | "to right top" => .Some(45.0)
+        "to bottom right" | "to right bottom" => .Some(135.0)
+        "to bottom left" | "to left bottom" => .Some(225.0)
+        "to top left" | "to left top" => .Some(315.0)
+        _ => .None
+    }
+}
+
+/// `linear-gradient(...)` and `radial-gradient(...)`: its direction and its stops.
+priv fn css_gradient(mut r: Rules, v: str) -> Option<Value> {
+    let open = std.bytes.find_byte(v, 0, v.len(), '(')
+    let old = v.starts_with("-webkit-")
+    let radial = match v[0..open] {
+        "linear-gradient" | "-webkit-linear-gradient" => false
+        "radial-gradient" => true
+        _ => return .None
+    }
+    let g = Ground { radial }
+    let first = r.stops.len()
+    // The end of the text closes what is still open.
+    let stop = if v.ends_with(")") { v.len() - 1 } else { v.len() }
+    let i = css_space(v, open + 1)
+    let n: u64 = 0
+    while i < stop {
+        let e = css_seek(v, i, stop, ',')
+        let inside = v[i..e]
+        let part = inside.trim()
+        i = css_space(v, e + 1)
+        n += 1
+        if n == 1 && !radial && css_direction(part, old) is .Some(turned) {
+            g.angle = turned
+            continue
+        }
+        let k = css_seek(part, 0, part.len(), ' ')
+        if colour(part[0..k]) is .Some(ink) {
+            // Up to two places; without one the stop is shared out between its neighbours.
+            let stops: u64 = 0
+            let q = css_space(part, k)
+            while q < part.len() {
+                let m = css_seek(part, q, part.len(), ' ')
+                let place = length(part[q..m])
+                if stops == 2 || place is .None {
+                    r.stops.truncate(first)
+                    return .None
+                }
+                if place is .Some(d) { r.stops.push(Stop { at: greater(0.0, d.pct / 100.0), px: d.px + (d.em + d.rem) * 16.0, ink }) }
+                stops += 1
+                q = css_space(part, m)
+            }
+            if stops == 0 { r.stops.push(Stop { ink }) }
+        } else if !(radial && n == 1) {
+            r.stops.truncate(first)
+            return .None
+        }
+    }
+    g.stops = Slice { at: first.to_u32(), n: (r.stops.len() - first).to_u32() }
+    if g.stops.n < 2 { return .None }
+    r.grounds.push(g)
+    .Some(Value.Ground { at: (r.grounds.len() - 1).to_u32() })
+}
+
+/// A background picture: `url()` or a gradient.
+priv fn css_ground(mut r: Rules, v: str, raw: str) -> Option<Value> {
+    if v.starts_with("url(") {
+        let url = css_url(raw)
+        if url.len() == 0 { return .Some(Value.Word { w: .None }) }
+        let at = r.text.len().to_u32()
+        r.text.push(url)
+        r.grounds.push(Ground { url: Span { at, len: url.len().to_u32() } })
+        return .Some(Value.Ground { at: (r.grounds.len() - 1).to_u32() })
+    }
+    if v.contains("gradient(") { css_gradient(mut r, v) } else { .None }
+}
+
+/// A place along one side in a `background-position`.
+priv fn css_place(mut r: Rules, v: str) -> Option<Value> {
+    let pct: f32 = match v {
+        "left" | "top" => 0.0
+        "center" => 50.0
+        "right" | "bottom" => 100.0
+        _ => return css_size(mut r, v, true)
+    }
+    .Some(Value.Size { at: r.add_dim(Dim { pct }) })
+}
+
+/// One or two places, said of `across` and `down`: `top` and `bottom` go down, `left` and `right` across, whichever comes
+/// first.
+priv fn css_position(mut r: Rules, across: Prop, down: Prop, v: str, important: bool) {
+    if v == "inherit" || v == "initial" || v == "unset" || v == "revert" {
+        let _ = css_one(mut r, across, v, important)
+        let _ = css_one(mut r, down, v, important)
+        return
+    }
+    let e = css_seek(v, 0, v.len(), ' ')
+    let a = v[0..e].clone()
+    let rest = css_space(v, e)
+    let b = if rest < v.len() { v[rest..css_seek(v, rest, v.len(), ' ')].clone() } else { "center" }
+    let turned = a == "top" || a == "bottom"
+    if turned || b == "left" || b == "right" {
+        // Only words may come in this order.
+        if !(turned || a == "center") || !(b == "left" || b == "right" || b == "center") { return }
+        let c = a.clone()
+        a = b.clone()
+        b = c
+    }
+    let .Some(x) = css_place(mut r, a) else { return }
+    let .Some(y) = css_place(mut r, b) else { return }
+    r.say(across, important, x)
+    r.say(down, important, y)
+}
+
+priv fn css_extent(mut r: Rules, v: str, important: bool) {
+    let e = css_seek(v, 0, v.len(), ' ')
+    let rest = css_space(v, e)
+    if css_one(mut r, .BackgroundWidth, v[0..e], important) {
+        if rest < v.len() { let _ = css_one(mut r, .BackgroundHeight, v[rest..v.len()], important) }
+        else { let _ = css_one(mut r, .BackgroundHeight, "auto", important) }
+    }
+}
+
+/// Whether nothing under this picture shows through it, as far as its address or its stops tell.
+priv fn css_covers(r: Rules, v: Value) -> bool {
+    let .Ground { at } = v else { return false }
+    let g = r.grounds[at.to_u64()]
+    for i in g.stops.at.to_u64()..(g.stops.at + g.stops.n).to_u64() { if alpha(r.stops[i].ink) != 255 { return false } }
+    true
+}
+
+/// `background-image`: one layer of it, chosen as `background` does.
+priv fn css_pictures(mut r: Rules, v: str, raw: str) -> Option<Value> {
+    let out: Option<Value> = .None
+    let i: u64 = 0
+    while i < v.len() {
+        let e = css_seek(v, i, v.len(), ',')
+        let a = css_space(v, i)
+        let b = e
+        while b > a && paper.is_space(v.byte(b - 1)) { b -= 1 }
+        if a >= b { return .None }
+        let layer = css_ground(mut r, v[a..b], raw[a..b])
+        if layer is .Some(x) {
+            if css_covers(r, x) { return layer }
+            if out is .None { out = layer }
+        } else if v[a..b] != "none" { return .None }
+        i = e + 1
+    }
+    out
+}
+
+/// `background`: the last colour, and of several layers the first that nothing shows through, for a page keeps one:
+/// under a shade there is usually a photograph. When all are see-through, the first.
+priv fn css_background(mut r: Rules, v: str, raw: str, important: bool) {
+    if v == "inherit" || v == "initial" || v == "unset" || v == "revert" {
+        let _ = css_one(mut r, .BackgroundColor, v, important)
+        let _ = css_one(mut r, .BackgroundImage, v, important)
+        return
+    }
+    let ink: Value = Value.Color { c: 0 }
+    let image: Value = Value.Word { w: .None }
+    let place = ""
+    let extent = ""
+    let repeat = "repeat"
+    let i: u64 = 0
+    let first = true
+    while i < v.len() {
+        let layer = css_seek(v, i, v.len(), ',')
+        let sized = false
+        let own_image: Value = Value.Word { w: .None }
+        let own_place = ""
+        let own_extent = ""
+        let own_repeat = "repeat"
+        while i < layer {
+            i = css_space(v, i)
+            if i >= layer { break }
+            if v.byte(i) == '/' {
+                sized = true
+                i += 1
+                continue
+            }
+            let e = css_seek(v, i, layer, ' ')
+            if !v[i..e].contains("(") { e = css_seek(v, i, e, '/') }
+            let part = v[i..e]
+            if css_ground(mut r, part, raw[i..e]) is .Some(x) { own_image = x }
+            else if css_value(mut r, .BackgroundColor, part) is .Some(x) { ink = x }
+            else if css_value(mut r, .BackgroundRepeat, part) is .Some(_) { own_repeat = part.clone() }
+            else if part == "none" || part == "scroll" || part == "fixed" || part == "local" || part.ends_with("-box") { () }
+            else if sized && own_extent.len() < 64 { own_extent = if own_extent.len() > 0 { "$own_extent $part" } else { part.clone() } }
+            else if own_place.len() < 64 && css_place(mut r, part) is .Some(_) { own_place = if own_place.len() > 0 { "$own_place $part" } else { part.clone() } }
+            else { return }
+            i = e
+        }
+        if first || (!css_covers(r, image) && css_covers(r, own_image)) {
+            image = own_image
+            place = own_place
+            extent = own_extent
+            repeat = own_repeat
+        }
+        first = false
+        i = layer + 1
+    }
+    r.say(.BackgroundColor, important, ink)
+    r.say(.BackgroundImage, important, image)
+    css_position(mut r, .BackgroundX, .BackgroundY, if place.len() > 0 { place } else { "0 0" }, important)
+    css_extent(mut r, if extent.len() > 0 { extent } else { "auto" }, important)
+    let _ = css_one(mut r, .BackgroundRepeat, repeat, important)
+}
+
+/// The bit of `Value.Lines` that says only the colour is meant (`text-decoration-color`).
+pub const LINES_INK: u8 = 128
+
+priv fn css_decoration(mut r: Rules, v: str, important: bool) {
+    if v == "inherit" || v == "initial" || v == "unset" || v == "revert" {
+        let _ = css_one(mut r, .TextDecoration, v, important)
+        return
+    }
+    let bits: u8 = 0
+    let ink: u32 = 0
+    let i: u64 = 0
+    while i < v.len() {
+        let e = css_seek(v, i, v.len(), ' ')
+        let part = v[i..e]
+        match part {
+            "underline" => bits |= DECO_UNDER
+            "line-through" => bits |= DECO_STRIKE
+            "overline" => bits |= DECO_OVER
+            "none" | "blink" | "solid" | "double" | "dotted" | "dashed" | "wavy" | "auto" | "from-font" | "currentcolor" => ()
+            _ => if colour(part) is .Some(c) { ink = c } else if length(part) is .None { return }
+        }
+        i = css_space(v, e)
+    }
+    r.say(.TextDecoration, important, Value.Lines { bits, ink })
+}
+
+/// `border-top-left-radius`...: one length, or one across and one down.
+priv fn css_corner(mut r: Rules, p: Prop, v: str, important: bool) {
+    let e = css_seek(v, 0, v.len(), ' ')
+    let mark = r.decls.len()
+    if css_one(mut r, p, v[0..e], important) && css_space(v, e) < v.len() && css_one(mut r, p, v[css_space(v, e)..v.len()], important) { css_flatter(mut r, mark, 1) }
+}
+
+/// `border-radius`: one to four lengths, and after a slash as many for how far down they reach.
+priv fn css_corners(mut r: Rules, v: str, important: bool) {
+    let e = css_seek(v, 0, v.len(), '/')
+    let mark = r.decls.len()
+    css_four(mut r, CSS_RADIUS, v[0..e].trim(), important)
+    if e >= v.len() || r.decls.len() != mark + 4 { return }
+    css_four(mut r, CSS_RADIUS, v[e + 1..v.len()].trim(), important)
+    if r.decls.len() == mark + 8 { css_flatter(mut r, mark, 4) } else { r.decls.truncate(mark) }
+}
+
+/// Of `n` corners said across from `mark` on and then down, keeps the shorter reach of each: ours are round, and one that is takes
+/// nothing off a box that its sender did not.
+priv fn css_flatter(mut r: Rules, mark: u64, n: u64) {
+    for k in mark..mark + n {
+        let .Size { at: a } = r.decls[k].value else { continue }
+        let .Size { at: b } = r.decls[k + n].value else { continue }
+        let x = r.dims[a.to_u64()]
+        let y = r.dims[b.to_u64()]
+        // Shares are of the width across and of the height down: said against a length, the length is the shorter as a rule.
+        let down = if (x.pct != 0.0) == (y.pct != 0.0) { y.pct < x.pct || y.px + (y.em + y.rem) * 16.0 < x.px + (x.em + x.rem) * 16.0 } else { x.pct != 0.0 }
+        if down { r.decls[k] = r.decls[k + n] }
+    }
+    r.decls.truncate(mark + n)
+}
+
+/// One declaration: `key` and `v` in lower case, `raw` the value as written.
+priv fn css_declare(mut r: Rules, key: str, v: str, raw: str, important: bool, own: bool) {
+    let all = Slice { at: 0, n: 4 }
+    if !own && (key.starts_with("margin") || key == "text-indent") && v.contains("-") && !v.contains("-content") { return }
+    let one: Prop = match key {
+        "color" => .Color
+        "font-size" => .FontSize
+        "font-weight" => .FontWeight
+        "font-style" => .FontStyle
+        "font-stretch" => .FontStretch
+        "line-height" => .LineHeight
+        "letter-spacing" => .LetterSpacing
+        "word-spacing" => .WordSpacing
+        "text-align" => .TextAlign
+        "text-indent" => .TextIndent
+        "text-transform" => .TextTransform
+        "word-break" => .WordBreak
+        "word-wrap" => .OverflowWrap
+        "direction" => .Direction
+        "list-style-type" => .ListStyleType
+        "list-style-position" => .ListStylePosition
+        "border-collapse" => .BorderCollapse
+        "display" => .Display
+        "float" => .Float
+        "clear" => .Clear
+        "box-sizing" => .BoxSizing
+        "text-overflow" => .TextOverflow
+        "table-layout" => .TableLayout
+        "object-fit" => .ObjectFit
+        "opacity" => .Opacity
+        "visibility" => .Visibility
+        "column-count" => .ColumnCount
+        "column-gap" => .ColumnGap
+        "width" => .Width
+        "height" => .Height
+        "min-width" => .MinWidth
+        "max-width" => .MaxWidth
+        "min-height" => .MinHeight
+        "max-height" => .MaxHeight
+        "margin-top" => .MarginTop
+        "margin-right" => .MarginRight
+        "margin-bottom" => .MarginBottom
+        "margin-left" => .MarginLeft
+        "padding-top" => .PaddingTop
+        "padding-right" => .PaddingRight
+        "padding-bottom" => .PaddingBottom
+        "padding-left" => .PaddingLeft
+        "border-top-width" => .BorderTopWidth
+        "border-right-width" => .BorderRightWidth
+        "border-bottom-width" => .BorderBottomWidth
+        "border-left-width" => .BorderLeftWidth
+        "border-top-style" => .BorderTopStyle
+        "border-right-style" => .BorderRightStyle
+        "border-bottom-style" => .BorderBottomStyle
+        "border-left-style" => .BorderLeftStyle
+        "border-top-color" => .BorderTopColor
+        "border-right-color" => .BorderRightColor
+        "border-bottom-color" => .BorderBottomColor
+        "border-left-color" => .BorderLeftColor
+        "background-color" => .BackgroundColor
+        "overflow" | "overflow-x" | "overflow-y" => .Overflow
+        "white-space" => {
+            // Gmail turns `pre` into `pre-wrap`; only the browser's own sheet keeps it.
+            let _ = css_one(mut r, .WhiteSpace, if v == "pre" && !own { "pre-wrap" } else { v }, important)
+            return
+        }
+        "font-family" => {
+            if v == "inherit" || v == "initial" || v == "unset" { let _ = css_one(mut r, .FontFamily, v, important) }
+            else if is_stack(raw) {
+                let at = r.add_stack(raw)
+                r.say(.FontFamily, important, Value.Stack { at })
+            }
+            return
+        }
+        "vertical-align" => {
+            if v == "-webkit-baseline-middle" { r.say(.VerticalAlign, important, Value.Word { w: .Center }) } else { let _ = css_one(mut r, .VerticalAlign, v, important) }
+            return
+        }
+        "font" => return css_font(mut r, v, raw, important)
+        "margin" => return css_four(mut r, CSS_MARGIN, v, important)
+        "padding" => return css_four(mut r, CSS_PADDING, v, important)
+        "border-width" => return css_four(mut r, CSS_PEN_W, v, important)
+        "border-style" => return css_four(mut r, CSS_PEN_S, v, important)
+        "border-color" => return css_four(mut r, CSS_PEN_C, v, important)
+        // Of a corner's two radii the first.
+        "border-top-left-radius" => return css_corner(mut r, .RadiusTopLeft, v, important)
+        "border-top-right-radius" => return css_corner(mut r, .RadiusTopRight, v, important)
+        "border-bottom-right-radius" => return css_corner(mut r, .RadiusBottomRight, v, important)
+        "border-bottom-left-radius" => return css_corner(mut r, .RadiusBottomLeft, v, important)
+        "border-radius" => return css_corners(mut r, v, important)
+        "border" => return css_edge(mut r, all, v, important)
+        "border-top" => return css_edge(mut r, Slice { at: 0, n: 1 }, v, important)
+        "border-right" => return css_edge(mut r, Slice { at: 1, n: 1 }, v, important)
+        "border-bottom" => return css_edge(mut r, Slice { at: 2, n: 1 }, v, important)
+        "border-left" => return css_edge(mut r, Slice { at: 3, n: 1 }, v, important)
+        "border-spacing" => {
+            if v.contains("%") { return }
+            let e = css_seek(v, 0, v.len(), ' ')
+            let rest = css_space(v, e)
+            if css_one(mut r, .SpacingX, v[0..e], important) { let _ = css_one(mut r, .SpacingY, if rest < v.len() { v[rest..v.len()] } else { v[0..e] }, important) }
+            return
+        }
+        "columns" => {
+            // A number and a width in either order; the width is not looked at.
+            let e = css_seek(v, 0, v.len(), ' ')
+            let rest = css_space(v, e)
+            let (_, end) = css_number(v, 0)
+            let _ = css_one(mut r, .ColumnCount, if end != e && rest < v.len() { v[rest..v.len()] } else { v[0..e] }, important)
+            return
+        }
+        "text-decoration" | "text-decoration-line" => return css_decoration(mut r, v, important)
+        "text-decoration-color" => {
+            let ink = colour(v) ?? 0
+            if ink != 0 || v == "currentcolor" || v == "initial" || v == "unset" { r.say(.TextDecoration, important, Value.Lines { bits: LINES_INK, ink }) }
+            return
+        }
+        "list-style" => {
+            // What is not said is as if nothing ever had been.
+            let kind = "disc"
+            let stand = "outside"
+            if v == "inherit" || v == "initial" || v == "unset" || v == "revert" {
+                kind = v.clone()
+                stand = v.clone()
+            } else {
+                let i: u64 = 0
+                while i < v.len() {
+                    let e = css_seek(v, i, v.len(), ' ')
+                    if v[i..e] == "inside" || v[i..e] == "outside" { stand = v[i..e].clone() } else if !v[i..e].contains("(") { kind = v[i..e].clone() }
+                    i = css_space(v, e)
+                }
+            }
+            if css_one(mut r, .ListStyleType, kind, important) { let _ = css_one(mut r, .ListStylePosition, stand, important) }
+            return
+        }
+        "background" => return css_background(mut r, v, raw, important)
+        "background-image" => {
+            if css_pictures(mut r, v, raw) is .Some(x) { r.say(.BackgroundImage, important, x) } else { let _ = css_one(mut r, .BackgroundImage, v, important) }
+            return
+        }
+        "background-position" => return css_position(mut r, .BackgroundX, .BackgroundY, css_first(v), important)
+        "object-position" => return css_position(mut r, .ObjectX, .ObjectY, v, important)
+        "background-size" => return css_extent(mut r, css_first(v), important)
+        "background-repeat" => {
+            let _ = css_one(mut r, .BackgroundRepeat, css_first(v), important)
+            return
+        }
+        _ => return
+    }
+    let _ = css_one(mut r, one, v, important)
+}
+
+/// Leaves out the colours of the declarations from `from` on: of a block that is to be blended with what lies
+/// under it ("u + .body .gmail-blend": a black ground, white words), they only come out right once it is.
+priv fn css_unblended(mut r: Rules, from: u64) {
+    let n = from
+    for i in from..r.decls.len() {
+        let d = r.decls[i]
+        if d.prop is .Color | .BackgroundColor | .BackgroundImage { continue }
+        r.decls[n] = d
+        n += 1
+    }
+    r.decls.truncate(n)
+}
+
+/// Leaves of the declarations from `from` on only those that count, the last of each property: a block of thousands
+/// is then no slower to apply than any other.
+priv fn css_settle(mut r: Rules, from: u64) {
+    let last: Vec<Decl> = []
+    let i = r.decls.len()
+    while i > from {
+        i -= 1
+        let d = r.decls[i]
+        let ink = d.value is .Lines { bits, .. } && bits == LINES_INK
+        let again = false
+        for x in last {
+            if x.prop == d.prop && x.important == d.important && (x.value is .Lines { bits, .. } && bits == LINES_INK) == ink {
+                again = true
+                break
+            }
+        }
+        if !again { last.push(d) }
+    }
+    r.decls.truncate(from)
+    let k = last.len()
+    while k > 0 {
+        k -= 1
+        r.decls.push(last[k])
+    }
+}
+
+/// `s` with every `var(--name, other)` replaced by its other value: Gmail drops what a sheet says of `--name`, so there is
+/// never one of its own. `None` when one has no other value, and the whole then means nothing.
+priv fn css_unvar(s: str, depth: u64) -> Option<str> {
+    if depth > 16 { return .None }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '"' || b == 39 {
+            i = css_string(s, i)
+            continue
+        }
+        if b != 'v' || !paper.word_at(s, i, "var(") || (i > 0 && css_ident(s.byte(i - 1))) {
+            i += 1
+            continue
+        }
+        let close = css_seek(s, i + 4, s.len(), ')')
+        let comma = css_seek(s, i + 4, close, ',')
+        if comma >= close { return .None }
+        let .Some(other) = css_unvar(s[comma + 1..close], depth + 1) else { return .None }
+        out.push_str_range(s, from, i - from)
+        out.push_str(other)
+        i = if close < s.len() { close + 1 } else { close }
+        from = i
+    }
+    out.push_str_range(s, from, s.len() - from)
+    .Some(out.to_str() ?? "")
+}
+
+/// Reads the declarations of a block or a `style` attribute, comments already gone, and says where in
+/// `Rules.decls` they came to be. `own` is the browser's sheet, which Gmail's refusals do not touch.
+pub fn read_decls(mut r: Rules, s: str, own: bool) -> Slice {
+    let from = r.decls.len()
+    let blended = false
+    let i: u64 = 0
+    while i < s.len() {
+        let end = css_seek(s, i, s.len(), ';')
+        let colon = std.bytes.find_byte(s, i, end, ':')
+        if colon < end {
+            let a = css_space(s, colon + 1)
+            let b = end
+            let bang = css_seek(s, a, end, '!')
+            let important = bang < end && paper.word_at(s, css_space(s, bang + 1), "important")
+            if bang < end { b = bang }
+            while b > a && paper.is_space(s.byte(b - 1)) { b -= 1 }
+            if b > a {
+                let name = s[i..colon].trim_view().lower()
+                let raw = s[a..b].clone()
+                if name == "mix-blend-mode" && raw != "normal" { blended = true }
+                if raw.contains("var(") {
+                    // One that comes to nothing is not as if it had never been said: it takes back what was said before.
+                    let mark = r.decls.len()
+                    let said = css_unvar(raw, 0) ?? ""
+                    let value = said.trim()
+                    if value.len() > 0 { css_declare(mut r, name, css_lower(value), value, important, own) }
+                    if r.decls.len() == mark { css_declare(mut r, name, "unset", "unset", important, own) }
+                } else { css_declare(mut r, name, css_lower(raw), raw, important, own) }
+            }
+        }
+        i = end + 1
+    }
+    if blended { css_unblended(mut r, from) }
+    if r.decls.len() - from > 96 { css_settle(mut r, from) }
+    Slice { at: from.to_u32(), n: (r.decls.len() - from).to_u32() }
+}
+
+// ---- Selectors ----
+
+@derive(Copy)
+priv struct CssCompound { parts: Slice, join: Join }
+
+/// The value of a hexadecimal digit, 16 for any other byte.
+priv fn css_digit(b: u8) -> u32 {
+    if paper.is_digit(b) { (b - '0').to_u32() } else if b >= 'a' && b <= 'f' { (b - 'a').to_u32() + 10 } else if b >= 'A' && b <= 'F' { (b - 'A').to_u32() + 10 } else { 16 }
+}
+
+/// Past the escape at `at`: a backslash and a character, or up to six hexadecimal digits and a space.
+priv fn css_escape(s: str, at: u64) -> u64 {
+    let i = at + 1
+    while i < s.len() && i < at + 7 && css_digit(s.byte(i)) < 16 { i += 1 }
+    if i == at + 1 || (i < s.len() && paper.is_space(s.byte(i))) { i + 1 } else { i }
+}
+
+/// The byte after the name at `at`, `at` when there is none.
+priv fn css_name(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && css_ident(s.byte(i)) { i = if s.byte(i) == 92 { css_escape(s, i) } else { i + 1 } }
+    if i > s.len() { s.len() } else { i }
+}
+
+/// The number of the class or id written `s[at..stop]`, its escapes resolved ("sm\:w-full", "\31 0"); 0 when no
+/// element carries it.
+priv fn css_find(names: Names, s: str, at: u64, stop: u64) -> u32 {
+    if std.bytes.find_byte(s, at, stop, 92) == stop { return names.find(s[at..stop]) }
+    let out = std.bytes.Bytes.with_capacity(stop - at)
+    let i = at
+    while i < stop {
+        if s.byte(i) != 92 {
+            out.push_byte(s.byte(i))
+            i += 1
+            continue
+        }
+        let c: u32 = 0
+        let k = i + 1
+        while k < stop && k < i + 7 && css_digit(s.byte(k)) < 16 {
+            c = c * 16 + css_digit(s.byte(k))
+            k += 1
+        }
+        if k > i + 1 {
+            let _ = out.push_scalar(c)
+            i = css_escape(s, i)
+        } else {
+            if k < stop { out.push_byte(s.byte(k)) }
+            i = k + 1
+        }
+    }
+    names.find(out.to_str() ?? "")
+}
+
+/// Specificity `a` and `b` together: ids, classes and names a byte each, none ever carried into the next.
+priv fn css_rank(a: u32, b: u32) -> u32 {
+    let out: u32 = 0
+    for shift in [0u32, 8u32, 16u32] {
+        let n = ((a >> shift) & 255) + ((b >> shift) & 255)
+        out |= (if n > 255 { 255 } else { n }) << shift
+    }
+    out
+}
+
+/// The `an+b` of `:nth-child()`, in lower case.
+priv fn css_nth(s: str) -> Option<(i32, i32)> {
+    if s == "odd" { return .Some((2, 1)) }
+    if s == "even" { return .Some((2, 0)) }
+    let (v, e) = css_number(s, 0)
+    if e == s.len() { return if e > 0 && v < 1000000.0 && v > -1000000.0 { .Some((0, v.to_i32())) } else { .None } }
+    let i = e
+    if e == 0 {
+        v = if s.byte(0) == '-' { -1.0 } else { 1.0 }
+        if s.byte(0) == '-' || s.byte(0) == '+' { i = 1 }
+    }
+    if i >= s.len() || s.byte(i) != 'n' { return .None }
+    i = css_space(s, i + 1)
+    let b: f32 = 0.0
+    if i < s.len() {
+        let minus = s.byte(i) == '-'
+        if !minus && s.byte(i) != '+' { return .None }
+        i = css_space(s, i + 1)
+        if i >= s.len() || !paper.is_digit(s.byte(i)) { return .None }
+        let (x, z) = css_number(s, i)
+        if z < s.len() { return .None }
+        b = if minus { 0.0 - x } else { x }
+    }
+    if std.f32.abs(v) > 1000000.0 || std.f32.abs(b) > 1000000.0 { return .None }
+    .Some((v.to_i32(), b.to_i32()))
+}
+
+/// Reads one simple selector at `at` onto the end of `parts`; the byte after it, `at` when it is none. `loose` reads what
+/// only a sheet under `prefers-color-scheme` may use.
+priv fn css_simple(names: Names, mut r: Rules, s: str, at: u64, loose: bool, depth: u64, mut parts: Vec<Part>, mut rank: u32) -> u64 {
+    if loose && paper.word_at(s, at, ":not(") { return css_not(names, mut r, s, at, depth, mut parts, mut rank) }
+    let part = Part {}
+    let e = css_plain(names, mut r, s, at, loose, mut part, mut rank)
+    if e > at { parts.push(part) }
+    e
+}
+
+/// `:not(a, b.c)`: one part that must not hold for each alternative of one part, and for one of several a part `Any` that
+/// must not hold with their number in `a`, and then they. An alternative may only speak of the element itself.
+priv fn css_not(names: Names, mut r: Rules, s: str, at: u64, depth: u64, mut parts: Vec<Part>, mut rank: u32) -> u64 {
+    let close = css_seek(s, at + 5, s.len(), ')')
+    if close >= s.len() || depth > 3 { return at }
+    let most: u32 = 0
+    let i = at + 5
+    loop {
+        i = css_space(s, i)
+        let from = parts.len()
+        parts.push(Part { asks: .Any, not: true })
+        let own: u32 = 0
+        while i < close && !paper.is_space(s.byte(i)) && s.byte(i) != ',' {
+            let e = css_simple(names, mut r, s[0..close], i, true, depth + 1, mut parts, mut own)
+            if e == i { return at }
+            i = e
+        }
+        i = css_space(s, i)
+        let n = parts.len() - from - 1
+        if n == 0 || (i < close && s.byte(i) != ',') { return at }
+        if own > most { most = own }
+        let never = false
+        for k in from + 1..parts.len() { if parts[k].asks is .Never { never = true } }
+        let only = parts[from + 1]
+        if never {
+            // What no element is, every element is not.
+            parts.truncate(from)
+            parts.push(Part {})
+        } else if n == 1 {
+            parts.truncate(from)
+            parts.push(if (only.asks is .Any) && !only.not { Part { asks: .Never } } else { Part { not: !only.not, ..only } })
+        } else { parts[from].a = n.to_i32() }
+        if i >= close { break }
+        i += 1
+    }
+    rank = css_rank(rank, most)
+    close + 1
+}
+
+/// Any simple selector but `:not()`.
+priv fn css_plain(names: Names, mut r: Rules, s: str, at: u64, loose: bool, mut part: Part, mut rank: u32) -> u64 {
+    let b = s.byte(at)
+    if b == '*' {
+        part = Part { asks: .Any }
+        return at + 1
+    }
+    if b == '.' || b == '#' {
+        let e = css_name(s, at + 1)
+        if e == at + 1 { return at }
+        let name = css_find(names, s, at + 1, e)
+        part = Part { asks: if name == 0 { Test.Never } else if b == '.' { Test.Class } else { Test.Id }, name }
+        rank = css_rank(rank, if b == '.' { 256 } else { 65536 })
+        return e
+    }
+    if b == ':' {
+        let e = css_name(s, at + 1)
+        let word = s[at + 1..e].lower()
+        rank = css_rank(rank, 256)
+        if word == "hover" {
+            part = Part { asks: .Never }
+            return e
+        }
+        if !loose { return at }
+        let close = if e < s.len() && s.byte(e) == '(' { css_seek(s, e + 1, s.len(), ')') } else { e }
+        if close >= s.len() && close > e { return at }
+        part = Part { asks: match word {
+            "link" => Test.Link
+            "root" => Test.Root
+            "first-child" => Test.First
+            "last-child" => Test.Last
+            "only-child" => Test.Only
+            _ => Test.Never
+        } }
+        if word == "nth-child" && close > e {
+            let inside = s[e + 1..close].lower()
+            if css_nth(inside.trim_view()) is .Some((a, b)) { part = Part { asks: .Nth, a, b } }
+        }
+        return if close > e { close + 1 } else { e }
+    }
+    if b == '[' {
+        let close = css_seek(s, at + 1, s.len(), ']')
+        if close >= s.len() { return at }
+        rank = css_rank(rank, 256)
+        let i = css_space(s, at + 1)
+        let e = css_name(s, i)
+        let key = s[i..e].lower()
+        let op = css_space(s, e)
+        let eq = std.bytes.find_byte(s, op, close, '=')
+        // Gmail takes no other than `[class~=name]`, which is a class.
+        if !loose && !(key == "class" && op < close && s.byte(op) == '~') { return at }
+        let a = css_space(s, if eq < close { eq + 1 } else { close })
+        let z = close
+        while z > a && paper.is_space(s.byte(z - 1)) { z -= 1 }
+        if z > a + 1 && (s.byte(a) == '"' || s.byte(a) == 39) && s.byte(z - 1) == s.byte(a) {
+            a += 1
+            z -= 1
+        }
+        let word = s[if a < z { a } else { z }..z]
+        if key == "class" && op < close && s.byte(op) == '~' {
+            let name = names.find(word)
+            part = Part { asks: if name == 0 { Test.Never } else { Test.Class }, name }
+            return close + 1
+        }
+        let .Some(k) = key_of(key) else {
+            part = Part { asks: .Never }
+            return close + 1
+        }
+        let asks = if eq >= close { Test.Has } else {
+            match s.byte(op) {
+                '=' => Test.Is
+                '~' => Test.Word
+                '^' => Test.Starts
+                '$' => Test.Ends
+                '*' => Test.Holds
+                _ => Test.Never
+            }
+        }
+        part = Part { asks, key: k, value: Span { at: r.text.len().to_u32(), len: word.len().to_u32() } }
+        r.text.push(word)
+        return close + 1
+    }
+    let e = css_name(s, at)
+    if e == at { return at }
+    let low = s[at..e].lower()
+    let name = names.find(low)
+    part = Part { asks: if name == 0 { Test.Never } else { Test.Tag }, name }
+    rank = css_rank(rank, 1)
+    e
+}
+
+/// Reads one selector and adds a rule for it, unless it can match nothing here. False when it is not a
+/// selector Gmail (or, when `loose`, a browser) would take.
+priv fn css_selector(names: Names, mut r: Rules, s: str, loose: bool, decls: Slice, media: u32) -> bool {
+    let parts: Vec<Part> = []
+    let groups: Vec<CssCompound> = []
+    let rank: u32 = 0
+    let join = Join.Same
+    let dead = false
+    let i = css_space(s, 0)
+    while i < s.len() {
+        let from = parts.len()
+        while i < s.len() && !paper.is_space(s.byte(i)) && s.byte(i) != '>' && s.byte(i) != '+' && s.byte(i) != '~' {
+            let e = css_simple(names, mut r, s, i, loose, 0, mut parts, mut rank)
+            if e == i { return false }
+            i = e
+        }
+        if parts.len() == from { return false }
+        for k in from..parts.len() { if parts[k].asks is .Never { dead = true } }
+        groups.push(CssCompound { parts: Slice { at: from.to_u32(), n: (parts.len() - from).to_u32() }, join })
+        i = css_space(s, i)
+        join = .Under
+        if i < s.len() {
+            let b = s.byte(i)
+            if b == '>' || b == '+' || b == '~' {
+                join = if b == '>' { .Child } else if b == '+' { .Next } else { .Later }
+                i = css_space(s, i + 1)
+                if i >= s.len() { return false }
+            }
+        }
+    }
+    if groups.len() == 0 { return false }
+    // Matching goes one deeper with each step outward.
+    if dead || groups.len() > 128 { return true }
+    if r.list.len() >= MAX_RULES {
+        r.truncated = true
+        return true
+    }
+    // From right to left: a compound's first part says how to get there from the one to its right.
+    let at = r.parts.len()
+    let k = groups.len()
+    let way = Join.Same
+    while k > 0 {
+        k -= 1
+        let g = groups[k]
+        for j in 0..g.parts.n.to_u64() {
+            let p = parts[g.parts.at.to_u64() + j]
+            r.parts.push(Part { join: if j == 0 { way } else { Join.Same }, ..p })
+        }
+        way = g.join
+    }
+    r.list.push(Rule { parts: Slice { at: at.to_u32(), n: (r.parts.len() - at).to_u32() }, decls, rank, media })
+    true
+}
+
+// ---- Media queries ----
+
+/// Reads a media query list; 0 when Gmail keeps none of it, else 1 + its first query. `dark` says it
+/// asks for a colour scheme.
+priv fn css_media(mut r: Rules, s: str, outer: u32, mut dark: bool) -> u32 {
+    let first: u32 = 0
+    let last: u32 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let e = css_seek(s, i, s.len(), ',')
+        let q = Media { outer }
+        let good = true
+        let j = css_space(s, i)
+        while j < e {
+            if s.byte(j) == '(' {
+                let close = css_seek(s, j + 1, e, ')')
+                let inside = s[j + 1..close]
+                let colon = std.bytes.find_byte(inside, 0, inside.len(), ':')
+                if colon == inside.len() { good = false }
+                else {
+                    let name = inside[0..colon].trim_view().lower()
+                    let tail = inside[colon + 1..inside.len()]
+                    let v = tail.trim_view().lower()
+                    let d = length(v) ?? Dim { px: -1.0 }
+                    let px = d.px + (d.em + d.rem) * 16.0
+                    match name {
+                        "max-width" | "max-device-width" => q.max_w = lesser(q.max_w, px)
+                        "min-width" | "min-device-width" => q.min_w = greater(q.min_w, px)
+                        "width" | "device-width" => {
+                            q.min_w = px
+                            q.max_w = px
+                        }
+                        "prefers-color-scheme" => {
+                            q.scheme = if v == "dark" { .Dark } else { .Light }
+                            dark = true
+                        }
+                        "orientation" => q.turned = if v == "portrait" { 1 } else { 2 }
+                        "resolution" | "min-resolution" => ()
+                        "max-resolution" => q.never = true
+                        _ => good = false
+                    }
+                    if (name.contains("width")) && px < 0.0 { q.never = true }
+                }
+                j = css_space(s, if close < e { close + 1 } else { e })
+                continue
+            }
+            let k = j
+            while k < e && !paper.is_space(s.byte(k)) && s.byte(k) != '(' { k += 1 }
+            match s[j..k].lower() {
+                "and" | "only" | "all" | "screen" => ()
+                _ => good = false
+            }
+            j = css_space(s, k)
+        }
+        if good && r.media.len() < MAX_RULES {
+            r.media.push(q)
+            let ix = r.media.len().to_u32()
+            if first == 0 { first = ix } else { r.media[(last - 1).to_u64()].or = ix }
+            last = ix
+        }
+        i = e + 1
+    }
+    first
+}
+
+// ---- Sheets ----
+
+/// Whether a name may start at `at`: not with a digit.
+priv fn css_starts(s: str, at: u64) -> bool {
+    let i = if at < s.len() && s.byte(at) == '-' { at + 1 } else { at }
+    i < s.len() && css_ident(s.byte(i)) && !paper.is_digit(s.byte(i))
+}
+
+/// Whether `s[at..stop]` has the shape of a list of selectors.
+priv fn css_selects(s: str, at: u64, stop: u64) -> bool {
+    let i = at
+    let any = false
+    while i < stop {
+        let b = s.byte(i)
+        if paper.is_space(b) {
+            i += 1
+            continue
+        }
+        if b == ',' {
+            if !any { return false }
+            any = false
+            i += 1
+            continue
+        }
+        any = true
+        match b {
+            '>' | '+' | '~' | '*' | '|' | '&' => i += 1
+            '#' => {
+                let e = css_name(s, i + 1)
+                if e == i + 1 { return false }
+                i = e
+            }
+            '.' | ':' => {
+                i += 1
+                if b == ':' && i < stop && s.byte(i) == ':' { i += 1 }
+                if !css_starts(s, i) { return false }
+                i = css_name(s, i)
+                if b == ':' && i < stop && s.byte(i) == '(' { i = css_seek(s, i + 1, stop, ')') + 1 }
+            }
+            '[' => {
+                let close = css_seek(s, i + 1, stop, ']')
+                if close >= stop || !css_attribute(s, i + 1, close) { return false }
+                i = close + 1
+            }
+            _ => {
+                if css_starts(s, i) { i = css_name(s, i) } else {
+                    // A step of an animation, "50%".
+                    let from = i
+                    while i < stop && (paper.is_digit(s.byte(i)) || s.byte(i) == '.') { i += 1 }
+                    if i == from || i >= stop || s.byte(i) != '%' { return false }
+                    i += 1
+                }
+            }
+        }
+    }
+    any
+}
+
+/// Whether `s[at..stop]`, what stands between `[` and `]`, has the shape of a question about an attribute.
+priv fn css_attribute(s: str, at: u64, stop: u64) -> bool {
+    let i = css_space(s, at)
+    if !css_starts(s, i) { return false }
+    i = css_space(s, css_name(s, i))
+    if i < stop && !css_starts(s, i) {
+        // One of =, ~=, ^=, $=, *= and |=, then a string or a name.
+        if s.byte(i) != '=' { i += 1 }
+        if i >= stop || s.byte(i) != '=' { return false }
+        i = css_space(s, i + 1)
+        if i < stop && (s.byte(i) == '"' || s.byte(i) == 39) { i = css_string(s, i) }
+        else if css_starts(s, i) { i = css_name(s, i) }
+        else { return false }
+        i = css_space(s, i)
+    }
+    // "i", for either case.
+    if i < stop && css_starts(s, i) { i = css_space(s, css_name(s, i)) }
+    i >= stop
+}
+
+/// Whether `s[at..stop]`, what stands between brackets in a media query, is a feature: alone, with one value,
+/// or in a comparison.
+priv fn css_feature(s: str, at: u64, stop: u64) -> bool {
+    let i = css_space(s, at)
+    if !css_starts(s, i) { return i < stop && (s.byte(i) == '(' || paper.is_digit(s.byte(i))) }
+    i = css_space(s, css_name(s, i))
+    if i >= stop { return true }
+    if s.byte(i) != ':' { return s.byte(i) == '<' || s.byte(i) == '>' || s.byte(i) == '=' }
+    i = css_space(s, i + 1)
+    let e = css_seek(s, i, stop, ' ')
+    e > i && (css_space(s, e) >= stop || std.bytes.find_byte(s, i, stop, '/') < stop)
+}
+
+/// Where a list of media queries stands: a query is to start; its medium is named, and only "and" can follow;
+/// something must follow; anything may.
+@derive(Copy, Eq)
+priv enum CssAsk { Start, Medium, Open, Free }
+
+/// Whether `s[at..stop]` has the shape of a list of media queries.
+priv fn css_asks(s: str, at: u64, stop: u64) -> bool {
+    let stage = CssAsk.Start
+    let i = css_space(s, at)
+    while i < stop {
+        let b = s.byte(i)
+        if b == ',' {
+            if stage == CssAsk.Start || stage == CssAsk.Open { return false }
+            stage = .Start
+            i += 1
+        } else if b == '(' {
+            let close = css_seek(s, i + 1, stop, ')')
+            if stage == CssAsk.Medium || close >= stop || !css_feature(s, i + 1, close) { return false }
+            stage = .Free
+            i = close + 1
+        } else {
+            if !css_starts(s, i) { return false }
+            let e = css_name(s, i)
+            // "and(" is the name of a function, and there is none.
+            if e < stop && s.byte(e) == '(' { return false }
+            let word = s[i..e].lower()
+            i = css_space(s, e)
+            if stage == CssAsk.Medium {
+                if word != "and" { return false }
+                stage = .Open
+            } else if stage == CssAsk.Start && (i >= stop || s.byte(i) != '(') {
+                if word == "not" || word == "only" {
+                    if i >= stop || !css_starts(s, i) { return false }
+                    i = css_name(s, i)
+                }
+                stage = .Medium
+            } else { stage = .Free }
+        }
+        i = css_space(s, i)
+    }
+    stage != CssAsk.Open
+}
+
+/// Whether a parser stumbles over the rules in `s[from..stop]`, or over the declarations when they are
+/// `inside` a rule: a selector, name or media query that is none, a "!" with no word, a declaration that goes on
+/// after "!important", text that no block follows.
+priv fn css_stumbles(s: str, from: u64, stop: u64, inside: bool, depth: u64) -> bool {
+    if depth > 8 { return false }
+    let i = from
+    while i < stop {
+        let b = s.byte(i)
+        if paper.is_space(b) || (inside && b == ';') {
+            i += 1
+            continue
+        }
+        if depth == 0 && (paper.word_at(s, i, "<!--") || paper.word_at(s, i, "-->")) {
+            i += if b == '<' { 4 } else { 3 }
+            continue
+        }
+        let named = b == '@' && css_starts(s, i + 1)
+        if named || !inside || b == '&' {
+            let e = if named { css_name(s, i + 1) } else { i }
+            let name = s[i..e].lower()
+            let open = css_until(s, e, stop, '{', if named { ';' } else { '{' })
+            if name == "@media" {
+                // Brackets left open do not take the block with them here.
+                open = e
+                while open < stop && s.byte(open) != '{' && s.byte(open) != ';' { open += 1 }
+                if !css_asks(s, e, open) { return true }
+            } else if !named && !css_selects(s, i, open) { return true }
+            else if named && name != "@page" && css_seek(s, e, open, ':') < open && !name.starts_with("@supports") { return true }
+            // Only the end of the sheet excuses a missing block.
+            if open >= stop { return !named || depth > 0 }
+            if s.byte(open) == ';' {
+                i = open + 1
+                continue
+            }
+            let close = css_seek(s, open + 1, stop, '}')
+            // A block with no block in it holds declarations ("@font-face").
+            let flat = name != "@media" && css_until(s, open + 1, close, '{', '@') == close
+            if css_stumbles(s, open + 1, close, if name == "@media" { inside } else { !named || flat }, depth + 1) { return true }
+            i = close + 1
+            continue
+        }
+        // A declaration. The marks some put before a name were for old browsers.
+        if b == '*' || b == '$' || b == '+' || b == '#' { i += 1 }
+        else if b == '/' { i += if paper.word_at(s, i, "//") { 2 } else { 1 } }
+        let e = css_name(s, i)
+        if e == i || (b != '#' && !css_starts(s, i)) { return true }
+        let colon = css_space(s, e)
+        if colon >= stop || s.byte(colon) != ':' { return true }
+        i = css_until(s, colon + 1, stop, ';', '!')
+        if i < stop && s.byte(i) == '!' {
+            let word = css_space(s, i + 1)
+            if word >= stop || !css_starts(s, word) { return true }
+            i = css_space(s, css_name(s, word))
+            if i < stop && s.byte(i) != ';' { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Whether the text has a colour function Gmail does not know, or `rgb()` with its commas left out: it then
+/// refuses all of it, a `style` attribute too.
+priv fn css_fatal(s: str) -> bool {
+    for name in ["oklch(", "oklab(", "lab(", "lch(", "hwb(", "color(", "color-mix(", "cross-fade("] {
+        let from: u64 = 0
+        loop {
+            let at = s.find_from(name, from) ?? s.len()
+            if at >= s.len() { break }
+            if at == 0 || !css_ident(s.byte(at - 1)) { return true }
+            from = at + 1
+        }
+    }
+    for name in ["rgb(", "rgba(", "hsl(", "hsla("] {
+        let from: u64 = 0
+        let close: u64 = 0
+        let comma: u64 = 0
+        loop {
+            let at = s.find_from(name, from) ?? s.len()
+            if at >= s.len() { break }
+            let open = at + name.len()
+            // Both are looked for once, not again from every name before them.
+            if close < open { close = std.bytes.find_byte(s, open, s.len(), ')') }
+            if comma < open { comma = std.bytes.find_byte(s, open, s.len(), ',') }
+            if (at == 0 || !css_ident(s.byte(at - 1))) && close < s.len() && close > open && comma > close { return true }
+            from = open
+        }
+    }
+    false
+}
+
+/// Whether a selector starts from what Gmail leaves of the doctype (`Dom.nodes[1]`): `u + .body .wide`, with the body by its
+/// name, its id or a class.
+priv fn css_to_gmail(dom: Dom, r: Rules, parts: Slice) -> bool {
+    let at = parts.at.to_u64()
+    let last = at + parts.n.to_u64() - 1
+    let u = r.parts[last]
+    if last == at || u.not || !(u.asks is .Tag) || u.name != dom.nodes[1].name || !(u.join is .Next | .Later) { return false }
+    let body = dom.nodes[2]
+    let k = last
+    while k > at {
+        k -= 1
+        let p = r.parts[k]
+        if !p.not {
+            if ((p.asks is .Tag) && p.name == body.name) || ((p.asks is .Id) && p.name == body.id) { return true }
+            if p.asks is .Class { for c in body.classes.at..body.classes.at + body.classes.n { if dom.classes[c.to_u64()] == p.name { return true } } }
+        }
+        if !(p.join is .Same) { break }
+    }
+    false
+}
+
+/// The query such a rule waits for, inside the `@media` `outer`: one for all that follow each other there.
+priv fn css_gmail_media(mut r: Rules, outer: u32) -> u32 {
+    let n = r.media.len()
+    if n > 0 && r.media[n - 1].gmail && r.media[n - 1].outer == outer { return n.to_u32() }
+    r.media.push(Media { gmail: true, outer })
+    r.media.len().to_u32()
+}
+
+/// Reads the rules of `s[from..stop]`. `dark` is inside a `prefers-color-scheme` block; with `only_dark`
+/// nothing outside one is kept. Returns how many rules came in.
+priv fn css_rules(dom: Dom, mut r: Rules, s: str, from: u64, stop: u64, outer: u32, dark: bool, only_dark: bool, own: bool, depth: u64) -> u64 {
+    let count: u64 = 0
+    let i = from
+    while i < stop {
+        i = css_space(s, i)
+        if i >= stop { break }
+        if paper.word_at(s, i, "<!--") {
+            i += 4
+            continue
+        }
+        if paper.word_at(s, i, "-->") {
+            i += 3
+            continue
+        }
+        let open = css_until(s, i, stop, '{', if s.byte(i) == '@' { ';' } else { '{' })
+        if open >= stop { break }
+        if s.byte(open) == ';' {
+            i = open + 1
+            continue
+        }
+        let close = css_seek(s, open + 1, stop, '}')
+        if s.byte(i) == '@' {
+            if paper.word_at(s, i, "@media") && depth < 8 {
+                let asks = false
+                let media = css_media(mut r, s[i + 6..open], outer, mut asks)
+                if media > 0 {
+                    let got = css_rules(dom, mut r, s, open + 1, close, media, dark || asks, only_dark, own, depth + 1)
+                    if got > 0 && asks { r.filtered.dark_rules += 1 }
+                    count += got
+                }
+            }
+        } else if dark || !only_dark {
+            // The declarations are read once, and only when some selector can match.
+            let mark = r.list.len()
+            let kept = false
+            let k = i
+            while k < open {
+                let e = css_seek(s, k, open, ',')
+                let one = s[k..e]
+                if css_selector(dom.names, mut r, one.trim_view(), dark || own, Slice {}, outer) { kept = true }
+                k = e + 1
+            }
+            for j in mark..r.list.len() { if css_to_gmail(dom, r, r.list[j].parts) { r.list[j].media = css_gmail_media(mut r, outer) } }
+            if kept { count += 1 }
+            if r.list.len() > mark {
+                let d = read_decls(mut r, s[open + 1..close], own)
+                for j in mark..r.list.len() { r.list[j].decls = d }
+            }
+        }
+        i = close + 1
+    }
+    count
+}
+
+/// `color-scheme: ... dark` as a declaration somewhere in the sheet.
+priv fn css_says_dark(s: str) -> bool {
+    let low = s.lower()
+    let from: u64 = 0
+    loop {
+        let at = low.find_from("color-scheme", from) ?? low.len()
+        if at >= low.len() { return false }
+        from = at + 12
+        let i = css_space(low, from)
+        // `(prefers-color-scheme: dark)` asks; it does not say.
+        if i < low.len() && low.byte(i) == ':' && !(at >= 8 && paper.word_at(low, at - 8, "prefers-")) {
+            let e = i
+            while e < low.len() && low.byte(e) != ';' && low.byte(e) != '}' { e += 1 }
+            if low[i..e].contains("dark") { return true }
+            from = e
+        }
+    }
+}
+
+/// How long Gmail finds a block: a line's end counts once, however it is written.
+priv fn css_tally(raw: str) -> u64 {
+    let n = raw.len()
+    for i in 0..raw.len() { if raw.byte(i) == '\r' { n -= 1 } }
+    n
+}
+
+/// Reads everything that styles the message: the browser's own sheet, the `<style>` blocks through
+/// Gmail's filter, every `style` attribute, and (defaults.blood) the attributes that style. A rule
+/// whose selector names a class, id or element the message does not have is not kept, so `Rules` is as
+/// large as the message, not as its sheets.
+pub fn read_rules(dom: Dom) -> Rules {
+    let r = Rules { dark_declared: dom.dark_meta }
+    r.stacks.push("")
+    let ua = css_clean(OWN_CSS)
+    let _ = css_rules(dom, mut r, ua, 0, ua.len(), 0, false, false, true, 0)
+    r.own = r.list.len().to_u32()
+    let seen: u64 = 0
+    let used: u64 = 0
+    let full = false
+    for st in dom.styles {
+        let raw = dom.words(st.css)
+        r.filtered.blocks += 1
+        r.filtered.bytes += raw.len().to_u32()
+        if seen + raw.len() > MAX_CSS {
+            r.truncated = true
+            break
+        }
+        seen += raw.len()
+        let s = css_clean(raw)
+        if css_says_dark(s) { r.dark_declared = true }
+        let only_dark = false
+        if !st.head {
+            r.filtered.dropped_body += 1
+            only_dark = true
+        } else if full || used + css_tally(raw) > GMAIL_CSS {
+            full = true
+            r.filtered.dropped_size += 1
+            only_dark = true
+        } else {
+            used += css_tally(raw)
+            if css_fatal(s) || css_stumbles(s, 0, s.len(), false, 0) {
+                r.filtered.dropped_error += 1
+                only_dark = true
+            } else { r.filtered.kept += 1 }
+        }
+        let _ = css_rules(dom, mut r, s, 0, s.len(), 0, false, only_dark, false, 0)
+    }
+    for n in dom.nodes {
+        let made = Slice {}
+        if !(n.tag is .Text) && dom.attr(n, .Style) is .Some(v) {
+            let s = css_clean(dom.words(v))
+            if !css_fatal(s) { made = read_decls(mut r, s, false) }
+        }
+        r.inline.push(made)
+    }
+    read_hints(dom, mut r)
+    r
+}

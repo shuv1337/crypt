@@ -77,19 +77,22 @@ pub fn quote_tail(mut blocks: Vec<paper.Block>, from: u64) -> Vec<paper.Block> {
 /// for a share more (`red_show_more`'s rule).
 pub fn quote_offers(msg: Message) -> bool {
     if !msg.quote.found { return false }
+    // A page has its key at the fold, inside it (mail_page_view.blood).
+    if msg.page is .Some(_) { return true }
     msg.quote.open || (msg.rest.len() == 0 && msg.nodes + RICH_SHARE <= RICH_FRAME_MAX)
 }
 
 /// Whether history is put away that the frame has no room to show: the reader then says the
 /// message is not shown whole, as it does under a long one.
 pub fn quote_shut(msg: Message) -> bool {
-    msg.quote.found && !msg.quote.open && msg.rest.len() == 0 && msg.nodes + RICH_SHARE > RICH_FRAME_MAX
+    (msg.page is .None) && msg.quote.found && !msg.quote.open && msg.rest.len() == 0 && msg.nodes + RICH_SHARE > RICH_FRAME_MAX
 }
 
 /// Shows the history: its blocks follow the person's own, a share of them at once as a long
 /// message's do ("Show more" brings the rest). Only once all the person wrote is shown, so
 /// history never stands before words still waiting. True when it was shown.
 pub fn quote_show(mut msg: Message) -> bool {
+    if msg.page is .Some(_) { return page_quote(mut msg, true) }
     if !msg.quote.found || msg.quote.open || msg.rest.len() > 0 { return false }
     let hidden: Vec<paper.Block> = []
     std.mem.swap(mut hidden, mut msg.quote.blocks)
@@ -105,6 +108,7 @@ pub fn quote_show(mut msg: Message) -> bool {
 /// Puts the history away again: every block of it leaves what is shown and what waits, in
 /// the order it stood, and the nodes it took are given back. True when it was put away.
 pub fn quote_hide(mut msg: Message) -> bool {
+    if msg.page is .Some(_) { return page_quote(mut msg, false) }
     if !msg.quote.found || !msg.quote.open { return false }
     let shown = quote_first(msg.doc.blocks, msg.quote.at)
     let hidden = quote_tail(mut msg.doc.blocks, shown)
@@ -123,6 +127,7 @@ pub fn quote_hide(mut msg: Message) -> bool {
 /// that was put away comes back behind what waits under "Show more", and when the person's
 /// own words left room in the first share it is filled.
 fn quote_release(mut msg: Message) {
+    if msg.page is .Some(_) { page_release(mut msg); return }
     let hidden: Vec<paper.Block> = []
     std.mem.swap(mut hidden, mut msg.quote.blocks)
     let waited = msg.rest.len() > 0

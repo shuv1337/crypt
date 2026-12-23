@@ -12,7 +12,7 @@ namespace depot
 pub const PROTOCOL: u64 = 1
 
 /// What `hello` and `/api/info` call this build.
-pub const VERSION: str = "0.2.7"
+pub const VERSION: str = "0.3.1"
 
 /// The largest message either side takes: a WebSocket message or a `/api/command` body.
 pub const FRAME_LIMIT: u64 = 33_554_432

@@ -1,0 +1,95 @@
+/// Where floats are, and what they leave of a line. Everything is in the coordinates of the formatting
+/// context being laid out: a box that opens one hides the floats around it (`enter`) and gives them back
+/// when it is done (`leave`).
+namespace page
+
+/// Starts a formatting context; `leave` ends it, with what this returned.
+pub fn Floats.enter(mut f: Floats) -> u32 {
+    let was = f.from
+    f.from = f.list.len().to_u32()
+    was
+}
+
+pub fn Floats.leave(mut f: Floats, was: u32) {
+    f.list.truncate(f.from.to_u64())
+    f.from = was
+}
+
+pub fn Floats.any(f: Floats) -> bool { f.list.len() > f.from.to_u64() }
+
+/// The stretch between `x0` and `x1` that no float reaches into anywhere between `y` and `y + h`.
+pub fn Floats.free(f: Floats, y: f32, h: f32, x0: f32, x1: f32) -> (f32, f32) {
+    let a = x0
+    let b = x1
+    for i in f.from.to_u64()..f.list.len() {
+        let k = f.list[i]
+        // A line of no height still stands beside the float it starts at.
+        if k.at.h <= 0.0 || k.at.y + k.at.h <= y + HAIR || k.at.y >= y + greater(h, HAIR) { continue }
+        if k.left { a = greater(a, k.at.x + k.at.w) } else { b = lesser(b, k.at.x) }
+    }
+    (a, greater(a, b))
+}
+
+/// The first height at or below `y` where `need` pixels are free between `x0` and `x1` for `h` pixels
+/// down; below every float when they never are.
+pub fn Floats.room_at(f: Floats, y: f32, h: f32, need: f32, x0: f32, x1: f32) -> f32 {
+    let at = y
+    loop {
+        let (a, b) = f.free(at, h, x0, x1)
+        if fits(need, b - a) { return at }
+        // Try again where the next float ends.
+        let next = MAX_PX
+        for i in f.from.to_u64()..f.list.len() {
+            let end = f.list[i].at.y + f.list[i].at.h
+            if end > at + HAIR && end < next { next = end }
+        }
+        if next >= MAX_PX { return at }
+        at = next
+    }
+}
+
+/// `y`, or the end of the lowest float on `side` when that is lower.
+pub fn Floats.past(f: Floats, side: Side, y: f32) -> f32 {
+    let at = y
+    if side is .None { return at }
+    for i in f.from.to_u64()..f.list.len() {
+        let k = f.list[i]
+        if (k.left && (side is .Right)) || (!k.left && (side is .Left)) { continue }
+        at = greater(at, k.at.y + k.at.h)
+    }
+    at
+}
+
+/// Moves the floats from `mark` on, those of a box that came to stand `by` lower than it was laid out for.
+pub fn Floats.sink(mut f: Floats, mark: u64, by: f32) {
+    for i in mark..f.list.len() { f.list[i].at.y = f.list[i].at.y + by }
+}
+
+/// Gives float `b` its size: as narrow as its content allows.
+pub fn lay_float(mut l: Layout, t: Tree, b: u64, room: Room) { lay(mut l, t, b, Room { w: room.w, h: room.h, shrink: true }) }
+
+/// Places float `b`, already laid out (`lay_float`), in `host`, the `Flow` or `Lines` box around it. `room` is the
+/// inside of `host` as `lay_content` gives it, `y` the height in its content where the float is met: it goes
+/// there or lower, against its side, never above a float before it. Call it once for each float: what
+/// comes after stands beside it.
+pub fn place_float(mut l: Layout, t: Tree, b: u64, host: u64, room: Room, y: f32) {
+    let m = margins(t.style(b), room.w)
+    let left = !(t.boxes[b].stand is .Right)
+    let w = l.geo[b].w + m.across()
+    let h = l.geo[b].h + m.down()
+    let x0 = room.x
+    let x1 = room.x + room.w
+    let at = room.y + y
+    for i in l.floats.from.to_u64()..l.floats.list.len() { at = greater(at, l.floats.list[i].at.y) }
+    at = l.floats.past(t.style(b).clear, at)
+    at = l.floats.room_at(at, h, w, x0, x1)
+    let (a, e) = l.floats.free(at, h, x0, x1)
+    let x = if left { a } else { greater(a, e - w) }
+    if l.floats.list.len() - l.floats.from.to_u64() < MAX_FLOATS { l.floats.list.push(FloatBox { at: Rect { x, y: at, w, h }, left }) }
+    let inset = l.geo[host].inset
+    l.geo[b].x = inset.left + x - room.x + m.left
+    l.geo[b].y = inset.top + at - room.y + m.top
+}
+
+/// The end of the lowest float of the context, `y` when that is lower.
+pub fn Floats.bottom(f: Floats, y: f32) -> f32 { f.past(.Both, y) }

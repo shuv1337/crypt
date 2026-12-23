@@ -1,0 +1,1500 @@
+/// The types every stage of `page` shares, the bounds they all keep, and the few helpers they must
+/// agree on. Nothing here parses, measures or draws, and no `ui` type is named, so every stage up to
+/// painting checks with `std`, `letter` and `paper` alone.
+///
+/// Conventions, everywhere in this library:
+/// - Lengths are CSS pixels in `f32`, which are the toolkit's points. y grows downward.
+/// - Everything lives in flat arrays and names other things by index: `u32` where it is stored,
+///   `u64` where it is a parameter. `NONE` is "no index". A field documented as "1 + the index"
+///   uses 0 for none.
+/// - Trees are arrays in document order (a parent before its children) with `end`, one past the last
+///   descendant: the first child of `i` is `i + 1`, the next sibling of `c` is `end` of `c`, and a loop
+///   from the last entry to the first meets every child before its parent.
+/// - Colours are `0xAARRGGBB`; 0 is "none" and draws nothing. An opaque one is also a
+///   `paper` colour, so `paper.luma`, `paper.contrast` and `paper.readable` take it as it is.
+namespace page
+
+// ---- Bounds: every stage stops at these and says so (`truncated`) instead of growing. ----
+// The largest of 450 real messages: 214 KB, 1,781 elements, 71 deep, 14 tables deep, 425 rules.
+
+/// Bytes of HTML read.
+pub const MAX_INPUT: u64 = 2097152
+pub const MAX_NODES: u64 = 60000
+/// Open elements. A deeper element is not opened: its children join the deepest open one. Boxes are
+/// never deeper than twice this, which is what makes recursion over them safe.
+pub const MAX_DEPTH: u64 = 160
+/// Bytes kept of one attribute value, except `style`.
+pub const MAX_ATTR: u64 = 4096
+/// Bytes read of one `style` attribute.
+pub const MAX_INLINE: u64 = 16384
+/// Bytes of `<style>` text looked at, all blocks together.
+pub const MAX_CSS: u64 = 524288
+/// Bytes of `<style>` text Gmail applies: the block that crosses it and all later ones are dropped.
+pub const GMAIL_CSS: u64 = 16384
+pub const MAX_RULES: u64 = 16384
+pub const MAX_DECLS: u64 = 262144
+/// Steps selector matching may take over one message, so a sheet of giant selectors costs a blink.
+/// Past it no further rule matches.
+pub const MAX_MATCH: u64 = 20000000
+/// Distinct computed styles. Past it an element wears its parent's.
+pub const MAX_STYLES: u64 = 16384
+pub const MAX_BOXES: u64 = 120000
+pub const MAX_PIECES: u64 = 400000
+pub const MAX_LINKS: u64 = 2000
+pub const MAX_IMAGES: u64 = 2000
+/// Columns of one table; a cell past the last one joins it.
+pub const MAX_COLS: u64 = 256
+/// Floats that shape lines in one formatting context. A float past it is laid out as a block.
+pub const MAX_FLOATS: u64 = 256
+pub const MAX_FRAGS: u64 = 120000
+pub const MAX_MARKS: u64 = 60000
+/// No length, position or height is larger: past it `f32` has no pixels left to tell apart.
+pub const MAX_PX: f32 = 1000000.0
+
+/// How far over its room a thing may be and still fit: Chrome's layout unit, 1/64 of a pixel.
+pub const HAIR: f32 = 0.015625
+
+pub const NONE: u32 = 4294967295
+
+/// A byte range of a buffer (which one is said where it is used).
+@derive(Copy, Eq)
+pub struct Span { at: u32 = 0, len: u32 = 0 }
+
+pub fn Span.stop(s: Span) -> u64 { s.at.to_u64() + s.len.to_u64() }
+
+/// `n` entries of an array from `at`.
+@derive(Copy, Eq)
+pub struct Slice { at: u32 = 0, n: u32 = 0 }
+
+@derive(Copy, Eq)
+pub struct Rect { x: f32 = 0.0, y: f32 = 0.0, w: f32 = 0.0, h: f32 = 0.0 }
+
+/// One number per side.
+@derive(Copy, Eq)
+pub struct Quad { top: f32 = 0.0, right: f32 = 0.0, bottom: f32 = 0.0, left: f32 = 0.0 }
+
+// ---- The element tree (html.blood writes it) ----
+
+/// The elements something here treats by name. Every other element is `Other`: it is styled through
+/// its name like any element, and its box is what its style says.
+@derive(Copy, Eq)
+pub enum Tag {
+    /// Characters: `Node.text` in `Dom.text`, references decoded, whitespace as written.
+    Text
+    Html
+    Body
+    Div
+    P
+    Span
+    A
+    Img
+    Br
+    Wbr
+    Hr
+    Table
+    Caption
+    Colgroup
+    Col
+    Thead
+    Tbody
+    Tfoot
+    Tr
+    Td
+    Th
+    Ul
+    Ol
+    Li
+    H1
+    H2
+    H3
+    H4
+    H5
+    H6
+    Pre
+    Blockquote
+    Center
+    Font
+    Other
+}
+
+/// The attributes that are kept; any other is dropped while reading, so a selector that asks for one
+/// (`[data-ogsc]`, Outlook's) never matches.
+@derive(Copy, Eq)
+pub enum Key {
+    Style
+    Class
+    Id
+    Href
+    Src
+    Alt
+    Title
+    Width
+    Height
+    Align
+    Valign
+    Bgcolor
+    Background
+    Border
+    Cellpadding
+    Cellspacing
+    Colspan
+    Rowspan
+    Nowrap
+    Color
+    Face
+    Size
+    Text
+    Dir
+    Hspace
+    Vspace
+    Clear
+    Start
+    Value
+    Type
+    Span
+    Lang
+    Name
+    Role
+    /// Gmail drops it and shows the element; only what counts as a tracker asks.
+    Hidden
+}
+
+@derive(Copy)
+pub struct Attr {
+    key: Key
+    /// In `Dom.text`, references decoded. A `data:` address keeps only its media type.
+    value: Span
+}
+
+/// One element or one run of characters. 52 bytes.
+@derive(Copy)
+pub struct Node {
+    tag: Tag = Tag.Other
+    parent: u32 = NONE
+    /// One past the last node under it.
+    end: u32 = 0
+    /// The element just before it under the same parent, for `+` and `~`. Text is passed over.
+    prev: u32 = NONE
+    /// Its name, id and classes as numbers of `Dom.names` (0: none).
+    name: u32 = 0
+    id: u32 = 0
+    classes: Slice = Slice {}
+    attrs: Slice = Slice {}
+    /// `Text`: its characters, in `Dom.text`.
+    text: Span = Span {}
+    /// `A`: 1 + its index in `Source.links`. `Img`: 1 + its index in `Source.images`. Set by links.blood.
+    to: u32 = 0
+}
+
+/// Every name, id and class of a message once, as a number from 1 up. The style sheets only look
+/// names up, never add them: a selector naming a class no element has can never match, and is
+/// dropped while it is read.
+pub struct Names { ids: std.Map<str, u32> }
+
+pub fn Names.new() -> Names { Names { ids: std.Map.new<str, u32>() } }
+
+/// The number of `s`, giving it the next one when it is new.
+pub fn Names.add(mut n: Names, s: str) -> u32 {
+    let next = n.ids.len().to_u32() + 1
+    n.ids.ensure_str(s, next).to_u32() + 1
+}
+
+/// The number of `s`, 0 when no element carries it.
+pub fn Names.find(n: Names, s: str) -> u32 {
+    if n.ids.index_of_str_opt(s) is .Some(i) { i.to_u32() + 1 } else { 0 }
+}
+
+/// One `<style>` element: its text as written, and where it stood.
+@derive(Copy)
+pub struct StyleText {
+    /// In `Dom.text`.
+    css: Span
+    /// In the head, or before anything that opens the body. Gmail reads no others.
+    head: bool
+}
+
+/// The tree. `nodes[0]` is `html`, `nodes[1]` an empty `u` and `nodes[2]` is `body`, whether the message
+/// wrote them or not; every other node lies under `body`. The `u` is what Gmail leaves of the doctype, and
+/// senders aim at it: `u + .body .wide` is how a sheet says "in Gmail only". What never shows or could act (scripts, frames, controls, svg, head
+/// content) is not in it, and wrappers Gmail unwraps (`form`, `label`, `picture`...) leave only their
+/// children.
+pub struct Dom {
+    nodes: Vec<Node> = []
+    attrs: Vec<Attr> = []
+    /// Class numbers, element by element (`Node.classes`).
+    classes: Vec<u32> = []
+    /// Every text node's characters, every kept attribute value and every style text. Valid UTF-8.
+    text: str = ""
+    names: Names = Names.new()
+    styles: Vec<StyleText> = []
+    doctype: bool = false
+    /// A `color-scheme` or `supported-color-schemes` meta names dark.
+    dark_meta: bool = false
+    /// The first node of the quoted history (a `gmail_quote`, `blockquote type=cite`, Outlook's reply
+    /// header...), `NONE` when the message has none or is all quotation. See `quote_start`.
+    quote: u32 = NONE
+    dropped: u32 = 0
+    truncated: bool = false
+}
+
+// ---- Style sheets (css_parse.blood and defaults.blood write them, cascade.blood reads them) ----
+
+/// What one simple selector asks of an element.
+@derive(Copy, Eq)
+pub enum Test {
+    /// Never holds: a name the message does not have, `:hover`, a pseudo-element.
+    Never
+    /// `*`
+    Any
+    /// Its name, id or one of its classes is `Part.name`.
+    Tag
+    Id
+    Class
+    /// It has attribute `Part.key`; or its value is, holds the word, starts with, ends with or holds
+    /// `Part.value`.
+    Has
+    Is
+    Word
+    Starts
+    Ends
+    Holds
+    /// `:first-child`, `:last-child`, `:only-child`, `:nth-child(an+b)` (`Part.a`, `Part.b`).
+    First
+    Last
+    Only
+    Nth
+    /// `:link`: an `a` with an address.
+    Link
+    /// `:root`
+    Root
+}
+
+/// How the element a part tests stands to the one the part before it tested. Parts are kept from
+/// right to left, so matching walks outward from the element itself.
+@derive(Copy, Eq)
+pub enum Join {
+    /// The same element.
+    Same
+    /// Any ancestor.
+    Under
+    /// Its parent.
+    Child
+    /// The element just before it (`+`), or any before it (`~`).
+    Next
+    Later
+}
+
+@derive(Copy)
+pub struct Part {
+    asks: Test = Test.Any
+    join: Join = Join.Same
+    /// Inside `:not()`: it must not hold.
+    not: bool = false
+    key: Key = Key.Class
+    name: u32 = 0
+    /// In `Rules.text`.
+    value: Span = Span {}
+    a: i32 = 0
+    b: i32 = 0
+}
+
+/// One selector with its declarations: `h1, h2 {}` is two rules sharing one `decls`.
+@derive(Copy)
+pub struct Rule {
+    parts: Slice
+    decls: Slice
+    /// Specificity: ids * 65536 + classes, attributes and pseudo-classes * 256 + names.
+    rank: u32 = 0
+    /// 1 + its innermost `@media` in `Rules.media`, 0 for none.
+    media: u32 = 0
+}
+
+@derive(Copy, Eq)
+pub enum Scheme { Any, Light, Dark }
+
+/// One media query (the `and` of its features). A list is a chain through `or`; a block inside another
+/// one points at it with `outer`, and holds only when that holds too.
+@derive(Copy)
+pub struct Media {
+    /// `width` and `device-width`: both are the width the reader is asked with.
+    min_w: f32 = 0.0
+    max_w: f32 = MAX_PX
+    min_h: f32 = 0.0
+    max_h: f32 = MAX_PX
+    scheme: Scheme = Scheme.Any
+    /// `orientation`: 0 either, 1 portrait, 2 landscape.
+    turned: u8 = 0
+    /// A type or feature that never holds here (`print`, `not`, anything Gmail refuses).
+    never: bool = false
+    /// No query of the sender's: what waits for it is aimed at Gmail by its selector (`Dom.nodes[1]`), and holds in
+    /// `View.gmail`.
+    gmail: bool = false
+    /// 1 + the next query of the same list, 0 at its end.
+    or: u32 = 0
+    /// 1 + the first query of the `@media` around it, 0 for none.
+    outer: u32 = 0
+}
+
+/// The longhands that are computed; every other property is dropped while reading, and so is
+/// whatever Gmail removes (`position`, `transform`, flex and grid companions, negative margins...).
+/// A shorthand is read into all of its longhands.
+@derive(Copy, Eq)
+pub enum Prop {
+    // Text. FontSize comes first: every `em` of an element waits for it.
+    FontSize
+    FontFamily
+    FontWeight
+    FontStyle
+    FontStretch
+    LineHeight
+    Color
+    LetterSpacing
+    WordSpacing
+    TextAlign
+    TextIndent
+    TextTransform
+    TextDecoration
+    WhiteSpace
+    WordBreak
+    OverflowWrap
+    Direction
+    ListStyleType
+    ListStylePosition
+    BorderCollapse
+    /// Across, then down.
+    SpacingX
+    SpacingY
+    // The box.
+    Display
+    Float
+    Clear
+    VerticalAlign
+    BoxSizing
+    Overflow
+    TextOverflow
+    TableLayout
+    ObjectFit
+    ObjectX
+    ObjectY
+    Opacity
+    ColumnCount
+    ColumnGap
+    Width
+    Height
+    MinWidth
+    MaxWidth
+    MinHeight
+    MaxHeight
+    MarginTop
+    MarginRight
+    MarginBottom
+    MarginLeft
+    PaddingTop
+    PaddingRight
+    PaddingBottom
+    PaddingLeft
+    BorderTopWidth
+    BorderRightWidth
+    BorderBottomWidth
+    BorderLeftWidth
+    BorderTopStyle
+    BorderRightStyle
+    BorderBottomStyle
+    BorderLeftStyle
+    BorderTopColor
+    BorderRightColor
+    BorderBottomColor
+    BorderLeftColor
+    RadiusTopLeft
+    RadiusTopRight
+    RadiusBottomRight
+    RadiusBottomLeft
+    BackgroundColor
+    BackgroundImage
+    BackgroundX
+    BackgroundY
+    BackgroundWidth
+    BackgroundHeight
+    BackgroundRepeat
+    /// Gmail forgets it and nothing is laid out by it: links.blood asks what the sender hides.
+    Visibility
+}
+
+/// Every keyword a kept property takes. One list for all of them: which ones a property accepts is
+/// css_parse.blood's to check, so the cascade never meets a word that means nothing there.
+@derive(Copy, Eq)
+pub enum Word {
+    Auto
+    None
+    Normal
+    // Sides and alignment. The `Box` words are the block-aligning values of `<center>` and `align=`.
+    Left
+    Right
+    Center
+    Both
+    Start
+    End
+    Justify
+    BoxLeft
+    BoxCenter
+    BoxRight
+    Top
+    Middle
+    Bottom
+    Baseline
+    Sub
+    Super
+    TextTop
+    TextBottom
+    // display
+    Block
+    Inline
+    InlineBlock
+    ListItem
+    Flex
+    InlineFlex
+    Table
+    InlineTable
+    Caption
+    ColumnGroup
+    Column
+    HeadGroup
+    RowGroup
+    FootGroup
+    Row
+    Cell
+    // Text
+    Bolder
+    Lighter
+    Italic
+    Upper
+    Lower
+    Title
+    NoWrap
+    Pre
+    PreWrap
+    PreLine
+    BreakWord
+    BreakAll
+    KeepAll
+    Anywhere
+    Smaller
+    Larger
+    Ltr
+    Rtl
+    Dots
+    // Tables, boxes, borders
+    Collapse
+    Separate
+    Fixed
+    BorderBox
+    ContentBox
+    Hidden
+    Visible
+    Solid
+    Dashed
+    Dotted
+    Double
+    Groove
+    Ridge
+    Inset
+    Outset
+    // Pictures
+    Fill
+    Contain
+    Cover
+    ScaleDown
+    Repeat
+    RepeatX
+    RepeatY
+    NoRepeat
+    // Lists
+    Disc
+    Circle
+    Square
+    Decimal
+    LowerAlpha
+    UpperAlpha
+    LowerRoman
+    UpperRoman
+    Inside
+    Outside
+    /// `currentcolor`
+    Current
+    /// The reader's link colour (`View.link`): only the browser's own sheet says it.
+    LinkInk
+}
+
+/// A length as written: a sum with one part per unit, so `calc()` needs no tree. Absolute units are
+/// already pixels; angles, times and unknown units never get this far.
+@derive(Copy, Eq)
+pub struct Dim {
+    px: f32 = 0.0
+    /// Hundredths of whatever the property takes percentages of.
+    pct: f32 = 0.0
+    em: f32 = 0.0
+    rem: f32 = 0.0
+    ex: f32 = 0.0
+    vw: f32 = 0.0
+    vh: f32 = 0.0
+}
+
+@derive(Copy, Eq)
+pub enum Value {
+    Inherit
+    /// `initial`; `unset` is read as this or as `Inherit`, by what the property is.
+    Initial
+    /// `revert`: what the element had before any rule of the sender's.
+    Revert
+    Word { w: Word }
+    /// A plain number: a weight, a line height, an opacity.
+    Number { n: f32 }
+    /// `Rules.dims[at]`
+    Size { at: u32 }
+    /// `clamp()`, `min()`, `max()`: `dims[at + 1]` kept between `dims[at]` and `dims[at + 2]`.
+    Range { at: u32 }
+    Color { c: u32 }
+    /// A font stack: `Rules.stacks[at]`.
+    Stack { at: u32 }
+    /// `text-decoration`: `DECO_*` bits; 0 is `none`. Its colour, when it names one, else 0.
+    Lines { bits: u8, ink: u32 }
+    /// A background picture or gradient: `Rules.grounds[at]`.
+    Ground { at: u32 }
+}
+
+@derive(Copy)
+pub struct Decl {
+    prop: Prop
+    important: bool = false
+    value: Value
+}
+
+/// One stop of a gradient: how far along (0 to 1, below 0 when the sender left it to be shared out)
+/// and its colour. In `Rules.stops` it lies `px` pixels past `at` besides; display.blood, which knows how long
+/// the way is, counts them in, and in `Page.stops` there are none.
+@derive(Copy)
+pub struct Stop { at: f32 = -1.0, ink: u32 = 0, px: f32 = 0.0 }
+
+/// A `url()` or a gradient named by a background.
+@derive(Copy)
+pub struct Ground {
+    /// 1 + its index in `Source.images` (set by links.blood), 0 for a gradient.
+    image: u32 = 0
+    /// The address, in `Rules.text`.
+    url: Span = Span {}
+    /// `Rules.stops`; empty for a picture.
+    stops: Slice = Slice {}
+    /// Degrees clockwise from upward: 180 runs from top to bottom.
+    angle: f32 = 180.0
+    radial: bool = false
+}
+
+/// What Gmail's filter did to the style blocks; the reference tool counts the same things.
+@derive(Copy, Eq)
+pub struct Filtered {
+    blocks: u32 = 0
+    kept: u32 = 0
+    dropped_body: u32 = 0
+    dropped_size: u32 = 0
+    dropped_error: u32 = 0
+    bytes: u32 = 0
+    /// `@media` blocks asking for dark that kept at least one rule. They count, and apply, even from a
+    /// block Gmail drops: the app uses a sender's dark styles, Gmail does not.
+    dark_rules: u32 = 0
+}
+
+/// Every declaration that can touch the message, whatever it came from, in one form.
+pub struct Rules {
+    /// The browser's own rules (defaults.blood) first, then the sender's, in source order.
+    list: Vec<Rule> = []
+    /// How many of `list` are the browser's.
+    own: u32 = 0
+    parts: Vec<Part> = []
+    decls: Vec<Decl> = []
+    dims: Vec<Dim> = []
+    media: Vec<Media> = []
+    /// Per node: what its attributes (`width`, `bgcolor`, `cellpadding`...) mean, as declarations. They
+    /// rank under every sender rule.
+    hints: Vec<Slice> = []
+    /// Per node: its `style` attribute.
+    inline: Vec<Slice> = []
+    /// Distinct `font-family` values as written, 0 the reader's own.
+    stacks: Vec<str> = []
+    grounds: Vec<Ground> = []
+    stops: Vec<Stop> = []
+    /// Addresses and attribute values selectors and grounds point into.
+    text: str = ""
+    /// The message says it has dark styles: by a meta, or `color-scheme: dark` in a sheet.
+    dark_declared: bool = false
+    filtered: Filtered = Filtered {}
+    truncated: bool = false
+}
+
+/// What is read from a message once and kept beside it while it is open.
+pub struct Source {
+    dom: Dom
+    rules: Rules
+    /// Every address a link carries and every picture, in document order, with the warnings and the
+    /// privacy marks already set (links.blood). Decided once: never per width, never per colour.
+    links: Vec<paper.Link> = []
+    images: Vec<paper.Image> = []
+}
+
+// ---- What a page is asked for with ----
+
+/// The pane, the page's own colours and Gmail's base font.
+@derive(Copy, Eq)
+pub struct View {
+    /// The room there is: the page's width in pixels.
+    w: f32
+    /// What media queries are told. Gmail tells them the browser window's width, not the message
+    /// column's; `make` in page.blood picks it.
+    media_w: f32
+    media_h: f32 = 900.0
+    /// Whether `prefers-color-scheme: dark` holds.
+    dark: bool = false
+    /// Whether what a sender says to Gmail alone is meant. Gmail reads no dark styles, so who writes both says something else
+    /// there to everyone else.
+    gmail: bool = true
+    /// The page, its text and its links where the sender said nothing.
+    canvas: u32 = 0xffffffff
+    ink: u32 = 0xff222222
+    link: u32 = 0xff1155cc
+    /// The face (a family of fonts.blood, Arial), size and line height of text the sender set nothing for.
+    family: u16 = 1
+    size: f32 = 13.0
+    leading: f32 = 1.5
+}
+
+/// The faces the host registered, by family, weight and slant (fonts.blood reads and writes it).
+/// 0 is a face that is not there, except in the system family, whose regular slot is 0.
+@derive(Copy)
+pub struct Faces {
+    slots: [u8; 384] = [0; 384]
+    /// Which family each slot belongs to.
+    family: [u8; 256] = [0; 256]
+    /// The system's narrow faces: regular, bold and black. 0 where it has none.
+    narrow: [u8; 3] = [0; 3]
+    /// The families that were asked for so far, one bit each, there or not.
+    tried: u64 = 0
+}
+
+/// One face at one size, as Chrome counts it: whole pixels above and below the baseline.
+@derive(Copy, Eq)
+pub struct Metrics {
+    ascent: f32
+    descent: f32
+    /// A line of `line-height: normal`.
+    normal: f32
+    /// The height of an x: `ex`, and what `vertical-align: middle` is half of.
+    x_height: f32
+    /// How far under this baseline the host sets text whose box is `ascent + descent` high: it goes by the font's
+    /// own figures, not whole pixels.
+    lean: f32 = 0.0
+}
+
+/// What setting text asks of a font. The app answers with its window's faces (`HostMeasure`), a
+/// check without a window with a table (`TableMeasure`); both are in fonts.blood. Only measure.blood,
+/// query.blood and tools ask: layout itself works on numbers already taken.
+pub trait Measure {
+    /// The advance in pixels of `text` on one line in face `slot` at `px`, kerning included.
+    fn width(m: Self, text: [u8], slot: u8, px: f32) -> f32
+    fn metrics(m: Self, slot: u8, px: f32) -> Metrics
+}
+
+// ---- Computed style (cascade.blood writes it, everything after reads it) ----
+
+/// A computed length: `px + pct` hundredths of its base, or `auto` (`none` for a maximum). What a
+/// percentage is taken of is the reader's business: `of(base)`.
+@derive(Copy, Eq, Hash)
+pub struct Len { px: f32 = 0.0, pct: f32 = 0.0, kind: LenKind = LenKind.Px }
+
+@derive(Copy, Eq, Hash)
+pub enum LenKind { Auto, Px, Pct }
+
+pub fn Len.auto() -> Len { Len { kind: .Auto } }
+
+pub fn Len.fixed(px: f32) -> Len { Len { px } }
+
+pub fn Len.part(pct: f32) -> Len { Len { pct, kind: .Pct } }
+
+pub fn Len.is_auto(l: Len) -> bool { l.kind is .Auto }
+
+/// Whether it has a percentage in it (also 0%), so it means nothing until its base is known.
+pub fn Len.is_part(l: Len) -> bool { l.kind is .Pct }
+
+/// Its pixels against `base`; 0 for `auto`.
+pub fn Len.of(l: Len, base: f32) -> f32 {
+    match l.kind {
+        .Auto => 0.0
+        .Px => l.px
+        .Pct => l.px + l.pct * base / 100.0
+    }
+}
+
+@derive(Copy, Eq, Hash)
+pub struct Sides { top: Len = Len {}, right: Len = Len {}, bottom: Len = Len {}, left: Len = Len {} }
+
+@derive(Copy, Eq, Hash)
+pub struct Corners { tl: Len = Len {}, tr: Len = Len {}, br: Len = Len {}, bl: Len = Len {} }
+
+@derive(Copy, Eq, Hash)
+pub enum PenKind { None, Hidden, Solid, Dashed, Dotted, Double, Groove, Ridge, Inset, Outset }
+
+/// One side of a border. `w` is 0 whenever `kind` draws nothing.
+@derive(Copy, Eq, Hash)
+pub struct Pen { w: f32 = 0.0, ink: u32 = 0, kind: PenKind = PenKind.None }
+
+@derive(Copy, Eq, Hash)
+pub struct Border { top: Pen = Pen {}, right: Pen = Pen {}, bottom: Pen = Pen {}, left: Pen = Pen {} }
+
+@derive(Copy, Eq, Hash)
+pub enum Display {
+    None
+    Inline
+    Block
+    ListItem
+    InlineBlock
+    Flex
+    InlineFlex
+    Table
+    InlineTable
+    Caption
+    ColumnGroup
+    Column
+    HeadGroup
+    RowGroup
+    FootGroup
+    Row
+    Cell
+}
+
+/// Which side a box floats to, or which floats it clears.
+@derive(Copy, Eq, Hash)
+pub enum Side { None, Left, Right, Both }
+
+/// `text-align`. The `Box` values come from `<center>` and `align=` only: they set lines like their plain
+/// namesakes and also place block children narrower than their parent; a table resets them to
+/// `Start`.
+@derive(Copy, Eq, Hash)
+pub enum Align { Start, End, Left, Right, Center, Justify, BoxLeft, BoxCenter, BoxRight }
+
+@derive(Copy, Eq, Hash)
+pub enum VAlign {
+    Baseline
+    Top
+    Middle
+    /// Its middle on the baseline itself, without half an x over it: `<img align="middle">`, and
+    /// `-webkit-baseline-middle` in signatures.
+    Center
+    Bottom
+    TextTop
+    TextBottom
+    Sub
+    Super
+    /// `Style.raise` above the baseline (a percentage is of the line height).
+    By
+}
+
+@derive(Copy, Eq, Hash)
+pub enum Space { Normal, NoWrap, Pre, PreWrap, PreLine }
+
+/// `overflow-wrap`: whether a word that fits no line may be cut (`BreakWord`), and whether that also
+/// makes its box narrower when widths are worked out (`Anywhere`).
+@derive(Copy, Eq, Hash)
+pub enum Wrap { Normal, BreakWord, Anywhere }
+
+/// `word-break`. `BreakWord` is `overflow-wrap: anywhere` under another name.
+@derive(Copy, Eq, Hash)
+pub enum Breaks { Normal, BreakAll, KeepAll, BreakWord }
+
+@derive(Copy, Eq, Hash)
+pub enum Case { None, Upper, Lower, Title }
+
+@derive(Copy, Eq, Hash)
+pub enum LineHeight {
+    Normal
+    /// Times the element's own size; inherited as the number.
+    Times { n: f32 }
+    Px { px: f32 }
+}
+
+@derive(Copy, Eq, Hash)
+pub enum Bullet { None, Disc, Circle, Square, Decimal, LowerAlpha, UpperAlpha, LowerRoman, UpperRoman }
+
+/// How a picture fills its box (`object-fit`, and `background-size: cover` or `contain`).
+@derive(Copy, Eq, Hash)
+pub enum Fit { Fill, Contain, Cover, None, ScaleDown }
+
+@derive(Copy, Eq, Hash)
+pub enum Repeat { Both, X, Y, None }
+
+pub const DECO_UNDER: u8 = 1
+pub const DECO_STRIKE: u8 = 2
+pub const DECO_OVER: u8 = 4
+
+/// An element's computed style: every value absolute except the percentages layout must resolve.
+/// Interned: elements that look alike share one (`Styles.of`).
+@derive(Copy, Eq, Hash)
+pub struct Style {
+    // ---- Inherited ----
+    color: u32 = 0xff222222
+    /// Font size in pixels; 0 is allowed and common (it closes the gaps between pictures).
+    size: f32 = 13.0
+    line: LineHeight = LineHeight.Times { n: 1.5 }
+    /// Its font stack, in `Rules.stacks`, and the family of fonts.blood that stack comes to here.
+    stack: u16 = 0
+    family: u16 = 0
+    italic: bool = false
+    /// `font-stretch` asks for narrow letters.
+    narrow: bool = false
+    weight: u16 = 400
+    letter: f32 = 0.0
+    word: f32 = 0.0
+    align: Align = Align.Start
+    indent: Len = Len {}
+    case: Case = Case.None
+    space: Space = Space.Normal
+    /// The reader's page starts from `BreakWord`, as Gmail's does.
+    wrap: Wrap = Wrap.BreakWord
+    breaks: Breaks = Breaks.Normal
+    rtl: bool = false
+    bullet: Bullet = Bullet.Disc
+    bullet_inside: bool = false
+    collapse: bool = false
+    /// `border-spacing`, across and down.
+    spacing_x: f32 = 0.0
+    spacing_y: f32 = 0.0
+    /// Lines drawn with its text, its ancestors' included (`DECO_*`), and the colour of the one that
+    /// started them. Not handed into floats and inline-blocks.
+    deco: u8 = 0
+    deco_ink: u32 = 0
+    // ---- Its own ----
+    /// Final: a float or a flex container's child is already a block.
+    display: Display = Display.Inline
+    float: Side = Side.None
+    clear: Side = Side.None
+    valign: VAlign = VAlign.Baseline
+    raise: Len = Len {}
+    /// `box-sizing: border-box`
+    border_box: bool = false
+    /// `overflow` is not `visible`: it clips, and starts its own formatting context.
+    clip: bool = false
+    dots: bool = false
+    /// `table-layout: fixed`
+    fixed: bool = false
+    fit: Fit = Fit.Fill
+    /// `object-position`: where a picture stands in a box it does not fill, and which part of it shows in one it overflows.
+    fit_x: Len = Len { pct: 50.0, kind: LenKind.Pct }
+    fit_y: Len = Len { pct: 50.0, kind: LenKind.Pct }
+    opacity: f32 = 1.0
+    /// `column-count`: how many columns its blocks are set in, 0 for `auto`.
+    columns: u8 = 0
+    /// Below 0 for `normal`: none between the items of a row, the type's size between columns.
+    column_gap: f32 = -1.0
+    w: Len = Len { kind: LenKind.Auto }
+    h: Len = Len { kind: LenKind.Auto }
+    min_w: Len = Len {}
+    min_h: Len = Len {}
+    /// `Auto` is `none`.
+    max_w: Len = Len { kind: LenKind.Auto }
+    max_h: Len = Len { kind: LenKind.Auto }
+    margin: Sides = Sides {}
+    pad: Sides = Sides {}
+    border: Border = Border {}
+    radii: Corners = Corners {}
+    fill: u32 = 0
+    /// 1 + its background picture or gradient in `Styles.backs`, 0 for none.
+    back: u32 = 0
+    /// Its pixel widths are wishes: it is set no wider than its room for stating one. Only in what does not fit a pane
+    /// without sideways scrolling, and only from fit.blood.
+    tight: bool = false
+}
+
+/// Where and how large a background picture or gradient is set.
+@derive(Copy, Eq)
+pub struct Backdrop {
+    /// `Rules.grounds`
+    ground: u32
+    x: Len = Len {}
+    y: Len = Len {}
+    /// `Fill` sizes it by `w` and `h`; `Contain` and `Cover` by the box.
+    fit: Fit = Fit.Fill
+    w: Len = Len { kind: LenKind.Auto }
+    h: Len = Len { kind: LenKind.Auto }
+    repeat: Repeat = Repeat.Both
+}
+
+/// The cascade's result for one media width and one of light or dark.
+pub struct Styles {
+    /// Per node, its style in `list`; a text node has its parent's.
+    of: Vec<u32> = []
+    list: Vec<Style> = []
+    backs: Vec<Backdrop> = []
+    /// Elements some rule under `prefers-color-scheme: dark` applied to: 0 means the sender's dark
+    /// styles, if any, change nothing.
+    dark_hits: u32 = 0
+    /// Which of `Rules.media` hold. A view under which the same ones hold, when `viewport` is false, has
+    /// this very cascade: only layout is to be done again.
+    holds: Vec<bool> = []
+    /// Some length was given in `vw` or `vh`.
+    viewport: bool = false
+}
+
+// ---- Boxes (boxes.blood builds them, measure.blood measures them) ----
+
+/// What a box holds, and so which file lays it out.
+@derive(Copy, Eq)
+pub enum BoxKind {
+    /// Block-level boxes one under another, and floats: block.blood.
+    Flow
+    /// Text and inline-level boxes set in lines, and floats: inline.blood.
+    Lines
+    /// `Row` boxes, and `Flow` or `Lines` boxes that are captions: table.blood. Row groups are not
+    /// boxes: their rows stand in the table in the order they are shown.
+    Table
+    /// Cells: `Flow` or `Lines` boxes.
+    Row
+    /// Items side by side: flex.blood.
+    Flex
+    /// A picture: no children.
+    Picture
+    // Only inside `Lines`:
+    /// An inline element: its children are set in the same lines as its neighbours.
+    Inline
+    /// Characters: `Box.at..Box.stop`, cut into `Box.pieces`.
+    Text
+    /// `<br>`
+    Break
+}
+
+/// How a box stands in its parent.
+@derive(Copy, Eq)
+pub enum Stand {
+    /// Under the box before it.
+    Block
+    /// On a line. An inline-level box that is not `Inline`, `Text` or `Break` is an atom: a picture, an
+    /// inline-block, an inline table.
+    Inline
+    /// Out of the flow, against one side.
+    Left
+    Right
+    /// Where its parent's own rule puts it: a table's rows, cells and captions, a flex item.
+    Part
+}
+
+/// One box. Boxes with nothing in them that take no room are not made; `display: none` never is.
+@derive(Copy)
+pub struct Box {
+    kind: BoxKind = BoxKind.Flow
+    stand: Stand = Stand.Block
+    /// Its element, `NONE` for a box made up to hold others.
+    node: u32 = NONE
+    /// In `Tree.styles`. A made-up box has a style of its own there: inherited values from its parent,
+    /// everything else initial.
+    style: u32 = 0
+    parent: u32 = NONE
+    end: u32 = 0
+    /// The characters under it, in `Tree.text`.
+    at: u32 = 0
+    stop: u32 = 0
+    /// `Text`: in `Tree.pieces`. Of anything else at most one, of no text: its level on a line (bidi.blood), and how
+    /// wide the three dots are that its own lines may end in, or the marker a list item has on its first line.
+    pieces: Slice = Slice {}
+    /// 1 + the link it is in, 0 for none; 1 + its picture, 0 for none (`Source.links`, `Source.images`).
+    link: u32 = 0
+    image: u32 = 0
+    /// `Table`: its entry in `Tree.grids`. `Row`: 1 + the element of its section, 0 for none. `display: list-item`: its
+    /// number. `Inline`: `SPLIT_*` of boxes.blood.
+    num: u32 = 0
+}
+
+/// A line may end after it.
+pub const PIECE_END: u8 = 1
+/// A line must end after it (a newline that is kept).
+pub const PIECE_HARD: u8 = 2
+/// It is spaces that are kept (`pre-wrap`): they hang over the line's end instead of moving down.
+pub const PIECE_HANG: u8 = 4
+/// It may be cut between any two characters when it fits no line by itself.
+pub const PIECE_CUT: u8 = 8
+/// `PIECE_CUT`, and its cut width is what counts when widths are worked out (`anywhere`).
+pub const PIECE_SOFT: u8 = 16
+// The three bits above are bidi.blood's: `Piece.level`.
+
+/// The least a line moves: characters of one text box with no place to break inside. Widths include
+/// letter spacing; they are taken once, by measure.blood, and are all layout knows of a font.
+@derive(Copy)
+pub struct Piece {
+    /// In `Tree.text`, without the space after it.
+    at: u32
+    len: u32
+    flags: u8 = 0
+    w: f32 = 0.0
+    /// The one collapsed space after it, 0 when there is none; below 0, how much nearer the next piece stands
+    /// where none parts them. It goes when a line ends here.
+    gap: f32 = 0.0
+    /// 1 + the first of its offsets in `Tree.cuts`, 0 when it has none (see `piece_cut`).
+    cut: u32 = 0
+}
+
+/// What a style's text needs of a line, one per entry of `Tree.styles`.
+@derive(Copy)
+pub struct Strut {
+    /// The host's face.
+    slot: u8 = 0
+    /// The font box: whole pixels above and below the baseline.
+    ascent: f32 = 0.0
+    descent: f32 = 0.0
+    /// The line box: the same with the line height's leading shared out, above rounded down.
+    above: f32 = 0.0
+    below: f32 = 0.0
+    x_height: f32 = 0.0
+    /// `Metrics.lean`
+    lean: f32 = 0.0
+    /// The face is lighter than its family's regular one.
+    light: bool = false
+}
+
+/// The least and the most a box's content asks for: its widest unbreakable thing, and its longest line
+/// with no soft breaks. Content widths, the same for every kind of box: its padding and border are not in
+/// them, nor its own `width`, except a table's and a picture's in pixels, whose content is that wide. A
+/// percentage inside counts as `auto` (on a picture, as 0 for `min`). `outer_bounds` adds the rest.
+@derive(Copy, Eq)
+pub struct Bounds { min: f32 = 0.0, max: f32 = 0.0 }
+
+/// A table's rows and columns, worked out once.
+@derive(Copy)
+pub struct Grid {
+    box: u32
+    rows: u32 = 0
+    cols: u32 = 0
+    /// Its cells in `Tree.slots`, row by row.
+    slots: Slice = Slice {}
+    /// Its columns in `Tree.columns`.
+    columns: Slice = Slice {}
+}
+
+/// Where a cell stands in its table. Spans are already cut to the rows and columns there are; `span` is the
+/// `colspan` it was written with.
+@derive(Copy)
+pub struct Slot { box: u32, row: u32, col: u32, rows: u32 = 1, cols: u32 = 1, span: u32 = 1 }
+
+/// What a column asks for. `w` is its `<col>`'s width; the rest is table.blood's to fill and read.
+@derive(Copy)
+pub struct Column {
+    w: Len = Len { kind: LenKind.Auto }
+    min: f32 = 0.0
+    max: f32 = 0.0
+    /// The largest percentage a cell in it asks for, 0 for none.
+    pct: f32 = 0.0
+    /// Some cell in it states a pixel width.
+    held: bool = false
+    /// No cell starts in it and no `<col>` gives it a width: it takes no room and no spacing.
+    merged: bool = false
+}
+
+/// Everything layout reads. Made once for a cascade; no width is in it.
+pub struct Tree {
+    /// `boxes[0]` is the page: a made-up box round `html`'s, as wide as the page is asked for.
+    boxes: Vec<Box> = []
+    /// The cascade's styles, then those of made-up boxes.
+    styles: Vec<Style> = []
+    backs: Vec<Backdrop> = []
+    /// The message as a person would copy it: whitespace collapsed, one line per block or `<br>`, an
+    /// empty line round a paragraph, tabs between a row's cells. What a sheet of pictures says by its
+    /// descriptions is not in it. Every byte range after this stage points here.
+    text: str = ""
+    pieces: Vec<Piece> = []
+    /// Offsets of the places a long piece may be cut at: see `piece_cut`.
+    cuts: Vec<Cut> = []
+    /// Per style.
+    struts: Vec<Strut> = []
+    /// Per box: what its content asks for.
+    bounds: Vec<Bounds> = []
+    grids: Vec<Grid> = []
+    slots: Vec<Slot> = []
+    columns: Vec<Column> = []
+    /// Per picture of the message, its own size in pixels, `(0, 0)` when it is not known yet.
+    natural: Vec<Area> = []
+    /// The box the quoted history starts with, `NONE` for none.
+    quote: u32 = NONE
+    truncated: bool = false
+}
+
+@derive(Copy, Eq)
+pub struct Area { w: f32 = 0.0, h: f32 = 0.0 }
+
+/// The first `len` bytes of a piece are `w` wide.
+@derive(Copy)
+pub struct Cut { len: u32, w: f32 }
+
+/// The style of box `b`, borrowed.
+pub fn Tree.style(t: Tree, b: u64) -> view Style { t.styles[t.boxes[b].style.to_u64()] }
+
+/// The same, copied: for a caller that changes the tree while it reads it.
+pub fn Tree.style_copy(t: Tree, b: u64) -> Style { t.styles[t.boxes[b].style.to_u64()] }
+
+/// What box `b`'s own text needs of a line.
+pub fn Tree.strut(t: Tree, b: u64) -> view Strut { t.struts[t.boxes[b].style.to_u64()] }
+
+// ---- Layout (block, inline, table and flex write it) ----
+
+/// Where a box came to stand. Places are relative to the parent box's border box, so moving a box
+/// moves everything in it.
+@derive(Copy)
+pub struct Geo {
+    /// Its border box. `Inline`, `Text` and `Break` boxes stay all 0: their places are `Run`s and `Strip`s,
+    /// and an atom's place is relative to the `Lines` box around it.
+    x: f32 = 0.0
+    y: f32 = 0.0
+    w: f32 = 0.0
+    h: f32 = 0.0
+    /// Border and padding, resolved.
+    inset: Quad = Quad {}
+    /// How far everything in it is moved down besides: a cell's `vertical-align`.
+    drop: f32 = 0.0
+    /// The baselines of its first and last line under its top edge (`drop` not counted), below 0 when
+    /// it has none.
+    first: f32 = -1.0
+    last: f32 = -1.0
+    /// The margins that stick out of it once they have collapsed with its children's.
+    above: f32 = 0.0
+    below: f32 = 0.0
+    /// `Lines`: its lines, in `Layout.lines`. `Table`: its lines between cells, in `Layout.rulings`. What is
+    /// in those lists but named by no box is left over from an earlier try and counts for nothing, so a
+    /// box may be laid out again (another width, a stretched height) and the last time holds.
+    made: Slice = Slice {}
+}
+
+/// One line. Places are relative to the border box of `box`, the `Lines` box it is in.
+@derive(Copy)
+pub struct Line {
+    box: u32
+    y: f32
+    h: f32
+    /// Its baseline under the border box's top.
+    base: f32
+    /// In `Layout.runs` and `Layout.strips`.
+    runs: Slice = Slice {}
+    strips: Slice = Slice {}
+}
+
+/// The stretch of one text box that stands on one line: `Tree.text[at..stop]`. Words of one text box
+/// that stand together are one run (justified lines have one for each).
+@derive(Copy)
+pub struct Run {
+    box: u32
+    line: u32
+    at: u32
+    stop: u32
+    /// Relative to the `Lines` box, like the line.
+    x: f32
+    w: f32
+    /// Where its own baseline is: the line's, moved by `vertical-align`.
+    base: f32
+    /// It was cut to fit (`text-overflow: ellipsis`) and is followed by three dots.
+    dots: bool = false
+}
+
+/// An inline element's part on one line, padding and border included: what its background, border
+/// and corners are drawn on. Relative to the `Lines` box.
+@derive(Copy)
+pub struct Strip {
+    box: u32
+    line: u32
+    at: Rect
+    /// Whether its left and right sides are really its own, not where a line cut it.
+    opens: bool = true
+    closes: bool = true
+}
+
+/// A line drawn between the cells of a table with collapsed borders, relative to the table's box.
+@derive(Copy)
+pub struct Ruling { box: u32, at: Rect, ink: u32, kind: PenKind }
+
+/// The space a float takes, margins included, in the coordinates of its formatting context.
+@derive(Copy)
+pub struct FloatBox { at: Rect, left: bool }
+
+/// The floats of the formatting context being laid out: `list[from..]`. Those before `from` belong to
+/// contexts around it. See floats.blood.
+pub struct Floats { list: Vec<FloatBox> = [], from: u32 = 0 }
+
+/// Every box's place for one width.
+pub struct Layout {
+    /// Per box.
+    geo: Vec<Geo> = []
+    lines: Vec<Line> = []
+    /// Line by line; `Run.at` is the order they are read in.
+    runs: Vec<Run> = []
+    strips: Vec<Strip> = []
+    rulings: Vec<Ruling> = []
+    floats: Floats = Floats {}
+}
+
+/// What a box is told when it is laid out.
+@derive(Copy)
+pub struct Room {
+    /// The content width of the box it stands in: what an automatic width fills and percentages are
+    /// taken of.
+    w: f32
+    /// That box's content height when it is known beforehand, below 0 when it is not: percentages of
+    /// it are then `auto`.
+    h: f32 = -1.0
+    /// An automatic width is as narrow as the content allows (a float, an inline-block), not as wide as
+    /// the room.
+    shrink: bool = false
+    /// Its border box is this wide whatever its style says (a cell, a flex item); below 0: by its style.
+    set_w: f32 = -1.0
+    /// Its border box is at least this tall.
+    set_h: f32 = -1.0
+    /// Its border, when a collapsed table decided it.
+    pens: Option<Quad> = Option.None
+    /// Where its border box stands in the formatting context around it. Only a box that shares that
+    /// context (`opens_context` is false) reads it, to find the floats beside its lines.
+    x: f32 = 0.0
+    y: f32 = 0.0
+}
+
+// ---- The page (display.blood writes it; paint, query and the host read it) ----
+
+/// How a stretch of text is set. Interned, so recolouring a page touches a few of these, not every
+/// word.
+@derive(Copy, Eq, Hash)
+pub struct Look {
+    slot: u8 = 0
+    family: u16 = 0
+    italic: bool = false
+    /// `Strut.light`
+    light: bool = false
+    /// `DECO_*`
+    deco: u8 = 0
+    /// What stands behind the text besides `ground`: 0 nothing, 1 a picture, 2 a gradient.
+    over: u8 = 0
+    weight: u16 = 400
+    stack: u16 = 0
+    size: f32 = 13.0
+    letter: f32 = 0.0
+    /// Opaque: opacity and see-through colours are already mixed with `ground`.
+    ink: u32 = 0
+    deco_ink: u32 = 0
+    /// The colour behind it, all backgrounds mixed: what contrast is judged against.
+    ground: u32 = 0
+    /// `Metrics.lean`, as a share of `size`.
+    lean: f32 = 0.0
+}
+
+/// Text that is seen, in reading order: `Page.text[start..end]` in one look on one line.
+@derive(Copy)
+pub struct Frag {
+    start: u32
+    end: u32
+    /// The font box: ascent above the baseline to descent below it.
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+    base: f32
+    look: u32
+    /// 1 + its link, 0 for none.
+    link: u32 = 0
+    /// 1 + its clip in `Page.clips`, 0 for none.
+    clip: u32 = 0
+    /// The line it stands on, numbered from the top of the reading order: frags with one number are
+    /// side by side on one line of one block.
+    line: u32 = 0
+    /// Its block, in `Page.blocks`.
+    block: u32 = 0
+    dots: bool = false
+    /// It lies over a picture, and so the lines under and through it do (`Mark.lifted`).
+    lifted: bool = false
+    /// Its parts in `Page.chips`, none when the font alone says where its letters go.
+    chips: Slice = Slice {}
+}
+
+/// A part of a frag that is drawn by itself: letters that are spaced, words that are, a colour emoji. Its
+/// bytes of `Page.text`, and where it starts and how wide the font sets it, in shares of `Frag.w`.
+@derive(Copy)
+pub struct Chip { start: u32, end: u32, x: f32, w: f32, emoji: bool = false }
+
+@derive(Copy, Eq)
+pub enum MarkKind {
+    /// The rectangle in `Mark.ink`.
+    Fill
+    /// `Page.frames[of]`: a border.
+    Frame
+    /// `Page.blends[of]`: a gradient.
+    Blend
+    /// Picture `of` of `Page.images` in the rectangle, by `Mark.fit`.
+    Picture
+    /// Picture `of` behind a box, placed and repeated by `Page.tiles[tile]`.
+    Backdrop
+    /// A list item's marker in `Mark.look`: `bullet`, or the number `of`. Drawn, never selected or copied.
+    Bullet
+}
+
+@derive(Copy, Eq)
+pub struct Radii { tl: f32 = 0.0, tr: f32 = 0.0, br: f32 = 0.0, bl: f32 = 0.0 }
+
+/// Everything drawn that is not text, back to front.
+@derive(Copy)
+pub struct Mark {
+    kind: MarkKind
+    at: Rect
+    radii: Radii = Radii {}
+    /// `Backdrop`: what is painted for as long as the picture is not here, so that the words on it read; 0 when they do anyway.
+    ink: u32 = 0
+    of: u32 = 0
+    tile: u32 = 0
+    /// A marker's, or that of the description of a picture that has one.
+    look: u32 = 0
+    fit: Fit = Fit.Fill
+    /// `Picture`: `Style.fit_x` and `Style.fit_y`.
+    fit_x: Len = Len { pct: 50.0, kind: LenKind.Pct }
+    fit_y: Len = Len { pct: 50.0, kind: LenKind.Pct }
+    bullet: Bullet = Bullet.None
+    /// 0 to 1.
+    alpha: f32 = 1.0
+    clip: u32 = 0
+    link: u32 = 0
+    /// Its element, of a `Picture` or a `Backdrop`: marks stand in the order they are painted in, not the document's.
+    node: u32 = NONE
+    /// It lies over a picture drawn before it. The toolkit draws every fill under every picture, so
+    /// paint.blood has to take another way for these.
+    lifted: bool = false
+    /// A texture of its own, which the host makes and sets, and a second one: what is laid over the corners of an oval picture, or
+    /// stands in for a `Backdrop` (`ink`) that lies over a picture itself. See swatch.blood. 0 is none.
+    tex: u32 = 0
+    veil: u32 = 0
+}
+
+@derive(Copy)
+pub struct Frame { border: Border }
+
+@derive(Copy)
+pub struct Blend { angle: f32 = 180.0, radial: bool = false, stops: Slice = Slice {} }
+
+/// One copy of a backdrop's picture, relative to the page, and which ways it repeats.
+@derive(Copy)
+pub struct Tile { at: Rect, repeat: Repeat = Repeat.Both }
+
+/// A rounded rectangle nothing under it is drawn outside of, inside clip `under` (1 + index, 0: none).
+@derive(Copy)
+pub struct Clip { at: Rect, radii: Radii = Radii {}, under: u32 = 0 }
+
+/// A place with text of its own beside other such places: a table cell, a flex item, a float, an inline-block.
+/// A press means the text of the one it is in before any nearer line beside it.
+@derive(Copy)
+pub struct Bay {
+    at: Rect
+    /// The one around it, in `Page.bays`; the first is the page, and its own.
+    up: u32 = 0
+    cell: bool = false
+}
+
+/// A block of text in reading order, up to the next block or forced break: what a selection looks
+/// for first, and what folding quoted history and printing cut between.
+@derive(Copy)
+pub struct Blk {
+    start: u32
+    end: u32
+    /// The column its lines are set in, not only what they fill: a click beside a short line means it.
+    at: Rect
+    frags: Slice = Slice {}
+    /// How deep in quotations and lists.
+    quote: u8 = 0
+    indent: u8 = 0
+    /// The number or bullet of the list item it starts.
+    marker: paper.Marker = paper.Marker.None
+    kind: paper.BlockKind = paper.BlockKind.Para
+    /// Space above it, as `paper.GAP_*`.
+    gap: u8 = 0
+    /// The innermost bay it stands in, in `Page.bays`.
+    bay: u32 = 0
+}
+
+/// Whose colours a message is shown in.
+@derive(Copy, Eq)
+pub enum Tone {
+    /// It has no design of its own: the app's own colours, light or dark.
+    Adaptive
+    /// The sender ships dark styles that read well: theirs, when the app is dark.
+    SenderDark
+    /// It was designed for a light page: shown as designed, and the pane turns light for it.
+    LightOnly
+}
+
+/// The sheet a message lies on: sheet.blood's verdict and the colours the pane eases to.
+@derive(Copy, Eq)
+pub struct Sheet {
+    tone: Tone = Tone.LightOnly
+    /// Whether this page is set on a dark ground.
+    dark: bool = false
+    /// The page's own ground (the body's background where the sender painted one), its text and its
+    /// links.
+    paper: u32 = 0xffffffff
+    ink: u32 = 0xff222222
+    link: u32 = 0xff1155cc
+}
+
+/// A message laid out: plain data the host keeps, draws from any part of, and asks where things are.
+/// It owns everything it names; nothing in it points back into `Source` or `Tree`.
+///
+/// What every reader may rely on: byte ranges are of `text` on character boundaries; `frags` and `blocks`
+/// are in reading order and do not overlap; `frags` holds only text that can be seen (never `opacity: 0`,
+/// clipped away or under 3 px); a picture with no mark is not shown in this page and must not be
+/// loaded for it.
+pub struct Page {
+    /// The width it was laid out for, how far to the right anything in it reaches (more than `w` when
+    /// it does not fit) and its height.
+    w: f32 = 0.0
+    reach: f32 = 0.0
+    h: f32 = 0.0
+    sheet: Sheet = Sheet {}
+    text: str = ""
+    frags: Vec<Frag> = []
+    chips: Vec<Chip> = []
+    looks: Vec<Look> = []
+    marks: Vec<Mark> = []
+    frames: Vec<Frame> = []
+    blends: Vec<Blend> = []
+    stops: Vec<Stop> = []
+    tiles: Vec<Tile> = []
+    clips: Vec<Clip> = []
+    blocks: Vec<Blk> = []
+    bays: Vec<Bay> = []
+    /// `start..end` is each one's label in `text`, empty for a link round a picture alone.
+    links: Vec<paper.Link> = []
+    /// The words of a link, by its number, where they are not all its stretch of `text`: something in it is not seen.
+    words: Vec<(u32, str)> = []
+    /// `shown` says a mark draws it in this page; `start` and `end` are both where in `text` it stands, so what
+    /// lies past a fold is known to. Of the `tracker` pictures only a `withheld` one is, as an empty box. The host sets `tex`, `px_w`, `px_h`,
+    /// `plate` and `reserve`.
+    images: Vec<paper.Image> = []
+    /// The top of the quoted history and its first byte; `fold_y` is below 0 when there is none, or when
+    /// a box reaches across it.
+    fold_y: f32 = -1.0
+    fold_at: u32 = 0
+    /// Stretches of text left out because they are set under 3 px.
+    specks: u32 = 0
+    truncated: bool = false
+}
+
+// ---- Colours ----
+
+/// 0 (clear) to 255 (solid).
+pub fn alpha(c: u32) -> u32 { c >> 24 }
+
+priv fn mdl_mix(top: u32, under: u32, shift: u32, a: f32) -> u32 {
+    let x = ((top >> shift) & 255).to_f32() * a + ((under >> shift) & 255).to_f32() * (1.0 - a) + 0.5
+    let n: u32 = if x >= 255.0 { 255 } else { x.to_u32() }
+    n << shift
+}
+
+/// `top` at `opacity` (0 to 1) over the opaque colour `under`: an opaque colour.
+pub fn lay_over(top: u32, under: u32, opacity: f32) -> u32 {
+    let a = alpha(top).to_f32() / 255.0 * opacity
+    if a <= 0.0 { return under }
+    if a >= 1.0 { return top | 0xff000000 }
+    0xff000000 | mdl_mix(top, under, 16, a) | mdl_mix(top, under, 8, a) | mdl_mix(top, under, 0, a)
+}

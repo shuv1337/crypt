@@ -39,8 +39,9 @@ pub fn draw_root(s: Shell, mut v: ui.slab.View<Act>) {
     let body = v.row("body", .Fill, .Fill, 0.0)
     v.spacer("lead", .Fixed(m.tray.x), .Fill)
     let tray = v.stack("tray", .Fixed(m.tray.w), .Fixed(m.tray.h))
-    v.style(tray_style(k))
+    v.style(tray_style(tone_tray(s, m, k)))
     pane_tray_body(s, k, m, mut v)
+    tone_edge(s, m, k, mut v)
     v.end(move tray)
     v.spacer("trail", .Fixed(GUTTER), .Fill)
     v.end(move body)
@@ -77,6 +78,8 @@ pub fn pane_tray_body(s: Shell, k: Look, m: Metrics, mut v: ui.slab.View<Act>) {
 /// Floating chrome, notices, and modal sheets declared at the end of `root`, shared across all
 /// layouts so no overlay is ever duplicated or dropped.
 pub fn pane_overlays(s: Shell, k: Look, m: Metrics, mut v: ui.slab.View<Act>) {
+    // What is left of the reading pane's old ground over what is new in its place (pane_tone.blood).
+    tone_veil(s, m, mut v)
     draw_dock(s, k, m, mut v)
     // Search's words in plain language, offered under its field (natural_view.blood).
     draw_natural(s, m, k, mut v)
@@ -102,6 +105,10 @@ fn pane_sheet_up(s: Shell) -> bool {
 fn pane_notice_up(s: Shell) -> bool { s.notice.on && !pane_sheet_up(s) }
 
 pub fn pane_notice_animating(s: Shell) -> bool { pane_notice_up(s) && s.notice.life_ms > 0 }
+
+/// Whether the frame changes with the clock alone: the notice's bar runs out, or the reading pane is
+/// between its two looks.
+pub fn pane_animating(s: Shell) -> bool { pane_notice_animating(s) || tone_moves(s) }
 
 /// `hit` with no focus ring of its own. Tab is the mailbox's key (the next tab), so a control of
 /// the frame only ever has the keys because the pointer pressed it, and a ring left on it by the
@@ -341,6 +348,18 @@ fn pane_split(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics) {
     let split = v.row("split", .Fill, .Fill, 0.0)
     pane_list(mut v, s, k, m)
     let reading = v.col("reading", .Fill, .Fill, 0.0)
+    // The column has a ground of its own only while it isn't the tray's (pane_tone.blood), over the
+    // tray's edge too: that eases with it.
+    let rk = s.reader_look()
+    if tone_own(s) {
+        let w = m.reader.w
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, w, m.tray.h), fill: rk.tray })
+        if s.prefs.layout != UiKind.Classic {
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, w, 1.0), fill: rk.tray_edge })
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, m.tray.h - 1.0, w, 1.0), fill: rk.tray_edge })
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(w - 1.0, 0.0, 1.0, m.tray.h), fill: rk.tray_edge })
+        }
+    }
     if s.reader.open {
         draw_reader(s, m, mut v)
     } else {

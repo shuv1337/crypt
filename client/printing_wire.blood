@@ -1,5 +1,6 @@
-/// A printed conversation as plain data: a title, then paragraphs, each followed by its runs.
-/// At most 32 MiB, 1024 bytes of title, 100000 paragraphs and 65535 runs per paragraph.
+/// A printed conversation as plain data: a title, then paragraphs, each followed by its runs. A
+/// message that is a page is one paragraph with the page in the place of its runs.
+/// At most 64 MiB, 1024 bytes of title, 100000 paragraphs and 65535 runs per paragraph.
 /// `mac/printing.m` reads this layout. Offsets and lengths are in bytes, integers little-endian,
 /// distances in quarter points. The title and each run's text are UTF-8.
 ///
@@ -7,11 +8,17 @@
 /// Paragraph  0 kind    1 align   2 flags   3 quote    4 indent   6 hang   8 tail   10 after
 ///           12 lead   14 table  16 row    18 col     19 cols    20 fill  24 runs   26 pad   28 runs follow
 /// Run        0 face    1 flags   2 size    4 color    8 fill    12 length           16 text
+/// Page       0 length  4 width   8 height 12 pictures 16 pictures and the page's list follow
+/// Picture    0 kind    4 length  8 bytes as they were sent
+///
+/// A page's lengths are its own pixels, as `f32`: the print view scales it to the column. Its list
+/// is libs/page/print.blood's; mac/printing_page.m reads both.
 namespace crypt
 
 pub const PW_KIND_TEXT: u8 = 0
 pub const PW_KIND_RULE: u8 = 1
 pub const PW_KIND_CELL: u8 = 2
+pub const PW_KIND_PAGE: u8 = 3
 
 /// No page ends right under it: it stays with what follows.
 pub const PW_KEEP: u8 = 1
@@ -33,7 +40,7 @@ pub const PW_STRIKE: u8 = 4
 pub const PW_RAISED: u8 = 8
 pub const PW_LOWERED: u8 = 16
 
-pub const PW_MAX_BYTES: u64 = 33554432
+pub const PW_MAX_BYTES: u64 = 67108864
 pub const PW_MAX_PARAS: u64 = 100000
 pub const PW_MAX_RUNS: u64 = 65535
 pub const PW_MAX_TITLE: u64 = 1024
@@ -133,13 +140,13 @@ pub fn PrintPlan.new(title: str, bar: f32, bar_color: u32, grid_color: u32) -> P
 pub fn PrintPlan.para(mut p: PrintPlan, a: PrintPara) -> bool {
     if p.full { return false }
     let at = p.bytes.len()
-    if p.paras.to_u64() >= PW_MAX_PARAS || at + 28 > PW_MAX_BYTES {
+    if p.paras.to_u64() >= PW_MAX_PARAS || at + 32 > PW_MAX_BYTES {
         p.full = true
         return false
     }
     if p.paras > 0 { p.bytes.put_u16_le(p.open + 10, pw_quarters(a.before)) }
     let indent = pw_quarters(a.indent)
-    p.bytes.push_byte(if a.kind > PW_KIND_CELL { PW_KIND_TEXT } else { a.kind })
+    p.bytes.push_byte(if a.kind > PW_KIND_PAGE { PW_KIND_TEXT } else { a.kind })
     p.bytes.push_byte(if a.align > 2 { 0 } else { a.align })
     p.bytes.push_byte(a.flags)
     p.bytes.push_byte(std.num.min<u8>(a.quote, 6))
@@ -189,6 +196,14 @@ pub fn PrintPlan.run(mut p: PrintPlan, ink: PrintInk, text: str, from: u64, to: 
 /// Add all of `text` to the open paragraph as one run.
 pub fn PrintPlan.words(mut p: PrintPlan, ink: PrintInk, text: str) {
     p.run(ink, text, 0, text.len())
+}
+
+/// Put a page in the open paragraph, a `PW_KIND_PAGE` one: always, and once. Empty when it does not fit.
+pub fn PrintPlan.page(mut p: PrintPlan, page: [u8]) {
+    let fits = p.bytes.len() + 4 + page.len <= PW_MAX_BYTES
+    if !fits { p.full = true }
+    p.bytes.push_u32_le(if fits { page.len.to_u32() } else { 0 })
+    if fits { p.bytes.push_bytes(page) }
 }
 
 /// Write the paragraph count into the header.

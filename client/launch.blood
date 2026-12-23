@@ -19,6 +19,8 @@ pub struct Launch {
     client_id: str = "default"
     mode: RunMode = .Window
     capture: str = ""
+    /// What a capture is filmed doing (motion.blood). No argument sets it.
+    motion: str = ""
     width: u64 = 1260
     height: u64 = 816
     inputs: Vec<Gesture> = []
@@ -86,7 +88,7 @@ priv fn named_code(s: str) -> i32 {
     }
 }
 
-priv fn launch_chord(s: str) -> Option<Gesture> {
+fn launch_chord(s: str) -> Option<Gesture> {
     let parts = s.split("+")
     if parts.len() == 0 { return .None }
     let mods: u32 = 0

@@ -280,7 +280,7 @@ pub fn face_fetch_gravatar(email: str) -> Option<Vec<u8>>
     let roots = try { tls.TrustStore.system()? } catch { _ => return .None }
     let req = http.FetchRequest {
         url,
-        headers: "Accept: image/png, image/jpeg, image/webp, image/gif\r\nUser-Agent: crypt/0.2.7\r\n",
+        headers: "Accept: image/png, image/jpeg, image/webp, image/gif\r\nUser-Agent: crypt/0.3.1\r\n",
         max_bytes: FACE_IMG_MAX,
         timeout_ms: 5000,
         max_redirects: 0,

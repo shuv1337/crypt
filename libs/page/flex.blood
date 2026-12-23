@@ -1,0 +1,157 @@
+/// The little of flex that Gmail leaves: one row that does not wrap, items as tall as the row, no
+/// `justify-content`, no `flex-grow`. An item starts from the width it states, or its content's, and when the
+/// row is too narrow they all shrink by their share of it, never under their least.
+namespace page
+
+/// Rounds of shrinking: each settles every item that has come to its least or its most, and two or three do for
+/// real rows.
+priv const FLX_ROUNDS: u64 = 16
+
+/// One item, in border-box widths: what it starts from before its own minimum and maximum are looked at, those two,
+/// and what it comes to.
+@derive(Copy)
+priv struct FlxItem { box: u32, base: f32, min: f32, max: f32, w: f32, inset: f32, margin: f32, held: bool = false }
+
+pub fn flex_bounds(t: Tree, b: u64) -> Bounds {
+    let out = Bounds {}
+    let n: u64 = 0
+    let c = b + 1
+    while c < t.boxes[b].end.to_u64() {
+        let k = outer_bounds(t, c)
+        out.min += k.min
+        out.max += k.max
+        n += 1
+        c = t.boxes[c].end.to_u64()
+    }
+    let gaps = if n > 1 { (n - 1).to_f32() * greater(0.0, t.style(b).column_gap) } else { 0.0 }
+    Bounds { min: out.min + gaps, max: out.max + gaps }
+}
+
+/// The least border box item `c` shrinks to in a row `base` wide: its content's, or its stated width when that is less;
+/// nothing for one that clips; its `min-width` in any case.
+priv fn flx_least(t: Tree, c: u64, base: f32) -> f32 {
+    let s = t.style_copy(c)
+    let across = insets(s, base, .None).across()
+    let k = t.bounds[c].min + across
+    let own = stated_width(s, base, across)
+    if t.boxes[c].kind is .Table {
+        // The width it states, which its bounds hold to, gives way.
+        k = table_least(t, c) + across
+    } else if own >= 0.0 { k = lesser(k, own) }
+    if s.clip && !(t.boxes[c].kind is .Picture) { k = across }
+    if s.tight { k } else { held_width(s, base, across, k) }
+}
+
+priv fn flx_sum(items: Vec<FlxItem>) -> f32 {
+    let sum: f32 = 0.0
+    for it in items { sum += it.w }
+    sum
+}
+
+/// Shrinks `items` until they fill `room` (margins and gaps are already out of it), each by its content's share of what is
+/// too much. One that comes under its least or over its most stops there, and the others share again.
+priv fn flx_shrink(mut items: Vec<FlxItem>, room: f32) {
+    for _ in 0..FLX_ROUNDS {
+        let short = 0.0 - room
+        let weight: f32 = 0.0
+        for it in items {
+            short += if it.held { it.w } else { it.base }
+            if !it.held { weight += it.base - it.inset }
+        }
+        let part = if weight > 0.0 { greater(0.0, short) / weight } else { 0.0 }
+        let off: f32 = 0.0
+        for i in 0..items.len() {
+            let it = items[i]
+            if it.held { continue }
+            let to = it.base - (it.base - it.inset) * part
+            items[i].w = between(it.min, to, it.max)
+            off += items[i].w - to
+        }
+        // Too much was added: those at their least are settled. Too much was taken: those at their most.
+        let more = false
+        for i in 0..items.len() {
+            let it = items[i]
+            if it.held { continue }
+            let to = it.base - (it.base - it.inset) * part
+            if (off > HAIR && it.w > to) || (off < 0.0 - HAIR && it.w < to) { items[i].held = true } else { more = true }
+        }
+        if !more || std.f32.abs(off) <= HAIR { return }
+    }
+}
+
+/// Lays out the items of flex box `b` side by side in `room` and returns the row's height. `auto` margins share the
+/// room that is left.
+pub fn lay_flex(mut l: Layout, t: Tree, b: u64, room: Room) -> f32 {
+    let inset = l.geo[b].inset
+    let gap = greater(0.0, t.style(b).column_gap)
+    let rtl = t.style(b).rtl
+    let items: Vec<FlxItem> = []
+    let used: f32 = 0.0
+    let autos: f32 = 0.0
+    let c = b + 1
+    while c < t.boxes[b].end.to_u64() {
+        let s = t.style(c)
+        let across = insets(s, room.w, .None).across()
+        let own = stated_width(s, room.w, across)
+        let base = if own < 0.0 { t.bounds[c].max + across } else { own }
+        let min = flx_least(t, c, room.w)
+        let max = held_width(s, room.w, across, MAX_PX)
+        let it = FlxItem { box: c.to_u32(), base, min, max, w: between(min, base, max), inset: across, margin: margins(s, room.w).across() }
+        // One whose minimum is more than it starts from has nothing to give.
+        it.held = it.w > base
+        used += it.w + it.margin + if items.len() > 0 { gap } else { 0.0 }
+        if s.margin.left.is_auto() { autos += 1.0 }
+        if s.margin.right.is_auto() { autos += 1.0 }
+        items.push(it)
+        c = t.boxes[c].end.to_u64()
+    }
+    let part = if autos > 0.0 { greater(0.0, room.w - used) / autos } else { 0.0 }
+    if used > room.w + HAIR { flx_shrink(mut items, room.w - (used - flx_sum(items))) }
+    let x: f32 = 0.0
+    let h = greater(0.0, room.h)
+    for it in items {
+        let k = it.box.to_u64()
+        let s = t.style(k)
+        let m = margins(s, room.w)
+        lay(mut l, t, k, Room { w: room.w, h: room.h, set_w: it.w })
+        if s.margin.left.is_auto() { x += part }
+        let at = x + m.left
+        x += l.geo[k].w + it.margin + gap
+        if s.margin.right.is_auto() { x += part }
+        // Right to left the row starts at the other end.
+        l.geo[k].x = inset.left + if rtl { room.w - at - l.geo[k].w } else { at }
+        l.geo[k].y = inset.top + m.top
+        h = greater(h, l.geo[k].h + m.down())
+    }
+    flx_stretch(mut l, t, b, h)
+    // The row stands on its first item's baseline, or on that item's bottom edge.
+    if items.len() > 0 {
+        let g = l.geo[b + 1]
+        l.geo[b].first = g.y + if g.first >= 0.0 { g.first } else { g.h }
+        l.geo[b].last = l.geo[b].first
+    }
+    h
+}
+
+/// Makes the items of row `b` as tall as the row, `h`, by their box alone, and those of a row inside it: laying each
+/// out again would double the work with every row inside a row. One with an `auto` margin above or below it moves
+/// instead.
+priv fn flx_stretch(mut l: Layout, t: Tree, b: u64, h: f32) {
+    let c = b + 1
+    while c < t.boxes[b].end.to_u64() {
+        let s = t.style(c)
+        let g = l.geo[c]
+        let m = margins(s, l.geo[b].w)
+        let free = greater(0.0, h - g.h - m.down())
+        let above = s.margin.top.is_auto()
+        let below = s.margin.bottom.is_auto()
+        if above || below { l.geo[c].y = l.geo[b].inset.top + m.top + if above && below { free / 2.0 } else if above { free } else { 0.0 } }
+        else if s.h.is_auto() && free > 0.0 && !(t.boxes[c].kind is .Table) {
+            let inset = g.inset.down()
+            let tall = held_height(s, -1.0, inset, g.h + free)
+            l.geo[c].h = greater(g.h, tall)
+            if t.boxes[c].kind is .Flex { flx_stretch(mut l, t, c, l.geo[c].h - inset) }
+        }
+        c = t.boxes[c].end.to_u64()
+    }
+}

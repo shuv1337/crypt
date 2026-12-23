@@ -1,0 +1,977 @@
+/// A `Page` into a `ui.slab.View`: a stack as large as the page, its fills as flat rectangles on it, and one
+/// text node per stretch of a line. Nothing is laid out here; the toolkit only puts things where the page
+/// says.
+///
+/// What the toolkit imposes, whatever order things are declared in: fills are drawn under triangles, those
+/// under pictures, those under strokes, those under emoji and text. So a fill over a picture is a picture too
+/// (swatch.blood), a line over one is a stroke, and only a border whose sides differ round a corner is made of
+/// triangles. Flat rectangles go on a group before its first child, which is why they are gathered first
+/// (`PntWet`). A text box taller than 2.2 times its type becomes a paragraph, and one a point too narrow
+/// ends in dots, so text gets its font box and four points of air on both sides. Nothing under 6 pt is
+/// drawn smaller than that.
+namespace page
+
+/// The heights of the page to declare: the window shows some, and what lies outside costs nothing.
+/// Scrolling past them is the host's cue to declare again.
+@derive(Copy)
+pub struct Band { top: f32 = 0.0, bottom: f32 = MAX_PX }
+
+/// What opening a link sends. The host's own type carries which message it is, so one of these serves
+/// every page.
+pub trait Press<Msg> {
+    /// The message for `Page.links[i]`; `None` leaves it inert.
+    fn link(p: Self, i: u32) -> Option<Msg>
+}
+
+/// Links that do nothing.
+@derive(Copy)
+pub struct NoPress { none: bool = true }
+
+impl Press<u64> for NoPress {
+    fn link(_p: NoPress, _i: u32) -> Option<u64> { .None }
+}
+
+priv const PNT_AIR: f32 = 4.0
+
+/// An sRGB `0xAARRGGBB` as the toolkit's colour.
+pub fn tint(c: u32, opacity: f32) -> ui.Color { ui.Color.from_rgb(c & 16777215, alpha(c).to_f32() / 255.0 * opacity) }
+
+priv fn pnt_inside(b: Band, y: f32, h: f32) -> bool { y < b.bottom && y + h > b.top }
+
+priv fn pnt_even(r: Radii) -> bool { r.tl == r.tr && r.tr == r.br && r.br == r.bl }
+
+priv fn pnt_corners(r: Radii) -> ui.CornerRadii { ui.CornerRadii.new(r.tl, r.tr, r.br, r.bl) }
+
+priv fn pnt_rect(r: Rect) -> ui.Rect { ui.Rect.new(r.x, r.y, r.w, r.h) }
+
+priv fn pnt_moved(r: Rect, x: f32, y: f32) -> Rect { Rect { x: r.x - x, y: r.y - y, w: r.w, h: r.h } }
+
+/// Opens a group whose children start at `(x, y)` of the open stack.
+priv fn pnt_at<Msg>(mut v: ui.slab.View<Msg>, key: u64, x: f32, y: f32) -> ui.slab.Group {
+    let g = v.col_ix(key, .Fill, .Fill, 0.0)
+    v.pad(ui.slab.Insets { left: x, top: y, right: 0.0, bottom: 0.0 })
+    g
+}
+
+// ---- What stands in which layer ----
+
+/// The marks, the frags and the inner clips of each clip that reach into the band: `list[from[k]..from[k + 1]]`
+/// for clip `k`, 0 the page itself. Made once a frame, so that no layer looks through the whole page.
+priv struct PntDeal { from: Vec<u32>, list: Vec<u32> }
+
+/// Deals out `of.len()` things by the layer each is in, in their order; `NONE` is in none.
+priv fn pnt_deal(of: Vec<u32>, layers: u64) -> PntDeal {
+    let from = std.Vec.filled<u32>(layers + 1, 0)
+    for k in of { if k != NONE { from[k.to_u64() + 1] = from[k.to_u64() + 1] + 1 } }
+    for k in 0..layers { from[k + 1] = from[k + 1] + from[k] }
+    let at: Vec<u32> = []
+    for k in 0..layers { at.push(from[k]) }
+    let list = std.Vec.filled<u32>(from[layers].to_u64(), 0)
+    for i in 0..of.len() {
+        if of[i] == NONE { continue }
+        let k = of[i].to_u64()
+        list[at[k].to_u64()] = i.to_u32()
+        at[k] = at[k] + 1
+    }
+    PntDeal { from: move from, list: move list }
+}
+
+priv struct PntPlan { marks: PntDeal, frags: PntDeal, clips: PntDeal, band: Band }
+
+priv fn pnt_plan(p: Page, band: Band) -> PntPlan {
+    let layers = p.clips.len() + 1
+    // A clip with nothing in it that shows is not opened.
+    let full = std.Vec.filled<bool>(layers, false)
+    let marks: Vec<u32> = []
+    for m in p.marks {
+        let on = pnt_inside(band, m.at.y, m.at.h)
+        if on { full[m.clip.to_u64()] = true }
+        marks.push(if on { m.clip } else { NONE })
+    }
+    let frags: Vec<u32> = []
+    for f in p.frags {
+        let on = pnt_inside(band, f.y, f.h)
+        if on { full[f.clip.to_u64()] = true }
+        frags.push(if on { f.clip } else { NONE })
+    }
+    let clips = std.Vec.filled<u32>(p.clips.len(), NONE)
+    let i = p.clips.len()
+    while i > 0 {
+        let c = p.clips[i - 1]
+        if full[i] && pnt_inside(band, c.at.y, c.at.h) && c.at.w > 0.0 && c.at.h > 0.0 {
+            clips[i - 1] = c.under
+            full[c.under.to_u64()] = true
+        }
+        i -= 1
+    }
+    PntPlan { marks: pnt_deal(marks, layers), frags: pnt_deal(frags, layers), clips: pnt_deal(clips, layers), band }
+}
+
+/// A line drawn over the pictures: straight from `(x0, y0)` to `(x1, y1)`, or for `r` above 0 round `(x0, y0)`
+/// from angle `x1` to `y1`. `on` and `off` are its dashes, 0 for none; `gone` is how much of the first dash and the gap
+/// after it lies before the start.
+@derive(Copy)
+priv struct PntLine { x0: f32, y0: f32, x1: f32, y1: f32, r: f32 = 0.0, w: f32, ink: u32, alpha: f32 = 1.0, on: f32 = 0.0, off: f32 = 0.0, gone: f32 = 0.0, cap: bool = false }
+
+/// A border whose sides differ round their corners.
+@derive(Copy)
+priv struct PntEdge { b: Border, r: Rect, q: Radii, alpha: f32 }
+
+/// What one layer has still to lay down.
+priv struct PntWet {
+    flat: Vec<ui.PaintRect> = []
+    /// For the end of the layer, when most of its nodes are there to be counted (`pnt_room`).
+    edges: Vec<PntEdge> = []
+    lines: Vec<PntLine> = []
+    /// Its size, and whether something has been declared in it: flat rectangles then need a group of their own.
+    w: f32
+    h: f32
+    begun: bool = false
+    key: u64 = 1099511627776
+}
+
+priv fn PntWet.next(mut w: PntWet) -> u64 {
+    w.key += 1
+    w.key
+}
+
+/// Lays the flat rectangles gathered so far, before something else comes over them.
+priv fn pnt_dry<Msg>(mut v: ui.slab.View<Msg>, mut wet: PntWet) {
+    if wet.flat.len() > 0 {
+        if wet.begun {
+            let g = v.col_ix(wet.next(), .Fill, .Fill, 0.0)
+            for r in wet.flat { let _ = v.paint_rect(r) }
+            v.end(move g)
+        } else { for r in wet.flat { let _ = v.paint_rect(r) } }
+        wet.flat.clear()
+    }
+    wet.begun = true
+}
+
+priv fn pnt_flat(mut wet: PntWet, r: Rect, ink: u32, opacity: f32, radius: f32) {
+    if r.w > 0.0 && r.h > 0.0 && alpha(ink) > 0 { wet.flat.push(ui.PaintRect { at: pnt_rect(r), fill: tint(ink, opacity), radius }) }
+}
+
+/// The lines over pictures of one canvas: the painter can be told nothing else.
+priv struct PntLines { list: Vec<PntLine>, from: u64 }
+
+priv fn pnt_strokes(s: PntLines, mut c: ui.canvas.Ctx) -> ui.canvas.Ctx {
+    for i in s.from..std.num.min<u64>(s.list.len(), s.from + ui.canvas.CTX_STROKES) {
+        let l = s.list[i]
+        // Dashes that go on from another line: this one starts sooner, and shows from where it should start.
+        let long = if l.r > 0.0 { l.r * (l.y1 - l.x1) } else { std.f32.sqrt((l.x1 - l.x0) * (l.x1 - l.x0) + (l.y1 - l.y0) * (l.y1 - l.y0)) }
+        let back = if long > 0.0 { l.gone / long } else { 0.0 }
+        let st = ui.canvas.StrokeStyle {
+            width: l.w, ink: tint(l.ink, l.alpha), caps: if l.cap { ui.CAP_ROUND } else if l.on > 0.0 { ui.CAP_DASH } else { 0 }
+            dash_period: l.on + l.off, dash_duty: if l.on > 0.0 { l.on / (l.on + l.off) } else { 1.0 }
+            s0: back / (1.0 + back)
+        }
+        if l.r > 0.0 { c.arc(ui.canvas.Pt.new(l.x0, l.y0), l.r, l.x1 - (l.y1 - l.x1) * back, l.y1, st) }
+        else { c.line(ui.canvas.Pt.new(l.x0 - (l.x1 - l.x0) * back, l.y0 - (l.y1 - l.y0) * back), ui.canvas.Pt.new(l.x1, l.y1), st) }
+    }
+    c
+}
+
+// ---- Borders ----
+
+/// Chrome's darker and lighter shades of a border's colour (`inset`, `groove`...), black and white kept off.
+pub fn shade(c: u32, darker: bool) -> u32 {
+    let r = ((c >> 16) & 255).to_f32()
+    let g = ((c >> 8) & 255).to_f32()
+    let b = (c & 255).to_f32()
+    let off: f32 = if darker { 0.0 } else { 255.0 }
+    if (r - off) * (r - off) + (g - off) * (g - off) + (b - off) * (b - off) <= (if darker { 3072.0 } else { 1200.0 }) { return c }
+    let top = greater(r, greater(g, b)) / 255.0
+    if top == 0.0 { return (c & 0xff000000) | 0x545454 }
+    let k = if darker { greater(0.0, top - 0.33) / top } else { lesser(1.0, top + 0.33) / top }
+    (c & 0xff000000) | (pnt_byte(r * k) << 16) | (pnt_byte(g * k) << 8) | pnt_byte(b * k)
+}
+
+priv fn pnt_byte(v: f32) -> u32 { lesser(255.0, v * 256.0 / 255.0).to_u32() }
+
+/// Pen `p` as one that is drawn whole. `lit` says it is a top or left side. Of a pen made of two lines this is
+/// the outer one, or the `inner`; of any other the inner one is nothing.
+priv fn pnt_plain(p: Pen, lit: bool, inner: bool) -> Pen {
+    match p.kind {
+        .Double => if p.w < 3.0 { if inner { Pen {} } else { Pen { kind: .Solid, ..p } } } else { Pen { w: std.f32.floor((p.w + 1.0) / 3.0), ink: p.ink, kind: .Solid } }
+        .Groove | .Ridge => if p.w < 2.0 { if inner { Pen {} } else { Pen { kind: .Solid, ..p } } } else {
+            let half = std.f32.floor(p.w / 2.0)
+            Pen { w: if inner { half } else { p.w - half }, ink: shade(p.ink, ((p.kind is .Groove) == lit) != inner), kind: .Solid }
+        }
+        _ => if inner { Pen {} } else {
+            match p.kind {
+                .Inset => Pen { w: p.w, ink: shade(p.ink, lit), kind: .Solid }
+                .Outset => Pen { w: p.w, ink: shade(p.ink, !lit), kind: .Solid }
+                _ => p
+            }
+        }
+    }
+}
+
+pub fn pnt_all_plain(b: Border, inner: bool) -> Border {
+    Border { top: pnt_plain(b.top, true, inner), right: pnt_plain(b.right, false, inner), bottom: pnt_plain(b.bottom, false, inner), left: pnt_plain(b.left, true, inner) }
+}
+
+pub fn pnt_two(p: Pen) -> bool { (p.kind is .Double | .Groove | .Ridge) && p.w > 1.0 }
+
+priv fn pnt_dashed(p: Pen) -> bool { p.w > 0.0 && (p.kind is .Dashed | .Dotted) }
+
+/// A border round `r` with corners `q`.
+priv fn pnt_frame<Msg>(mut v: ui.slab.View<Msg>, mut wet: PntWet, b: Border, r: Rect, q: Radii, opacity: f32, lifted: bool, band: Band) {
+    pnt_ring(mut v, mut wet, pnt_all_plain(b, false), r, q, opacity, lifted, band)
+    if !(pnt_two(b.top) || pnt_two(b.right) || pnt_two(b.bottom) || pnt_two(b.left)) { return }
+    let c = pnt_all_plain(b, true)
+    let x = b.left.w - c.left.w
+    let y = b.top.w - c.top.w
+    let at = Rect { x: r.x + x, y: r.y + y, w: r.w - x - b.right.w + c.right.w, h: r.h - y - b.bottom.w + c.bottom.w }
+    pnt_ring(mut v, mut wet, c, at, Radii { tl: greater(0.0, q.tl - x), tr: greater(0.0, q.tr - y), br: greater(0.0, q.br - y), bl: greater(0.0, q.bl - x) }, opacity, lifted, band)
+}
+
+/// Whether side `p` is drawn with `pen` like the rest, or is not there and ends in no round corner.
+priv fn pnt_open(p: Pen, pen: Pen, a: f32, e: f32) -> bool { p == pen || (!(p.w > 0.0) && a == 0.0 && e == 0.0) }
+
+/// Whether two sides that meet have to be told apart along the corner between them.
+priv fn pnt_slants(a: Pen, b: Pen) -> bool { a.w > 1.5 && b.w > 1.5 && a.ink != b.ink }
+
+priv fn pnt_slanted(b: Border) -> bool { pnt_slants(b.top, b.right) || pnt_slants(b.right, b.bottom) || pnt_slants(b.bottom, b.left) || pnt_slants(b.left, b.top) }
+
+priv fn pnt_ring<Msg>(mut v: ui.slab.View<Msg>, mut wet: PntWet, b: Border, r: Rect, q: Radii, opacity: f32, lifted: bool, band: Band) {
+    let round = q != (Radii {})
+    if lifted || (round && (pnt_dashed(b.top) || pnt_dashed(b.right) || pnt_dashed(b.bottom) || pnt_dashed(b.left))) {
+        pnt_outline(mut wet, b, r, q, opacity)
+        return
+    }
+    let pen = b.left
+    if round && !pnt_steep(r, q) && pen.w > 0.0 && pnt_open(b.top, pen, q.tl, q.tr) && pnt_open(b.right, pen, q.tr, q.br) && pnt_open(b.bottom, pen, q.br, q.bl) {
+        // One pen all round: the toolkit's own border. A side that is missing is pushed out of a window over the rest.
+        pnt_dry(mut v, mut wet)
+        let up = if b.top.w > 0.0 { 0.0 } else { pen.w + 1.0 }
+        let wide = if b.right.w > 0.0 { r.w } else { r.w + pen.w + 1.0 }
+        let tall = r.h + up + (if b.bottom.w > 0.0 { 0.0 } else { pen.w + 1.0 })
+        let g = pnt_at(mut v, wet.next(), r.x, r.y)
+        let whole = wide == r.w && tall == r.h
+        let cut = if whole { v.stack("cut", .Fill, .Fill) } else { pnt_window(mut v, r, Radii {}, 1.0, 0.0, 0.0 - up, tall) }
+        let box = v.stack("ring", .Fixed(wide), .Fixed(tall))
+        v.style(ui.slab.Style { border_w: pen.w, border_color: .Some(tint(pen.ink, opacity)), radii: .Some(pnt_corners(q)) })
+        v.end(move box)
+        v.end(move cut)
+        v.end(move g)
+        return
+    }
+    if round || pnt_slanted(b) {
+        wet.edges.push(PntEdge { b, r, q, alpha: opacity })
+        return
+    }
+    let tall = greater(0.0, r.h - b.top.w - b.bottom.w)
+    pnt_side(mut wet, Rect { x: r.x, y: r.y, w: r.w, h: b.top.w }, b.top, true, opacity, band)
+    pnt_side(mut wet, Rect { x: r.x, y: r.y + r.h - b.bottom.w, w: r.w, h: b.bottom.w }, b.bottom, true, opacity, band)
+    let left = if pnt_dashed(b.left) { Rect { x: r.x, y: r.y, w: b.left.w, h: r.h } } else { Rect { x: r.x, y: r.y + b.top.w, w: b.left.w, h: tall } }
+    pnt_side(mut wet, left, b.left, false, opacity, band)
+    let right = if pnt_dashed(b.right) { Rect { x: r.x + r.w - b.right.w, y: r.y, w: b.right.w, h: r.h } } else { Rect { x: r.x + r.w - b.right.w, y: r.y + b.top.w, w: b.right.w, h: tall } }
+    pnt_side(mut wet, right, b.right, false, opacity, band)
+}
+
+/// How long the dashes of a pen are and how far apart, before they are made to fit.
+priv fn pnt_dashes(p: Pen) -> (f32, f32) {
+    if p.kind is .Dotted { (p.w, p.w) } else if p.w >= 3.0 { (p.w * 2.0, p.w) } else { (p.w * 3.0, p.w * 2.0) }
+}
+
+/// The gap nearest `gap` that leaves a whole dash at both ends of `long`, as Chrome picks it; below 0 when
+/// there is room for one dash only.
+priv fn pnt_gap(long: f32, dash: f32, gap: f32) -> f32 {
+    let n = std.f32.floor((long + gap) / (dash + gap))
+    let more = (long - (n + 1.0) * dash) / greater(n, 1.0)
+    if n < 2.0 { return if n >= 1.0 && more > 0.0 { more } else { 0.0 - 1.0 } }
+    let less = (long - n * dash) / (n - 1.0)
+    if more <= 0.0 || std.f32.abs(less - gap) < std.f32.abs(more - gap) { less } else { more }
+}
+
+/// Dashes are drawn while fewer flat rectangles than this wait; after that a dashed line is a plain one.
+priv const PNT_FLAT: f32 = 4096.0
+
+/// One straight side of a border in the rectangle `r`; `flat` when it runs across.
+priv fn pnt_side(mut wet: PntWet, r: Rect, p: Pen, flat: bool, opacity: f32, band: Band) {
+    if !(p.w > 0.0) { return }
+    let long = if flat { r.w } else { r.h }
+    let (dash, near) = pnt_dashes(p)
+    let gap = if pnt_dashed(p) { pnt_gap(long, dash, near) } else { 0.0 - 1.0 }
+    let n = if gap < 0.0 { 0.0 } else { std.f32.floor((long + gap) / (dash + gap) + 0.01) }
+    if gap < 0.0 || wet.flat.len().to_f32() + n > PNT_FLAT {
+        pnt_flat(mut wet, r, p.ink, opacity, 0.0)
+        return
+    }
+    // Dots wider than 3 are round.
+    let radius = if (p.kind is .Dotted) && p.w > 3.0 { p.w / 2.0 } else { 0.0 }
+    for i in 0..n.to_u64() {
+        let at = i.to_f32() * (dash + gap)
+        let d = if flat { Rect { x: r.x + at, y: r.y, w: dash, h: p.w } } else { Rect { x: r.x, y: r.y + at, w: p.w, h: dash } }
+        if pnt_inside(band, d.y, d.h) { pnt_flat(mut wet, d, p.ink, opacity, radius) }
+    }
+}
+
+/// A border as strokes along its middle: the way over pictures, and round corners with dashes. One pen all round
+/// goes round once from the top left, its dashes made to fit the whole way.
+priv fn pnt_outline(mut wet: PntWet, b: Border, r: Rect, q0: Radii, opacity: f32) {
+    // An arc is round: an oval's ends are.
+    let half = lesser(r.w, r.h) / 2.0
+    let q = if is_oval(r, q0) { Radii { tl: half, tr: half, br: half, bl: half } } else { q0 }
+    let pens = [b.top, b.right, b.bottom, b.left]
+    let turns = [q.tl, q.tr, q.br, q.bl]
+    let round = b.top == b.right && b.right == b.bottom && b.bottom == b.left && pnt_dashed(b.top)
+    let step: f32 = 0.0
+    if round {
+        let (dash, near) = pnt_dashes(b.top)
+        let way = 2.0 * (r.w + r.h - 2.0 * b.top.w)
+        for t in turns { if t > b.top.w / 2.0 { way -= (2.0 - 1.5707964) * (t - b.top.w / 2.0) } }
+        let n = greater(1.0, std.f32.floor(way / (dash + near)))
+        if std.f32.abs(way / n - dash - near) > std.f32.abs(way / (n + 1.0) - dash - near) { n += 1.0 }
+        step = greater(dash, way / n)
+    }
+    let gone: f32 = 0.0
+    for k in 0..4u64 {
+        let p = pens[k]
+        if !(p.w > 0.0) || alpha(p.ink) == 0 { continue }
+        let c = p.w / 2.0
+        let a = turns[k]
+        let e = turns[(k + 1) % 4]
+        let (x0, y0, x1, y1) = match k {
+            0 => (r.x + a, r.y + c, r.x + r.w - e, r.y + c)
+            1 => (r.x + r.w - c, r.y + a, r.x + r.w - c, r.y + r.h - e)
+            2 => (r.x + r.w - a, r.y + r.h - c, r.x + e, r.y + r.h - c)
+            _ => (r.x + c, r.y + r.h - a, r.x + c, r.y + e)
+        }
+        let long = std.f32.abs(x1 - x0) + std.f32.abs(y1 - y0)
+        let (dash, near) = pnt_dashes(p)
+        let gap = if round { step - dash } else if pnt_dashed(p) { pnt_gap(long, dash, near) } else { 0.0 - 1.0 }
+        let on = if gap > 0.0 { dash } else { 0.0 }
+        wet.lines.push(PntLine { x0, y0, x1, y1, w: p.w, ink: p.ink, alpha: opacity, on, off: greater(0.0, gap), gone })
+        if round { gone = (gone + long) - std.f32.floor((gone + long) / step) * step }
+        if !(e > c) { continue }
+        // The corner after it, a quarter turn from its end.
+        let from = (k.to_f32() - 1.0) * 1.5707964
+        let (x, y) = match k {
+            0 => (r.x + r.w - e, r.y + e)
+            1 => (r.x + r.w - e, r.y + r.h - e)
+            2 => (r.x + e, r.y + r.h - e)
+            _ => (r.x + e, r.y + e)
+        }
+        let bend = (e - c) * 1.5707964
+        wet.lines.push(PntLine { x0: x, y0: y, x1: from, y1: from + 1.5707964, r: e - c, w: p.w, ink: p.ink, alpha: opacity, on: if round { on } else { 0.0 }, off: if round { gap } else { 0.0 }, gone })
+        if round { gone = (gone + bend) - std.f32.floor((gone + bend) / step) * step }
+    }
+}
+
+/// One corner of a border: the edges' own point, which way out of the box is, how far it reaches across and down,
+/// and the widths of the upright and the level side that meet in it.
+@derive(Copy)
+priv struct PntCorner { x: f32, y: f32, sx: f32, sy: f32, rx: f32, ry: f32, wx: f32, wy: f32 }
+
+/// The points of the outer and the inner edge at angle `a`: 0 where the corner meets its upright side, a right
+/// angle where it meets the level one.
+priv fn PntCorner.at(c: PntCorner, a: f32) -> [f32; 4] {
+    let cos = std.f32.cos(a)
+    let sin = std.f32.sin(a)
+    let x = c.x - c.sx * greater(c.rx, c.wx)
+    let y = c.y - c.sy * greater(c.ry, c.wy)
+    [
+        c.x - c.sx * c.rx * (1.0 - cos), c.y - c.sy * c.ry * (1.0 - sin)
+        x + c.sx * greater(0.0, c.rx - c.wx) * cos, y + c.sy * greater(0.0, c.ry - c.wy) * sin
+    ]
+}
+
+priv fn pnt_clear(p: Pen) -> bool { p.w > 0.0 && alpha(p.ink) == 0 }
+
+/// Straight pieces a corner of radius `r` is made of on each side of its middle: never a tenth of a pixel off.
+priv fn pnt_steps(r: f32) -> u64 { if r <= 0.0 { 0 } else if r <= 8.0 { 3 } else if r <= 20.0 { 4 } else { 6 } }
+
+/// Whether `more` triangles, or strokes, go on top of the `now` there are. The toolkit stops the app when it is
+/// given more than it keeps room for, which is by nodes: `each` for one, and `least` in any case.
+priv fn pnt_room(now: u64, more: u64, nodes: u64, each: u64, least: u64) -> bool { now + more <= std.num.max<u64>(least, nodes * each) }
+
+/// A border whose sides differ, each drawn up to the middle of the corners it ends in, as triangles.
+priv fn pnt_mitred<Msg>(mut v: ui.slab.View<Msg>, e: PntEdge, key: u64) {
+    let b = e.b
+    let r = e.r
+    let q = e.q
+    let opacity = e.alpha
+    let cost = 4 * (pnt_steps(q.tl) + pnt_steps(q.tr) + pnt_steps(q.br) + pnt_steps(q.bl)) + 8
+    if !pnt_room(v.decl.tris.len(), cost, v.decl.len(), 2, 256) {
+        // Straight sides, as far as the outer corners let them show.
+        let g = pnt_at(mut v, key, r.x, r.y)
+        let box = v.stack("box", .Fixed(r.w), .Fixed(r.h))
+        v.style(ui.slab.Style { clip_children: true, radii: .Some(pnt_corners(q)) })
+        let wet = PntWet { w: r.w, h: r.h }
+        let tall = greater(0.0, r.h - b.top.w - b.bottom.w)
+        pnt_flat(mut wet, Rect { w: r.w, h: b.top.w }, b.top.ink, opacity, 0.0)
+        pnt_flat(mut wet, Rect { y: r.h - b.bottom.w, w: r.w, h: b.bottom.w }, b.bottom.ink, opacity, 0.0)
+        pnt_flat(mut wet, Rect { y: b.top.w, w: b.left.w, h: tall }, b.left.ink, opacity, 0.0)
+        pnt_flat(mut wet, Rect { x: r.w - b.right.w, y: b.top.w, w: b.right.w, h: tall }, b.right.ink, opacity, 0.0)
+        pnt_dry(mut v, mut wet)
+        v.end(move box)
+        v.end(move g)
+        return
+    }
+    let right = r.x + r.w
+    let low = r.y + r.h
+    // Those of an oval meet in the middle of each side.
+    let oval = is_oval(r, q)
+    let kx = if oval { r.w / (2.0 * q.tl) } else { 1.0 }
+    let ky = if oval { r.h / (2.0 * q.tl) } else { 1.0 }
+    let corner = [
+        PntCorner { x: r.x, y: r.y, sx: -1.0, sy: -1.0, rx: q.tl * kx, ry: q.tl * ky, wx: b.left.w, wy: b.top.w }
+        PntCorner { x: right, y: r.y, sx: 1.0, sy: -1.0, rx: q.tr * kx, ry: q.tr * ky, wx: b.right.w, wy: b.top.w }
+        PntCorner { x: right, y: low, sx: 1.0, sy: 1.0, rx: q.br * kx, ry: q.br * ky, wx: b.right.w, wy: b.bottom.w }
+        PntCorner { x: r.x, y: low, sx: -1.0, sy: 1.0, rx: q.bl * kx, ry: q.bl * ky, wx: b.left.w, wy: b.bottom.w }
+    ]
+    let pens = [b.top, b.right, b.bottom, b.left]
+    let quarter: f32 = 1.5707964
+    for k in 0..4u64 {
+        let p = pens[k]
+        if !(p.w > 0.0) || alpha(p.ink) == 0 { continue }
+        let ink = tint(p.ink, opacity)
+        let level = k % 2 == 0
+        // Where the side runs along its corners, and where it stops in them.
+        let along = if level { quarter } else { 0.0 }
+        let last: [f32; 4] = [0.0; 4]
+        let any = false
+        let first = true
+        // Beside a side that is there but clear (the arrows of CSS are such) the slant is an edge like any other.
+        let before = pnt_clear(pens[(k + 3) % 4])
+        let after = pnt_clear(pens[(k + 1) % 4])
+        for side in 0..2u64 {
+            let c = corner[(k + side) % 4]
+            let other = if level { c.wx } else { c.wy }
+            let end = if other > 0.0 { quarter / 2.0 } else { quarter - along }
+            let steps = pnt_steps(greater(c.rx, c.ry))
+            for i in 0..steps + 1 {
+                let t = if steps == 0 { 0.0 } else { i.to_f32() / steps.to_f32() }
+                let to = if side == 0 { end + (along - end) * t } else { along + (end - along) * t }
+                let at = c.at(to)
+                if any {
+                    let start = before && first
+                    first = false
+                    let one = last[2] == at[2] && last[3] == at[3]
+                    let far = if after && side == 1 && i == steps { 0 } else { ui.TRI_SHARP_BC }
+                    v.tri(ui.tri_solid(last[0], last[1], at[0], at[1], at[2], at[3], ink, 1.0, ui.NO_CLIP, far | (if start && one { 0 } else { ui.TRI_SHARP_CA })))
+                    v.tri(ui.tri_solid(last[0], last[1], at[2], at[3], last[2], last[3], ink, 1.0, ui.NO_CLIP, ui.TRI_SHARP_AB | (if start { 0 } else { ui.TRI_SHARP_CA })))
+                }
+                last = at
+                any = true
+            }
+        }
+    }
+}
+
+// ---- Corners the toolkit has not ----
+
+priv fn pnt_most(q: Radii) -> f32 { greater(greater(q.tl, q.tr), greater(q.br, q.bl)) }
+
+/// Whether some corner of `r` is rounder than half its shorter side, which is where the toolkit stops.
+priv fn pnt_steep(r: Rect, q: Radii) -> bool { pnt_most(q) * 2.0 > lesser(r.w, r.h) + 0.5 }
+
+/// The oval in `r` as circles side by side along it, each touching it from inside and so near the next that
+/// what is missing between two is a sixth of a pixel at most, unless that takes more than `most` of them.
+priv fn pnt_circles(r: Rect, most: f32) -> Vec<Rect> {
+    let a = greater(r.w, r.h) / 2.0
+    let b = lesser(r.w, r.h) / 2.0
+    let out: Vec<Rect> = []
+    if !(b > 0.0) { return out }
+    // How far from the middle the last one stands: it is as round as the oval's own end.
+    let far = (a * a - b * b) / a
+    let n = between(2.0, std.f32.ceil(1.0 + 2.0 * far * std.f32.sqrt(a) / b), most)
+    for i in 0..n.to_u64() {
+        let c = far * (2.0 * i.to_f32() / (n - 1.0) - 1.0)
+        let half = b * std.f32.sqrt(greater(0.0, 1.0 - c * c / (a * a - b * b)))
+        let x = r.x + r.w / 2.0 + (if r.w > r.h { c } else { 0.0 })
+        let y = r.y + r.h / 2.0 + (if r.w > r.h { 0.0 } else { c })
+        out.push(Rect { x: x - half, y: y - half, w: half * 2.0, h: half * 2.0 })
+    }
+    out
+}
+
+/// The most circles one oval is made of, enough for one 340 wide and 56 high, and while `PNT_FLAT` rectangles wait.
+priv const PNT_CIRCLES: f32 = 160.0
+priv const PNT_COARSE: f32 = 32.0
+
+/// The larger rectangle with four like corners that has the corners `q` where `r` has them and its others outside `r`, for a
+/// window as large as `r` to cut off. `None` when there is none: for unlike corners, or two across from each other.
+priv fn pnt_beyond(r: Rect, q: Radii) -> Option<Rect> {
+    let most = pnt_most(q)
+    for k in [q.tl, q.tr, q.br, q.bl] { if k > 0.0 && k != most { return .None } }
+    let left = q.tl == 0.0 && q.bl == 0.0
+    let right = q.tr == 0.0 && q.br == 0.0
+    let up = q.tl == 0.0 && q.tr == 0.0
+    let down = q.bl == 0.0 && q.br == 0.0
+    if (q.tl == 0.0 && !left && !up) || (q.tr == 0.0 && !right && !up) || (q.br == 0.0 && !right && !down) || (q.bl == 0.0 && !left && !down) { return .None }
+    let x = if left { most } else { 0.0 }
+    let y = if up { most } else { 0.0 }
+    .Some(Rect { x: r.x - x, y: r.y - y, w: r.w + x + (if right { most } else { 0.0 }), h: r.h + y + (if down { most } else { 0.0 }) })
+}
+
+// ---- Pictures and gradients ----
+
+/// Opens a window as large as `r` with corners `q`, in which a child `h` high stands at `(x, y)` of it and shows as
+/// far as it lies inside. The child may start above the window but not left of it, where nothing can be put.
+priv fn pnt_window<Msg>(mut v: ui.slab.View<Msg>, r: Rect, q: Radii, opacity: f32, x: f32, y: f32, h: f32) -> ui.slab.Group {
+    // A row that sets its child on its floor lets it stick out at the top, which is the one way to a place above it.
+    let floor = y + h
+    let box = v.aligned("box", .Fixed(r.w), .Fixed(r.h), 0.0, .End)
+    v.style(ui.slab.Style {
+        clip_children: true, radii: .Some(pnt_corners(q)), opacity
+        pad: ui.slab.Insets { left: greater(0.0, x), top: if floor >= r.h { floor } else { 0.0 }, right: 0.0, bottom: greater(0.0, r.h - floor) }
+    })
+    box
+}
+
+/// Texture `tex` over `copy`, as much of it as lies in `r` with corners `q`. One that should start left of `r`
+/// (`Page.wants_cut`) is set against its left edge. `said` is what someone who has the page read to them hears of it.
+priv fn pnt_image<Msg>(mut v: ui.slab.View<Msg>, key: u64, tex: u32, copy: Rect, r: Rect, q: Radii, opacity: f32, said: str) {
+    let g = pnt_at(mut v, key, r.x, r.y)
+    let box = pnt_window(mut v, r, q, opacity, copy.x - r.x, copy.y - r.y, copy.h)
+    if said != "" { v.describe(0, said) }
+    v.image("img", ui.slab.Size { w: copy.w, h: copy.h }, ui.ImageId { raw: tex })
+    v.end(move box)
+    v.end(move g)
+}
+
+/// A picture, or a backdrop's copies.
+priv fn pnt_picture<Msg>(mut v: ui.slab.View<Msg>, mut wet: PntWet, p: Page, i: u64, r: Rect, q: Radii, ox: f32, oy: f32, band: Band) {
+    let m = p.marks[i]
+    // A picture that came in another shape than its room was kept in is no oval of that room any more, until it is laid out
+    // again.
+    let veil = if (m.kind is .Picture) && is_oval(r, q) { m.veil } else { 0 }
+    let own = m.tex
+    let tex = if own != 0 { own } else { p.images[m.of.to_u64()].tex }
+    if tex == 0 {
+        // Not here yet: a picture leaves a faint mark of its place with what it is of, a backdrop only what its words need.
+        if (m.kind is .Backdrop) && m.veil != 0 {
+            pnt_dry(mut v, mut wet)
+            pnt_image(mut v, wet.next(), m.veil, r, r, q, m.alpha, "")
+        } else { pnt_fill(mut v, mut wet, r, q, if m.kind is .Picture { 0x14808080 } else { m.ink }, m.alpha) }
+        if m.kind is .Picture {
+            pnt_said(mut v, mut wet, p, m, r)
+            if veil != 0 { pnt_image(mut v, wet.next(), veil, r, r, Radii {}, 1.0, "") }
+        }
+        return
+    }
+    pnt_dry(mut v, mut wet)
+    let t = p.copy_of(m)
+    let copy = pnt_moved(t.at, ox, oy)
+    if own != 0 || !(copy.w > 0.0) || !(copy.h > 0.0) { copy = r }
+    let across = own == 0 && (t.repeat is .Both | .X)
+    let down = own == 0 && (t.repeat is .Both | .Y)
+    // Too many to set one by one, and nobody has made one image of them: the picture is drawn out over all.
+    let many = own == 0 && p.wants_cut(i)
+    if many && across && r.w / copy.w > 8.0 { copy = Rect { x: r.x, w: r.w, ..copy } }
+    if many && down && r.h / copy.h > 8.0 { copy = Rect { y: r.y, h: r.h, ..copy } }
+    let x0 = if across { copy.x - std.f32.ceil((copy.x - r.x) / copy.w - 0.001) * copy.w } else { copy.x }
+    let y0 = if down { copy.y - std.f32.ceil((copy.y - r.y) / copy.h - 0.001) * copy.h } else { copy.y }
+    let y = y0
+    while y < r.y + r.h - 0.01 {
+        let x = x0
+        while x < r.x + r.w - 0.01 {
+            if pnt_inside(band, y, copy.h) { pnt_image(mut v, wet.next(), tex, Rect { x, y, w: copy.w, h: copy.h }, r, q, m.alpha, if m.kind is .Picture { pnt_hears(p, m) } else { "" }) }
+            if !across { break }
+            x += copy.w
+        }
+        if !down { break }
+        y += copy.h
+    }
+    if veil != 0 { pnt_image(mut v, wet.next(), veil, r, r, Radii {}, 1.0, "") }
+}
+
+/// What someone who has the page read to them is to hear of picture `m`: its description, unless the press over it says that.
+priv fn pnt_hears(p: Page, m: Mark) -> str {
+    if m.link != 0 && p.links[(m.link - 1).to_u64()].kind.opens() { "" } else { p.images[m.of.to_u64()].alt.clone() }
+}
+
+/// The share of its size a letter of a long text is wide, one of a single word, which has no narrow spaces, and a line high.
+priv const PNT_LETTER: f32 = 0.54
+priv const PNT_WORD: f32 = 0.62
+priv const PNT_LINE: f32 = 1.3
+/// The air round a description, and the smallest type it is set in to fit.
+priv const PNT_MARGIN: f32 = 6.0
+priv const PNT_SMALL: f32 = 10.0
+
+/// The description of picture `m` in the middle of its place `r`, until the picture is here: as many of its words as there is room
+/// for. A place too small for the first of them stays empty.
+priv fn pnt_said<Msg>(mut v: ui.slab.View<Msg>, mut wet: PntWet, p: Page, m: Mark, r: Rect) {
+    let alt = p.images[m.of.to_u64()].alt
+    if alt == "" { return }
+    let s = p.looks[m.look.to_u64()]
+    let air = if r.h < 40.0 || r.w < 80.0 { 2.0 } else { PNT_MARGIN }
+    let wide = r.w - 2.0 * air
+    let word = std.text.char_count(alt[0..std.text.find_byte_in(alt, 0, alt.len(), ' ')]).to_f32() * PNT_WORD
+    let size = greater(PNT_SMALL, lesser(s.size, lesser(r.h / PNT_LINE, wide / greater(PNT_WORD, word))))
+    let lines = std.f32.floor(r.h / (size * PNT_LINE))
+    pnt_dry(mut v, mut wet)
+    let g = pnt_at(mut v, wet.next(), r.x, r.y)
+    let box = v.aligned("said", .Fixed(r.w), .Fixed(r.h), 0.0, .Center)
+    v.style(ui.slab.Style { clip_children: true, opacity: m.alpha, pad: ui.slab.Insets { left: air, top: 0.0, right: air, bottom: 0.0 } })
+    if pnt_hears(p, m) == "" { v.decorative() } else { v.describe(0, alt) }
+    if lines >= 1.0 && word * size <= wide {
+        let most = lines * std.f32.floor(wide / (size * PNT_LETTER))
+        let end = alt.len()
+        if std.text.char_count(alt).to_f32() > most {
+            // At the end of a word, if there is one to end at.
+            end = std.text.floor_char_boundary(alt, most.to_u64())
+            let k = end
+            while k > 0 && alt.byte(k - 1) != ' ' { k -= 1 }
+            if k > 1 { end = k - 1 }
+        }
+        let text = if end < alt.len() { "${alt[0..end]}\u{2026}" } else { alt.clone() }
+        v.text_box("alt", text, .Fill, if lines < 2.0 { .Fixed(size * PNT_LINE) } else { .Hug }, ui.slab.Font.aligned(size, s.slot, .Center))
+        v.style(ui.slab.Style { ink_color: .Some(tint(s.ink, 1.0)) })
+    }
+    v.end(move box)
+    v.end(move g)
+}
+
+/// A rectangle whose corners may differ.
+priv fn pnt_fill<Msg>(mut v: ui.slab.View<Msg>, mut wet: PntWet, r: Rect, q: Radii, ink: u32, opacity: f32) {
+    if alpha(ink) == 0 { return }
+    if is_oval(r, q) && alpha(ink) == 255 && opacity >= 1.0 {
+        for c in pnt_circles(r, if wet.flat.len().to_f32() < PNT_FLAT { PNT_CIRCLES } else { PNT_COARSE }) { pnt_flat(mut wet, c, ink, opacity, c.w / 2.0) }
+        return
+    }
+    if pnt_even(q) {
+        pnt_flat(mut wet, r, ink, opacity, q.tl)
+        return
+    }
+    pnt_dry(mut v, mut wet)
+    let g = pnt_at(mut v, wet.next(), r.x, r.y)
+    let box = v.stack("box", .Fixed(r.w), .Fixed(r.h))
+    if pnt_steep(r, q) && pnt_beyond(r, q) is .Some(whole) {
+        v.clip()
+        let _ = v.paint_rect(ui.PaintRect { at: pnt_rect(pnt_moved(whole, r.x, r.y)), fill: tint(ink, opacity), radius: pnt_most(q) })
+    } else { v.style(ui.slab.Style { fill_color: .Some(tint(ink, opacity)), radii: .Some(pnt_corners(q)) }) }
+    v.end(move box)
+    v.end(move g)
+}
+
+/// How many levels of 255 one toolkit gradient may span: it mixes light, Chrome mixes numbers, and over a short way
+/// the two cannot be told apart.
+priv const PNT_STEP: f32 = 20.0
+
+/// How far apart two colours are, in levels of the channel that differs most.
+priv fn pnt_apart(a: u32, b: u32) -> f32 {
+    let most: f32 = std.f32.abs(alpha(a).to_f32() - alpha(b).to_f32())
+    for k in [0u32, 8, 16] { most = greater(most, std.f32.abs(((a >> k) & 255).to_f32() - ((b >> k) & 255).to_f32())) }
+    most
+}
+
+/// A gradient straight down or across, as a stack of short ones.
+priv fn pnt_blend<Msg>(mut v: ui.slab.View<Msg>, mut wet: PntWet, p: Page, m: Mark, r: Rect, q: Radii) {
+    let b = p.blends[m.of.to_u64()]
+    let stops = p.stops_of(b)
+    if stops.len() == 0 { return }
+    pnt_dry(mut v, mut wet)
+    // One at an angle that nobody has made a picture of runs along the nearer side.
+    let turn = b.angle - std.f32.floor(b.angle / 360.0) * 360.0
+    let down = !(turn > 45.0 && turn < 135.0) && !(turn > 225.0 && turn < 315.0)
+    let back = turn > 225.0 || turn <= 45.0
+    let long = if down { r.h } else { r.w }
+    let g = pnt_at(mut v, wet.next(), r.x, r.y)
+    let box = if down { v.col("box", .Fixed(r.w), .Fixed(r.h), 0.0) } else { v.row("box", .Fixed(r.w), .Fixed(r.h), 0.0) }
+    v.style(ui.slab.Style { clip_children: q != (Radii {}), radii: .Some(pnt_corners(q)) })
+    // The parts from one end of the box to the other: a gradient that runs up or left is walked backward.
+    let n = stops.len()
+    let done: f32 = 0.0
+    for i in 0..n + 1 {
+        let k = if back { n - i } else { i }
+        let from = if k == 0 { Stop { at: 0.0, ink: stops[0].ink } } else { stops[k - 1] }
+        let to = if k == n { Stop { at: 1.0, ink: stops[n - 1].ink } } else { stops[k] }
+        let a = between(0.0, from.at, 1.0)
+        let e = between(0.0, to.at, 1.0)
+        if !(e > a) || !(to.at > from.at) { continue }
+        let first = blend_ink(from.ink, to.ink, (a - from.at) / (to.at - from.at))
+        let last = blend_ink(from.ink, to.ink, (e - from.at) / (to.at - from.at))
+        let parts = between(1.0, std.f32.ceil(lesser(pnt_apart(first, last) / PNT_STEP, (e - a) * long / 2.0)), 16.0)
+        for j in 0..parts.to_u64() {
+            let s = j.to_f32() / parts
+            let t = (j.to_f32() + 1.0) / parts
+            let head = if back { blend_ink(last, first, s) } else { blend_ink(first, last, s) }
+            let tail = if back { blend_ink(last, first, t) } else { blend_ink(first, last, t) }
+            let far = (if back { 1.0 - e } else { a }) + (e - a) * t
+            let size = greater(0.0, far * long - done)
+            done += size
+            let part = if down { v.stack("${i * 16 + j}", .Fixed(r.w), .Fixed(size)) } else { v.stack("${i * 16 + j}", .Fixed(size), .Fixed(r.h)) }
+            v.style(ui.slab.Style {
+                fill_color: if head == tail { .Some(tint(head, m.alpha)) } else { .None }
+                gradient: if head == tail { .None } else { .Some(ui.Gradient { from: tint(head, m.alpha), to: tint(tail, m.alpha), vertical: down }) }
+            })
+            v.end(move part)
+        }
+    }
+    v.end(move box)
+    v.end(move g)
+}
+
+// ---- Text ----
+
+/// Sets `text` in the open stack, its pen at `x` and its font box from `y`: `w` is how wide layout made it.
+priv fn pnt_text<Msg>(mut v: ui.slab.View<Msg>, key: str, text: str, x: f32, top: f32, w: f32, h: f32, s: Look, ink: ui.Color, wet: PntWet) {
+    // The toolkit's baseline is this far under the page's own.
+    let y = greater(0.0, top - s.lean * s.size)
+    // Chinese that layout made wider than the toolkit does is set as much larger, a fiftieth at most: it ends where it should.
+    let air = han_air(text, s.family, s.size)
+    let meant = if air > 0.0 && air < w * 0.1 { s.size * w / (w - air) } else { s.size }
+    // Type is set in sixteenths of a point, so it is a hair wider or narrower than was asked: narrower where the hair more
+    // would take it past the edge of the layer, for the toolkit then takes its last letters. The pen goes a hair
+    // to the right: one meant for a whole pixel but just short of it would take, and keep, a second copy of
+    // every letter, a quarter of a pixel off.
+    let size = std.f32.floor(meant * 16.0 + 0.5) / 16.0
+    if size > meant && x + w * size / meant > wet.w { size -= 0.0625 }
+    let set = w * greater(6.0, size) / greater(1.0, meant)
+    // In the middle between equal air the pen stands at `x` and nothing that leans out is cut. Against either
+    // edge there is none to give; and what is drawn larger than it was meant runs on to the right.
+    let side = lesser(PNT_AIR, lesser(x, wet.w - x - set))
+    let mid = side >= 0.5 && s.size >= 6.0
+    let left = (if mid { x - side } else { greater(0.0, x) }) + 0.02
+    let wide = set + (if mid { 2.0 * side } else { PNT_AIR })
+    // Its box is its own and no more, moved there by a group: whoever has the page read to them, or presses it by a
+    // place on the screen, is told of the box, and one as large as the page would lie over every link.
+    let g = v.stack("$key@", .Fill, .Fill)
+    v.pad(ui.slab.Insets { left, top: y, right: 0.0, bottom: 0.0 })
+    let style = ui.slab.Style { ink_color: .Some(ink) }
+    v.text_box("t", text, .Fixed(wide), .Fixed(h), ui.slab.Font.aligned(size, s.slot, if mid { .Center } else { .Left }))
+    v.style(style)
+    if ink.a > 0.0 && pnt_faint(s) {
+        v.text_box("t+", text, .Fixed(wide), .Fixed(h), ui.slab.Font.aligned(size, s.slot, if mid { .Center } else { .Left }))
+        v.style(style)
+        v.decorative()
+    }
+    v.end(move g)
+}
+
+/// Whether text in look `s` is set twice in one place. The toolkit does not thicken letters as Chrome does on a Mac, and of light
+/// type on a dark ground too little is left to read at length: a second time fills in the soft edges of its strokes, and
+/// changes no width.
+priv fn pnt_faint(s: Look) -> bool { s.light && paper.luma(s.ground) < 0.2 && paper.luma(s.ink) > paper.luma(s.ground) }
+
+/// How large the toolkit draws an emoji in its square, against its size as type.
+priv const PNT_EMOJI: f32 = 1.3333334
+
+/// A colour emoji with its pen at `x`: its middle is half its size on and three eighths up from the baseline.
+priv fn pnt_emoji<Msg>(mut v: ui.slab.View<Msg>, key: u64, text: str, x: f32, base: f32, s: Look) {
+    let side = s.size * PNT_EMOJI
+    let g = pnt_at(mut v, key, greater(0.0, x + s.size * 0.5 - side / 2.0), greater(0.0, base - s.size * 0.375 - side / 2.0))
+    v.icon("emoji", text, ui.slab.Size { w: side, h: side }, ui.slab.IconSpec { kind: .Emoji, tint: .Native {} })
+    v.end(move g)
+}
+
+/// A stretch of text that is drawn in parts. Whoever has the page read to them gets it whole: the parts are
+/// hidden from them, and one that nobody sees says it all.
+priv fn pnt_chips<Msg>(mut v: ui.slab.View<Msg>, p: Page, i: u64, x: f32, y: f32, s: Look, wet: PntWet) {
+    let f = p.frags[i]
+    let ink = tint(s.ink, 1.0)
+    pnt_text(mut v, "$i", p.text[f.start.to_u64()..f.end.to_u64()], x, y, f.w + s.size * 4.0, f.h, s, ui.Color.clear(), wet)
+    let g = v.stack("$i-", .Fill, .Fill)
+    v.decorative()
+    let mac = std.os.target_os() == 1u8
+    for k in f.chips.at..f.chips.at + f.chips.n {
+        let c = p.chips[k.to_u64()]
+        let part = p.text[c.start.to_u64()..c.end.to_u64()]
+        if c.emoji && mac { pnt_emoji(mut v, k.to_u64(), part, x + c.x * f.w, y + f.base - f.y, s) }
+        else { pnt_text(mut v, "$k", part, x + c.x * f.w, y, c.w * f.w, f.h, s, ink, wet) }
+    }
+    v.end(move g)
+}
+
+/// The number of a list item as its style writes it, with the full stop and the space after it.
+pub fn marker_text(b: Bullet, n: u32) -> str {
+    match b {
+        .LowerAlpha | .UpperAlpha => if n > 0 {
+            let out = ""
+            let k = n
+            while k > 0 {
+                k -= 1
+                let at = (k % 26).to_u64()
+                out = "${"abcdefghijklmnopqrstuvwxyz"[at..at + 1]}$out"
+                k = k / 26
+            }
+            return if b is .UpperAlpha { "${out.upper()}. " } else { "$out. " }
+        }
+        .LowerRoman | .UpperRoman => if n > 0 && n < 4000 {
+            let worth = [1000u32, 900, 500, 400, 100, 90, 50, 40, 10, 9, 5, 4, 1]
+            let signs = ["m", "cm", "d", "cd", "c", "xc", "l", "xl", "x", "ix", "v", "iv", "i"]
+            let out = ""
+            let k = n
+            for j in 0..13u64 {
+                while k >= worth[j] {
+                    out.push(signs[j])
+                    k -= worth[j]
+                }
+            }
+            return if b is .UpperRoman { "${out.upper()}. " } else { "$out. " }
+        }
+        _ => ()
+    }
+    "$n. "
+}
+
+/// The marker of a list item. A number stands against the right edge of its room, the space after it counted.
+priv fn pnt_bullet<Msg>(mut v: ui.slab.View<Msg>, mut wet: PntWet, p: Page, m: Mark, r: Rect) {
+    let s = p.looks[m.look.to_u64()]
+    match m.bullet {
+        .Disc | .Square => {
+            if m.lifted { wet.lines.push(PntLine { x0: r.x + r.w / 2.0, y0: r.y + r.h / 2.0, x1: r.x + r.w / 2.0 + 0.01, y1: r.y + r.h / 2.0, w: r.w, ink: s.ink, alpha: m.alpha, cap: true }) }
+            else { pnt_flat(mut wet, r, s.ink, m.alpha, if m.bullet is .Disc { r.w / 2.0 } else { 0.0 }) }
+        }
+        .Circle => {
+            let pen = Pen { w: 1.0, ink: s.ink, kind: .Solid }
+            let turn = r.w / 2.0
+            pnt_ring(mut v, mut wet, Border { top: pen, right: pen, bottom: pen, left: pen }, r, Radii { tl: turn, tr: turn, br: turn, bl: turn }, m.alpha, m.lifted, Band {})
+        }
+        .None => ()
+        _ => {
+            pnt_dry(mut v, mut wet)
+            let hang = !(m.fit is .None)
+            let y = r.y - s.lean * s.size
+            v.text_box("${wet.next()}", marker_text(m.bullet, m.of), .Fill, .Fill, ui.slab.Font.aligned(s.size, s.slot, if hang { .Right } else { .Left }))
+            v.style(ui.slab.Style { ink_color: .Some(tint(s.ink, m.alpha)), pad: ui.slab.Insets { left: greater(0.0, r.x), top: y, right: wet.w - r.x - r.w, bottom: wet.h - y - r.h } })
+        }
+    }
+}
+
+/// The lines under, over and through the text of a layer, where Chrome has them: whole pixels, a tenth of the type
+/// thick, and on through the space between two stretches that wear the same one.
+priv fn pnt_decorate(mut wet: PntWet, p: Page, plan: PntPlan, k: u64, ox: f32, oy: f32) {
+    for q in plan.frags.from[k]..plan.frags.from[k + 1] {
+        let i = plan.frags.list[q.to_u64()].to_u64()
+        let f = p.frags[i]
+        let s = p.looks[f.look.to_u64()]
+        if s.deco == 0 { continue }
+        let w = f.w
+        if i + 1 < p.frags.len() {
+            let g = p.frags[i + 1]
+            let o = p.looks[g.look.to_u64()]
+            if g.line == f.line && o.deco == s.deco && o.deco_ink == s.deco_ink && g.link == f.link && g.x > f.x && g.x - f.x - f.w < s.size { w = g.x - f.x }
+        }
+        let thick = greater(1.0, std.f32.floor(s.size / 10.0))
+        let base = std.f32.floor(f.base + 0.5)
+        if (s.deco & DECO_UNDER) != 0 { pnt_rule(mut wet, Rect { x: f.x - ox, y: base + greater(1.0, std.f32.ceil(s.size / 20.0)) - oy, w, h: thick }, s, f.lifted) }
+        if (s.deco & DECO_STRIKE) != 0 {
+            let up = f.base - f.y
+            pnt_rule(mut wet, Rect { x: f.x - ox, y: std.f32.floor(base - up / 3.0 - s.size / 20.0 + 0.5) - oy, w, h: thick }, s, f.lifted)
+        }
+        if (s.deco & DECO_OVER) != 0 { pnt_rule(mut wet, Rect { x: f.x - ox, y: std.f32.floor(f.y + 0.5) - oy, w, h: thick }, s, f.lifted) }
+    }
+}
+
+priv fn pnt_rule(mut wet: PntWet, r: Rect, s: Look, lifted: bool) {
+    if lifted { wet.lines.push(PntLine { x0: r.x, y0: r.y + r.h / 2.0, x1: r.x + r.w, y1: r.y + r.h / 2.0, w: r.h, ink: s.deco_ink }) }
+    else { pnt_flat(mut wet, r, s.deco_ink, 1.0, 0.0) }
+}
+
+// ---- The page ----
+
+/// The marks and text of clip `k`, in a stack `w` by `h` whose corner is `(ox, oy)` of the page.
+priv fn pnt_layer<Msg>(mut v: ui.slab.View<Msg>, p: Page, plan: PntPlan, k: u64, ox: f32, oy: f32, w: f32, h: f32) {
+    let wet = PntWet { w, h }
+    let band = Band { top: plan.band.top - oy, bottom: plan.band.bottom - oy }
+    for q in plan.marks.from[k]..plan.marks.from[k + 1] {
+        let i = plan.marks.list[q.to_u64()].to_u64()
+        let m = p.marks[i]
+        let r = pnt_moved(m.at, ox, oy)
+        let (hole, turns) = p.hole_of(i)
+        let inner = pnt_moved(hole, ox, oy)
+        if plate_under(p, i) is .Some(q) { pnt_fill(mut v, mut wet, pnt_moved(q.at, ox, oy), q.radii, q.ink, m.alpha) }
+        match m.kind {
+            .Fill => if m.tex != 0 {
+                pnt_dry(mut v, mut wet)
+                pnt_image(mut v, wet.next(), m.tex, r, r, m.radii, m.alpha, "")
+            } else { pnt_fill(mut v, mut wet, r, m.radii, m.ink, m.alpha) }
+            .Frame => pnt_frame(mut v, mut wet, p.frames[m.of.to_u64()].border, r, m.radii, m.alpha, m.lifted, band)
+            .Blend => if m.tex != 0 {
+                pnt_dry(mut v, mut wet)
+                pnt_image(mut v, wet.next(), m.tex, inner, inner, turns, m.alpha, "")
+            } else { pnt_blend(mut v, mut wet, p, m, inner, turns) }
+            .Picture | .Backdrop => pnt_picture(mut v, mut wet, p, i, inner, turns, ox, oy, band)
+            .Bullet => pnt_bullet(mut v, mut wet, p, m, r)
+        }
+    }
+    pnt_decorate(mut wet, p, plan, k, ox, oy)
+    pnt_dry(mut v, mut wet)
+    for q in plan.frags.from[k]..plan.frags.from[k + 1] {
+        let i = plan.frags.list[q.to_u64()].to_u64()
+        let f = p.frags[i]
+        let s = p.looks[f.look.to_u64()]
+        if f.chips.n > 0 { pnt_chips(mut v, p, i, f.x - ox, f.y - oy, s, wet) }
+        else {
+            let text = p.text[f.start.to_u64()..f.end.to_u64()]
+            // Spaced text that is not cut in parts is set at the font's own width, whatever room it was given.
+            let w = if s.letter == 0.0 { f.w } else { f.w - s.letter * spaced_count(text) }
+            pnt_text(mut v, "$i", text, f.x - ox, f.y - oy, w, f.h, s, tint(s.ink, 1.0), wet)
+        }
+        if f.dots { pnt_text(mut v, "$i.", "\u{2026}", f.x + f.w - ox, f.y - oy, s.size, f.h, Look { light: false, ..s }, tint(s.ink, 1.0), wet) }
+    }
+    for q in plan.clips.from[k]..plan.clips.from[k + 1] {
+        let i = plan.clips.list[q.to_u64()].to_u64()
+        let c = p.clips[i]
+        let g = pnt_at(mut v, 8589934592 + i, c.at.x - ox, c.at.y - oy)
+        let box = v.stack("clip", .Fixed(c.at.w), .Fixed(c.at.h))
+        v.style(ui.slab.Style { clip_children: true, radii: .Some(pnt_corners(c.radii)) })
+        pnt_layer(mut v, p, plan, i + 1, c.at.x, c.at.y, c.at.w, c.at.h)
+        v.end(move box)
+        v.end(move g)
+    }
+    for i in 0..wet.edges.len() { pnt_mitred(mut v, wet.edges[i], wet.next()) }
+    let from: u64 = 0
+    while from < wet.lines.len() && pnt_room(v.decl.strokes.len(), ui.canvas.CTX_STROKES, v.decl.len(), 4, 1024) {
+        v.canvas("lines$from", ui.slab.Size { w, h }, PntLines { list: wet.lines.clone(), from }, pnt_strokes)
+        from += ui.canvas.CTX_STROKES
+    }
+}
+
+/// The most nodes `draw` declares for mark `m`, with the group that what was gathered before it may need. What is flat and
+/// square is painted, not declared.
+pub fn Page.mark_nodes(p: Page, m: Mark) -> u64 {
+    match m.kind {
+        .Fill => if m.tex == 0 && pnt_even(m.radii) { 0 } else { 4 }
+        .Frame => {
+            let b = p.frames[m.of.to_u64()].border
+            if !m.lifted && m.radii == (Radii {}) && !pnt_slanted(pnt_all_plain(b, false)) && !pnt_slanted(pnt_all_plain(b, true)) { 0 } else { 9 }
+        }
+        .Bullet => 5
+        // The parts between two stops, and before and after them all.
+        .Blend => if m.tex != 0 { 4 } else { 4 + 16 * (p.blends[m.of.to_u64()].stops.n.to_u64() + 1) }
+        .Picture | .Backdrop => {
+            let t = p.copy_of(m)
+            let across = if m.tex == 0 && (t.repeat is .Both | .X) && t.at.w > 0.0 { m.at.w / t.at.w + 2.0 } else { 1.0 }
+            let down = if m.tex == 0 && (t.repeat is .Both | .Y) && t.at.h > 0.0 { m.at.h / t.at.h + 2.0 } else { 1.0 }
+            // A plate under it needs a group more, and so does what covers the corners of an oval.
+            // One that is not here has its description.
+            6 + 3 * lesser(across * down, 1000.0).to_u64() + (if is_oval(m.at, m.radii) { 3 } else { 0 })
+        }
+    }
+}
+
+/// The same for a stretch of text: each one set is a group and its text, which may be set twice (`pnt_faint`).
+pub fn Frag.nodes(f: Frag) -> u64 { (if f.dots { 2 } else { 0 }) + 3 + (if f.chips.n > 0 { 1 + 3 * f.chips.n.to_u64() } else { 0 }) }
+
+/// The most nodes `draw` declares for this page and band. The toolkit stops the app when a frame has more than the
+/// window was given room for, so the host asks this before it declares a page and reserves as many.
+pub fn nodes_of(p: Page, band: Band) -> u64 {
+    let n: u64 = 8
+    for m in p.marks { if pnt_inside(band, m.at.y, m.at.h) { n += p.mark_nodes(m) } }
+    for f in p.frags { if pnt_inside(band, f.y, f.h) { n += f.nodes() } }
+    n + 4 * p.clips.len() + p.frags.len() / 32
+}
+
+/// Declares `p` under the open container: a box `p.w` by `p.h` with everything of it that reaches into `band`.
+/// The page's own ground is not painted; the pane around it is `p.sheet.paper`, which the host fills and
+/// eases. Colours are the page's: this function has no light or dark of its own.
+///
+/// The window needs room for `nodes_of` more nodes. Call it inside a memo whose stamp names the message, its layout and the
+/// band. What is not declared is
+/// not in the accessibility tree; a spacer above and below says so with its text. A page with lines over a
+/// picture or dashes round a corner holds a canvas, which no memo keeps: it is declared every time.
+/// TODO(paint): links that press.
+pub fn draw<Msg, P: Press<Msg>>(mut v: ui.slab.View<Msg>, p: Page, band: Band, press: P) {
+    let _ = press
+    let w = greater(p.w, p.reach)
+    let page = v.stack("page", .Fixed(w), .Fixed(p.h))
+    pnt_layer(mut v, p, pnt_plan(p, band), 0, 0.0, 0.0, w, p.h)
+    v.end(move page)
+}

@@ -1,0 +1,609 @@
+/// The cascade: for every element, what its rules, its attributes and its parent make its style.
+///
+/// Weakest first: the browser's sheet, the attributes (`Rules.hints`), the sender's rules by
+/// specificity and order, the `style` attribute; then what is `!important`, in the same order. Sizes
+/// are settled before anything measured in `em`.
+namespace page
+
+/// What a declaration is read against, besides the style being made.
+@derive(Copy)
+priv struct CasCtx {
+    parent: Style
+    view: View
+    /// The root's font size, for `rem`: the page's, as in Gmail, whatever the message says of `html`.
+    root: f32
+    /// The height of an x in an em of the font the length is in.
+    ex: f32
+    /// How the parent's font size came about (`CAS_*`), and its background picture.
+    how: u8
+    back: Backdrop
+}
+
+/// How a font size came about, which decides what becomes of it in `monospace`: `CAS_FIXED` it stays, `CAS_LOOSE` it is
+/// scaled, and one said by a keyword (`CAS_NAMED` and the keyword's number) is looked up anew.
+const CAS_FIXED: u8 = 0
+const CAS_LOOSE: u8 = 1
+const CAS_NAMED: u8 = 2
+
+/// Chrome's font sizes by keyword, `xx-small` to `xxx-large`; a font that is only `monospace` starts from 13, not 16.
+const CAS_SIZES: [f32; 8] = [9.0, 10.0, 13.0, 16.0, 18.0, 24.0, 32.0, 48.0]
+const CAS_MONO: [f32; 8] = [9.0, 10.0, 12.0, 13.0, 16.0, 20.0, 26.0, 39.0]
+
+/// What an element says that its style has no place for until all of it is known.
+@derive(Copy)
+priv struct CasMore {
+    back: Backdrop = Backdrop { ground: NONE }
+    /// The ends of a `width` that is a `min()`, `max()` or `clamp()`.
+    least: Len = Len {}
+    most: Len = Len { kind: LenKind.Auto }
+    /// Its own lines (`DECO_*`) and their colour, 0 for its text's.
+    deco: u8 = 0
+    deco_ink: u32 = 0
+}
+
+/// The pixels of a length whose percentages are of `whole`.
+priv fn cas_px(d: Dim, size: f32, c: CasCtx, whole: f32) -> f32 {
+    let px = d.px + d.em * size + d.rem * c.root + d.ex * size * c.ex + d.vw * c.view.w / 100.0 + d.vh * c.view.media_h / 100.0 + d.pct * whole / 100.0
+    between(0.0 - MAX_PX, px, MAX_PX)
+}
+
+/// A length that keeps its percentage for layout.
+priv fn cas_len(d: Dim, size: f32, c: CasCtx) -> Len {
+    let px = cas_px(Dim { pct: 0.0, ..d }, size, c, 0.0)
+    if d.pct != 0.0 { Len { px, pct: d.pct, kind: .Pct } } else { Len { px: std.f32.floor(std.f32.abs(px) / HAIR) * (if px < 0.0 { 0.0 - HAIR } else { HAIR }) } }
+}
+
+/// The value of a `Size` or a `Range`; for a range, its middle held between its ends.
+priv fn cas_size(r: Rules, v: Value, size: f32, c: CasCtx, whole: f32) -> Option<f32> {
+    match v {
+        .Size { at } => .Some(cas_px(r.dims[at.to_u64()], size, c, whole))
+        .Range { at } => {
+            let i = at.to_u64()
+            .Some(between(cas_px(r.dims[i], size, c, whole), cas_px(r.dims[i + 1], size, c, whole), cas_px(r.dims[i + 2], size, c, whole)))
+        }
+        _ => .None
+    }
+}
+
+priv fn cas_length(r: Rules, v: Value, size: f32, c: CasCtx) -> Option<Len> {
+    match v {
+        .Size { at } => .Some(cas_len(r.dims[at.to_u64()], size, c))
+        // A percentage in it is taken of the page: only `width` waits for its room (`CasMore`).
+        .Range { .. } => if cas_size(r, v, size, c, c.view.w) is .Some(px) { .Some(Len { px }) } else { .None }
+        .Word { w } => if w is .Auto | .None { .Some(Len { kind: .Auto }) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn cas_sized(v: Value) -> bool {
+    match v {
+        .Size { .. } | .Range { .. } => true
+        _ => false
+    }
+}
+
+priv fn cas_display(w: Word) -> Display {
+    match w {
+        .None => .None
+        .Block => .Block
+        .InlineBlock => .InlineBlock
+        .ListItem => .ListItem
+        .Flex => .Flex
+        .InlineFlex => .InlineFlex
+        .Table => .Table
+        .InlineTable => .InlineTable
+        .Caption => .Caption
+        .ColumnGroup => .ColumnGroup
+        .Column => .Column
+        .HeadGroup => .HeadGroup
+        .RowGroup => .RowGroup
+        .FootGroup => .FootGroup
+        .Row => .Row
+        .Cell => .Cell
+        _ => .Inline
+    }
+}
+
+priv fn cas_pen(w: Word) -> PenKind {
+    match w {
+        .Solid => .Solid
+        .Dashed => .Dashed
+        .Dotted => .Dotted
+        .Double => .Double
+        .Groove => .Groove
+        .Ridge => .Ridge
+        .Inset => .Inset
+        .Outset => .Outset
+        .Hidden => .Hidden
+        _ => .None
+    }
+}
+
+priv fn cas_align(w: Word) -> Align {
+    match w {
+        .Left => .Left
+        .Right => .Right
+        .Center => .Center
+        .End => .End
+        .Justify => .Justify
+        .BoxLeft => .BoxLeft
+        .BoxCenter => .BoxCenter
+        .BoxRight => .BoxRight
+        _ => .Start
+    }
+}
+
+/// Applies what other declarations wait for: the font and its size (`em`, `ex`), and which side is the first.
+priv fn cas_font(mut m: CasMaking, r: Rules, d: Decl, c: CasCtx, own: CasMaking) {
+    if d.prop is .FontFamily {
+        m.s.stack = match d.value {
+            .Stack { at } => at.to_u16()
+            .Inherit => c.parent.stack
+            .Revert => own.s.stack
+            _ => 0
+        }
+        return
+    }
+    if d.prop is .FontStretch {
+        // Narrow faces are four fifths as wide as the others: whatever is nearer to them than to those.
+        m.s.narrow = match d.value {
+            .Number { n } => n < 90.0
+            .Inherit => c.parent.narrow
+            .Revert => own.s.narrow
+            _ => false
+        }
+        return
+    }
+    if d.prop is .Direction {
+        cas_apply(mut m.s, mut m.more, r, d, c, Style {}, own)
+        return
+    }
+    if !(d.prop is .FontSize) { return }
+    let up = c.parent.size
+    match d.value {
+        .Inherit => {
+            m.s.size = up
+            m.how = c.how
+        }
+        .Initial => {
+            m.s.size = 16.0
+            m.how = CAS_NAMED + 3
+        }
+        .Revert => {
+            m.s.size = own.s.size
+            m.how = own.how
+        }
+        .Number { n } => {
+            m.s.size = CAS_SIZES[n.to_u64()]
+            m.how = CAS_NAMED + n.to_u8()
+        }
+        .Word { w } => {
+            m.s.size = if w is .Smaller { up / 1.2 } else { up * 1.2 }
+            m.how = if c.how == CAS_FIXED { CAS_FIXED } else { CAS_LOOSE }
+        }
+        _ => if cas_size(r, d.value, up, c, up) is .Some(px) {
+            m.s.size = between(0.0, px, 10000.0)
+            m.how = CAS_FIXED
+            if c.how != CAS_FIXED && d.value is .Size { at } {
+                let q = r.dims[at.to_u64()]
+                if q.em != 0.0 || q.pct != 0.0 || q.ex != 0.0 { m.how = CAS_LOOSE }
+            }
+        }
+    }
+}
+
+/// The colour of a border as a child takes it: one that is not drawn has lost its own, and is its text's.
+priv fn cas_handed(p: Pen, o: Style) -> u32 { if p.w == 0.0 && p.ink == 0 { o.color } else { p.ink } }
+
+/// Takes property `p` from style `o`: the parent's for `inherit`, an untouched one for `initial`.
+priv fn cas_take(mut s: Style, o: Style, p: Prop) {
+    match p {
+        .FontSize | .FontFamily | .FontStretch | .TextDecoration => ()
+        .FontWeight => s.weight = o.weight
+        .FontStyle => s.italic = o.italic
+        .LineHeight => s.line = o.line
+        .Color => s.color = o.color
+        .LetterSpacing => s.letter = o.letter
+        .WordSpacing => s.word = o.word
+        .TextAlign => s.align = o.align
+        .TextIndent => s.indent = o.indent
+        .TextTransform => s.case = o.case
+        .WhiteSpace => s.space = o.space
+        .WordBreak => s.breaks = o.breaks
+        .OverflowWrap => s.wrap = o.wrap
+        .Direction => s.rtl = o.rtl
+        .ListStyleType => s.bullet = o.bullet
+        .ListStylePosition => s.bullet_inside = o.bullet_inside
+        .BorderCollapse => s.collapse = o.collapse
+        .SpacingX => s.spacing_x = o.spacing_x
+        .SpacingY => s.spacing_y = o.spacing_y
+        .Display => s.display = o.display
+        .Float => s.float = o.float
+        .Clear => s.clear = o.clear
+        .VerticalAlign => {
+            s.valign = o.valign
+            s.raise = o.raise
+        }
+        .BoxSizing => s.border_box = o.border_box
+        .Overflow => s.clip = o.clip
+        .TextOverflow => s.dots = o.dots
+        .TableLayout => s.fixed = o.fixed
+        .ObjectFit => s.fit = o.fit
+        .ObjectX => s.fit_x = o.fit_x
+        .ObjectY => s.fit_y = o.fit_y
+        .Opacity => s.opacity = o.opacity
+        .ColumnCount => s.columns = o.columns
+        .ColumnGap => s.column_gap = o.column_gap
+        .Width => s.w = o.w
+        .Height => s.h = o.h
+        .MinWidth => s.min_w = o.min_w
+        .MaxWidth => s.max_w = o.max_w
+        .MinHeight => s.min_h = o.min_h
+        .MaxHeight => s.max_h = o.max_h
+        .MarginTop => s.margin.top = o.margin.top
+        .MarginRight => s.margin.right = o.margin.right
+        .MarginBottom => s.margin.bottom = o.margin.bottom
+        .MarginLeft => s.margin.left = o.margin.left
+        .PaddingTop => s.pad.top = o.pad.top
+        .PaddingRight => s.pad.right = o.pad.right
+        .PaddingBottom => s.pad.bottom = o.pad.bottom
+        .PaddingLeft => s.pad.left = o.pad.left
+        .BorderTopWidth => s.border.top.w = o.border.top.w
+        .BorderRightWidth => s.border.right.w = o.border.right.w
+        .BorderBottomWidth => s.border.bottom.w = o.border.bottom.w
+        .BorderLeftWidth => s.border.left.w = o.border.left.w
+        .BorderTopStyle => s.border.top.kind = o.border.top.kind
+        .BorderRightStyle => s.border.right.kind = o.border.right.kind
+        .BorderBottomStyle => s.border.bottom.kind = o.border.bottom.kind
+        .BorderLeftStyle => s.border.left.kind = o.border.left.kind
+        .BorderTopColor => s.border.top.ink = cas_handed(o.border.top, o)
+        .BorderRightColor => s.border.right.ink = cas_handed(o.border.right, o)
+        .BorderBottomColor => s.border.bottom.ink = cas_handed(o.border.bottom, o)
+        .BorderLeftColor => s.border.left.ink = cas_handed(o.border.left, o)
+        .RadiusTopLeft => s.radii.tl = o.radii.tl
+        .RadiusTopRight => s.radii.tr = o.radii.tr
+        .RadiusBottomRight => s.radii.br = o.radii.br
+        .RadiusBottomLeft => s.radii.bl = o.radii.bl
+        .BackgroundColor => s.fill = o.fill
+        .BackgroundImage | .BackgroundX | .BackgroundY | .BackgroundWidth | .BackgroundHeight | .BackgroundRepeat | .Visibility => ()
+    }
+}
+
+/// Applies any declaration but those of the font and its size.
+priv fn cas_apply(mut s: Style, mut more: CasMore, r: Rules, d: Decl, c: CasCtx, plain: Style, own: CasMaking) {
+    let up = c.parent
+    let v = d.value
+    if d.prop is .Width {
+        more.least = Len {}
+        more.most = Len { kind: .Auto }
+    }
+    if d.prop is .TextDecoration {
+        // Lines handed down by an ancestor stay whatever this element says.
+        if v is .Lines { bits, ink } {
+            if bits != LINES_INK { more.deco = bits }
+            more.deco_ink = ink
+        } else {
+            more.deco = if v is .Revert { own.more.deco } else if v is .Inherit { up.deco } else { 0 }
+            more.deco_ink = if v is .Inherit { up.deco_ink } else { 0 }
+        }
+        return
+    }
+    if v is .Inherit {
+        if d.prop is .BackgroundImage { more.back = c.back }
+        cas_take(mut s, up, d.prop)
+        return
+    }
+    if ((v is .Initial) && !(d.prop is .BackgroundImage)) || (v is .Revert) {
+        cas_take(mut s, if v is .Revert { own.s } else { plain }, d.prop)
+        return
+    }
+    let word: Word = if v is .Word { w } { w } else { Word.Normal }
+    let size = s.size
+    match d.prop {
+        .Color => match v {
+            .Color { c: ink } => s.color = ink
+            .Word { w } => s.color = if w is .LinkInk { c.view.link } else { up.color }
+            _ => s.color = c.view.ink
+        }
+        .FontWeight => match v {
+            .Number { n } => s.weight = n.to_u16()
+            .Word { w } => s.weight = if w is .Bolder { if up.weight < 350 { 400 } else if up.weight < 550 { 700 } else { 900 } }
+                else if w is .Lighter { if up.weight < 550 { 100 } else if up.weight < 750 { 400 } else { 700 } } else { 400 }
+            _ => s.weight = 400
+        }
+        .FontStyle => s.italic = word is .Italic
+        .LineHeight => match v {
+            .Number { n } => s.line = LineHeight.Times { n }
+            .Size { .. } | .Range { .. } => if cas_size(r, v, size, c, size) is .Some(px) { s.line = LineHeight.Px { px: greater(0.0, px) } }
+            _ => s.line = LineHeight.Normal
+        }
+        .LetterSpacing => s.letter = cas_size(r, v, size, c, size) ?? 0.0
+        .WordSpacing => s.word = cas_size(r, v, size, c, size) ?? 0.0
+        .TextAlign => s.align = cas_align(word)
+        .TextIndent => s.indent = cas_length(r, v, size, c) ?? Len {}
+        .TextTransform => s.case = if word is .Upper { .Upper } else if word is .Lower { .Lower } else if word is .Title { .Title } else { .None }
+        .WhiteSpace => s.space = if word is .NoWrap { .NoWrap } else if word is .Pre { .Pre } else if word is .PreWrap { .PreWrap } else if word is .PreLine { .PreLine } else { .Normal }
+        .WordBreak => s.breaks = if word is .BreakAll { .BreakAll } else if word is .KeepAll { .KeepAll } else if word is .BreakWord { .BreakWord } else { .Normal }
+        .OverflowWrap => s.wrap = if word is .BreakWord { .BreakWord } else if word is .Anywhere { .Anywhere } else { .Normal }
+        .Direction => s.rtl = word is .Rtl
+        .ListStyleType => s.bullet = match word {
+            .None => .None
+            .Circle => .Circle
+            .Square => .Square
+            .Decimal => .Decimal
+            .LowerAlpha => .LowerAlpha
+            .UpperAlpha => .UpperAlpha
+            .LowerRoman => .LowerRoman
+            .UpperRoman => .UpperRoman
+            _ => .Disc
+        }
+        .ListStylePosition => s.bullet_inside = word is .Inside
+        .BorderCollapse => s.collapse = word is .Collapse
+        .SpacingX => s.spacing_x = cas_size(r, v, size, c, 0.0) ?? 0.0
+        .SpacingY => s.spacing_y = cas_size(r, v, size, c, 0.0) ?? 0.0
+        .Display => s.display = cas_display(word)
+        .Float => s.float = if word is .Left { .Left } else if word is .Right { .Right } else { .None }
+        .Clear => s.clear = if word is .Left { .Left } else if word is .Right { .Right } else if word is .Both { .Both } else { .None }
+        .VerticalAlign => {
+            s.valign = match word {
+                .Top => .Top
+                .Middle => .Middle
+                .Center => .Center
+                .Bottom => .Bottom
+                .TextTop => .TextTop
+                .TextBottom => .TextBottom
+                .Sub => .Sub
+                .Super => .Super
+                _ => .Baseline
+            }
+            if cas_sized(v) {
+                s.valign = .By
+                s.raise = cas_length(r, v, size, c) ?? Len {}
+            }
+        }
+        .BoxSizing => s.border_box = word is .BorderBox
+        .Overflow => s.clip = word is .Hidden | .Auto
+        .TextOverflow => s.dots = word is .Dots
+        .TableLayout => s.fixed = word is .Fixed
+        .ObjectFit => s.fit = if word is .Contain { .Contain } else if word is .Cover { .Cover } else if word is .None { .None } else if word is .ScaleDown { .ScaleDown } else { .Fill }
+        .ObjectX => s.fit_x = cas_length(r, v, size, c) ?? Len.part(50.0)
+        .ObjectY => s.fit_y = cas_length(r, v, size, c) ?? Len.part(50.0)
+        .Opacity => s.opacity = if v is .Number { n } { n } else { 1.0 }
+        .ColumnCount => s.columns = if v is .Number { n } { lesser(n, 100.0).to_u8() } else { 0 }
+        .ColumnGap => s.column_gap = cas_size(r, v, size, c, 0.0) ?? -1.0
+        .Width => {
+            s.w = cas_length(r, v, size, c) ?? Len { kind: .Auto }
+            if v is .Range { at } && (r.dims[at.to_u64()].pct != 0.0 || r.dims[at.to_u64() + 1].pct != 0.0 || r.dims[at.to_u64() + 2].pct != 0.0) {
+                let i = at.to_u64()
+                s.w = cas_len(r.dims[i + 1], size, c)
+                more.least = cas_len(r.dims[i], size, c)
+                more.most = cas_len(r.dims[i + 2], size, c)
+                if !more.most.is_part() && more.most.px >= MAX_PX { more.most = Len { kind: .Auto } }
+            }
+        }
+        .Height => s.h = cas_length(r, v, size, c) ?? Len { kind: .Auto }
+        .MinWidth => s.min_w = cas_floor(cas_length(r, v, size, c) ?? Len {})
+        .MinHeight => s.min_h = cas_floor(cas_length(r, v, size, c) ?? Len {})
+        .MaxWidth => s.max_w = cas_length(r, v, size, c) ?? Len { kind: .Auto }
+        .MaxHeight => s.max_h = cas_length(r, v, size, c) ?? Len { kind: .Auto }
+        .MarginTop => s.margin.top = cas_length(r, v, size, c) ?? Len {}
+        .MarginRight => s.margin.right = cas_length(r, v, size, c) ?? Len {}
+        .MarginBottom => s.margin.bottom = cas_length(r, v, size, c) ?? Len {}
+        .MarginLeft => s.margin.left = cas_length(r, v, size, c) ?? Len {}
+        .PaddingTop => s.pad.top = cas_length(r, v, size, c) ?? Len {}
+        .PaddingRight => s.pad.right = cas_length(r, v, size, c) ?? Len {}
+        .PaddingBottom => s.pad.bottom = cas_length(r, v, size, c) ?? Len {}
+        .PaddingLeft => s.pad.left = cas_length(r, v, size, c) ?? Len {}
+        .BorderTopWidth => s.border.top.w = cas_size(r, v, size, c, 0.0) ?? 3.0
+        .BorderRightWidth => s.border.right.w = cas_size(r, v, size, c, 0.0) ?? 3.0
+        .BorderBottomWidth => s.border.bottom.w = cas_size(r, v, size, c, 0.0) ?? 3.0
+        .BorderLeftWidth => s.border.left.w = cas_size(r, v, size, c, 0.0) ?? 3.0
+        .BorderTopStyle => s.border.top.kind = cas_pen(word)
+        .BorderRightStyle => s.border.right.kind = cas_pen(word)
+        .BorderBottomStyle => s.border.bottom.kind = cas_pen(word)
+        .BorderLeftStyle => s.border.left.kind = cas_pen(word)
+        .BorderTopColor => s.border.top.ink = cas_ink(v)
+        .BorderRightColor => s.border.right.ink = cas_ink(v)
+        .BorderBottomColor => s.border.bottom.ink = cas_ink(v)
+        .BorderLeftColor => s.border.left.ink = cas_ink(v)
+        .RadiusTopLeft => s.radii.tl = cas_length(r, v, size, c) ?? Len {}
+        .RadiusTopRight => s.radii.tr = cas_length(r, v, size, c) ?? Len {}
+        .RadiusBottomRight => s.radii.br = cas_length(r, v, size, c) ?? Len {}
+        .RadiusBottomLeft => s.radii.bl = cas_length(r, v, size, c) ?? Len {}
+        .BackgroundColor => s.fill = if v is .Color { c: ink } { ink } else if word is .Current { s.color } else { 0 }
+        .BackgroundImage => more.back.ground = if v is .Ground { at } { at } else { NONE }
+        .BackgroundX => more.back.x = cas_length(r, v, size, c) ?? Len {}
+        .BackgroundY => more.back.y = cas_length(r, v, size, c) ?? Len {}
+        .BackgroundWidth => {
+            more.back.fit = if word is .Cover { .Cover } else if word is .Contain { .Contain } else { .Fill }
+            more.back.w = cas_length(r, v, size, c) ?? Len { kind: .Auto }
+        }
+        .BackgroundHeight => more.back.h = cas_length(r, v, size, c) ?? Len { kind: .Auto }
+        .BackgroundRepeat => more.back.repeat = if word is .NoRepeat { .None } else if word is .RepeatX { .X } else if word is .RepeatY { .Y } else { .Both }
+        .FontSize | .FontFamily | .FontStretch | .TextDecoration | .Visibility => ()
+    }
+}
+
+/// A minimum has no `auto`: it is 0.
+priv fn cas_floor(l: Len) -> Len { if l.is_auto() { Len {} } else { l } }
+
+/// A border colour; 1 stands for the text's until the text's is settled.
+priv fn cas_ink(v: Value) -> u32 { if v is .Color { c } { c } else { 1 } }
+
+/// `up`: it is the top or the left one. `table`: it is a table's or a cell's.
+priv fn cas_close(mut p: Pen, ink: u32, up: bool, table: bool) {
+    // A border is whole pixels, and one at least.
+    p.w = if p.kind is .None | .Hidden || p.w <= 0.0 { 0.0 } else { greater(1.0, std.f32.floor(p.w)) }
+    if p.w == 0.0 { p.ink = 0 } else if p.ink == 1 {
+        p.ink = ink
+        // One sunk or raised in no colour of its own is two greys, whatever its text's.
+        if !table && (p.kind is .Inset | .Outset) { p = Pen { w: p.w, ink: if (p.kind is .Inset) == up { 0xff9a9a9a } else { 0xffeeeeee }, kind: .Solid } }
+    }
+}
+
+/// What a child starts from: its parent's inherited values, everything else initial.
+pub fn handed_down(p: Style) -> Style {
+    Style {
+        color: p.color, size: p.size, line: p.line, stack: p.stack, family: p.family, italic: p.italic, narrow: p.narrow, weight: p.weight
+        letter: p.letter, word: p.word, align: p.align, indent: p.indent, case: p.case, space: p.space, wrap: p.wrap
+        breaks: p.breaks, rtl: p.rtl, bullet: p.bullet, bullet_inside: p.bullet_inside, collapse: p.collapse
+        spacing_x: p.spacing_x, spacing_y: p.spacing_y, deco: p.deco, deco_ink: p.deco_ink
+        border: Border { top: Pen { w: 3.0, ink: 1 }, right: Pen { w: 3.0, ink: 1 }, bottom: Pen { w: 3.0, ink: 1 }, left: Pen { w: 3.0, ink: 1 } }
+    }
+}
+
+/// The display an element has once it floats or stands in a flex row: a block of the same inside.
+priv fn cas_blocked(d: Display) -> Display {
+    match d {
+        .InlineTable => .Table
+        .InlineFlex => .Flex
+        .None | .Table | .Flex | .ListItem => d
+        _ => .Block
+    }
+}
+
+/// The one of two lengths that holds a width harder, `most` for two maxima; percentages are taken of `page` to tell.
+priv fn cas_harder(a: Len, b: Len, most: bool, page: f32) -> Len {
+    if a.is_auto() { return b }
+    if b.is_auto() { return a }
+    if (a.of(page) < b.of(page)) == most { a } else { b }
+}
+
+/// Settles what depends on several properties at once.
+priv fn cas_finish(mut s: Style, more: CasMore, up: Style, tag: Tag, page: f32) {
+    s.min_w = cas_harder(s.min_w, more.least, false, page)
+    s.max_w = cas_harder(s.max_w, more.most, true, page)
+    let table = (tag is .Table) || tag.is_part()
+    cas_close(mut s.border.top, s.color, true, table)
+    cas_close(mut s.border.right, s.color, false, table)
+    cas_close(mut s.border.bottom, s.color, false, table)
+    cas_close(mut s.border.left, s.color, true, table)
+    if !(s.float is .None) || (up.display is .Flex | .InlineFlex) { s.display = cas_blocked(s.display) }
+    if (up.display is .Flex | .InlineFlex) { s.float = .None }
+    if (tag is .Table) && (s.align is .BoxLeft | .BoxCenter | .BoxRight) { s.align = .Start }
+    // Lines run through what stands in the text's own flow, not into a float or a box set in it like a letter.
+    if !(s.float is .None) || (s.display is .InlineBlock | .InlineTable | .InlineFlex) { s.deco = 0 }
+    if more.deco != 0 {
+        s.deco |= more.deco
+        s.deco_ink = if more.deco_ink == 0 { s.color } else { more.deco_ink }
+    }
+}
+
+/// Computes the style of every element of a message for one `view`: which media queries hold, whether
+/// the page is dark, what `vw` is of. `faces` says which families are there, so that a font stack
+/// comes to a face (`Style.family`). Equal styles are one entry of `Styles.list`.
+pub fn cascade(src: Source, view: View, faces: Faces) -> Styles {
+    let dom = src.dom
+    let r = src.rules
+    let out = Styles { holds: media_holds(src.rules, view) }
+    for d in src.rules.dims { if d.vw != 0.0 || d.vh != 0.0 { out.viewport = true } }
+    // Which family each stack comes to, asked once.
+    let family: Vec<u16> = []
+    for s in src.rules.stacks { family.push(if s.len() == 0 { if faces.has(view.family) { view.family } else { FAMILY_SYSTEM } } else { pick_family(s, faces) }) }
+    let mono: Vec<bool> = []
+    for s in src.rules.stacks { mono.push(s.trim_view().lower() == "monospace") }
+    // Which media ask for dark, and per node how its font size came about (`CAS_*`): the page's is `small`.
+    let dark = media_dark(src.rules)
+    let hows: Vec<u8> = []
+    let page = Style { color: view.ink, size: view.size, line: LineHeight.Times { n: view.leading }, display: .Block, family: family[0] }
+    // What `initial` means: CSS's own starting values, but the reader's ink.
+    let pen = Pen { w: 3.0, ink: 1 }
+    let plain = Style { color: view.ink, line: LineHeight.Normal, wrap: .Normal, border: Border { top: pen, right: pen, bottom: pen, left: pen } }
+    let known = std.Map.new<Style, u32>()
+    let index = index_rules(src.rules)
+    let hits: Vec<u32> = []
+    let steps: u64 = 0
+    out.of.reserve(dom.nodes.len())
+    for i in 0..dom.nodes.len() {
+        let n = dom.nodes[i]
+        if n.tag is .Text {
+            out.of.push(out.of[n.parent.to_u64()])
+            hows.push(CAS_FIXED)
+            continue
+        }
+        let up = if n.parent == NONE { page } else { out.list[out.of[n.parent.to_u64()].to_u64()] }
+        let c = CasCtx { parent: up, view, root: 16.0, ex: x_ratio(up.family), how: CAS_NAMED + 2, back: Backdrop { ground: NONE } }
+        if n.parent != NONE { c.how = hows[n.parent.to_u64()] }
+        if up.back != 0 { c.back = out.backs[(up.back - 1).to_u64()] }
+        let m = CasMaking { s: handed_down(up), how: c.how }
+        matched(dom, r, index, out.holds, i, mut steps, mut hits)
+        let hint = r.hints[i]
+        let inline = r.inline[i]
+        // Twice: the font and its size first, then everything else against it. `own` is the style before the sender's rules.
+        let own = m
+        for pass in 0..2u64 {
+            for weight in 0..2u64 {
+                let important = weight == 1
+                let k: u64 = 0
+                while k < hits.len() && hits[k] < r.own {
+                    if !important { cas_block(mut m, r, r.list[hits[k].to_u64()].decls, false, pass, c, plain, own) }
+                    k += 1
+                }
+                if !important {
+                    // The browser's sheet says "left" where it means the side lines start from.
+                    if m.s.rtl {
+                        m.s.pad = Sides { left: m.s.pad.right, right: m.s.pad.left, ..m.s.pad }
+                        m.s.margin = Sides { left: m.s.margin.right, right: m.s.margin.left, ..m.s.margin }
+                    }
+                    // A heading cell is centred unless something around it says how its lines are set.
+                    if (n.tag is .Th) && !(up.align is .Start) { m.s.align = up.align }
+                    cas_block(mut m, r, hint, false, pass, c, plain, own)
+                    own = m
+                }
+                while k < hits.len() {
+                    cas_block(mut m, r, r.list[hits[k].to_u64()].decls, important, pass, c, plain, own)
+                    k += 1
+                }
+                cas_block(mut m, r, inline, important, pass, c, plain, own)
+            }
+            if pass == 1 { break }
+            // `monospace` alone is set smaller than any other font, unless the size is said in pixels.
+            let single = mono[m.s.stack.to_u64()]
+            let turned = single != mono[up.stack.to_u64()]
+            if m.how >= CAS_NAMED && (single || turned) {
+                let k = (m.how - CAS_NAMED).to_u64()
+                m.s.size = if single { CAS_MONO[k] } else { CAS_SIZES[k] }
+            } else if m.how == CAS_LOOSE && turned { m.s.size = m.s.size * (if single { 0.8125 } else { 1.0 / 0.8125 }) }
+            m.s.family = if m.s.stack == up.stack && m.s.narrow == up.narrow { up.family } else if m.s.narrow { faces.narrowed(family[m.s.stack.to_u64()]) } else { family[m.s.stack.to_u64()] }
+            c.ex = x_ratio(m.s.family)
+        }
+        hows.push(m.how)
+        for h in hits {
+            let media = r.list[h.to_u64()].media
+            if media != 0 && dark[(media - 1).to_u64()] {
+                out.dark_hits += 1
+                break
+            }
+        }
+        let s = m.s
+        let back = m.more.back
+        cas_finish(mut s, m.more, up, n.tag, view.w)
+        if back.ground != NONE {
+            out.backs.push(back)
+            s.back = out.backs.len().to_u32()
+        }
+        let ix: u32 = if known.lookup(s) is .Some(at) { at } else if out.list.len() >= MAX_STYLES { if n.parent == NONE { 0 } else { out.of[n.parent.to_u64()] } } else {
+            let at = out.list.len().to_u32()
+            out.list.push(s)
+            known.insert(s, at)
+            at
+        }
+        out.of.push(ix)
+    }
+    out
+}
+
+/// An element's style while its declarations are applied.
+@derive(Copy)
+priv struct CasMaking { s: Style, how: u8, more: CasMore = CasMore {} }
+
+/// Applies the declarations of one block that are, or are not, `!important`. `plain` is what `initial` means and `own` what
+/// `revert` does.
+priv fn cas_block(mut m: CasMaking, r: Rules, decls: Slice, important: bool, pass: u64, c: CasCtx, plain: Style, own: CasMaking) {
+    let from = decls.at.to_u64()
+    for i in from..from + decls.n.to_u64() {
+        let d = r.decls[i]
+        if d.important != important { continue }
+        if pass == 0 { cas_font(mut m, r, d, c, own) } else { cas_apply(mut m.s, mut m.more, r, d, c, plain, own) }
+    }
+}

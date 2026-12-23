@@ -1,0 +1,908 @@
+/// Boxes and their places to a `Page`: a flat list of what is drawn, the text that is seen in the order it
+/// is read, and what the host asks of both. Everything becomes absolute here: places, colours over the
+/// colours under them, clips.
+///
+/// What cannot be seen is left out for good (`opacity: 0`, clipped away, under 3 px, trackers), so it is
+/// never drawn, found, selected or copied, and a picture nobody sees is never loaded.
+namespace page
+
+/// Where a box came to stand on the page, and what it hands its children.
+@derive(Copy)
+priv struct DspAt {
+    x: f32 = 0.0
+    y: f32 = 0.0
+    /// 1 + the clip its children are in.
+    clip: u32 = 0
+    /// Its own clip, that of the box around it.
+    inside: u32 = 0
+    opacity: f32 = 1.0
+    ground: u32 = 0xffffffff
+    over: u8 = 0
+    /// 1 + the box whose picture is behind it, when `over` is 1: the lowest one, of several.
+    behind: u32 = 0
+    /// What is behind it is one colour, `ground` without its own paint.
+    flat: bool = true
+    /// It is a table with collapsed borders, a row of one or a cell: the lines round it are `Layout.rulings`.
+    ruled: bool = false
+    /// `Page.bays`
+    bay: u32 = 0
+}
+
+priv struct DspState {
+    page: Page
+    at: Vec<DspAt>
+    looks: std.Map<Look, u32>
+    /// Where pictures, and what is drawn as one, stand so far: for `Mark.lifted`.
+    pictures: Vec<Rect>
+    /// The text box the last run was of, and the piece that run ended in.
+    box: u32 = NONE
+    piece: u32 = 0
+    /// The stretches of links that nobody sees, in their order: for `dsp_seal`.
+    unseen: Vec<Span> = []
+    /// The words over pictures behind boxes: by box, how many characters read on what is under the picture, and how many on
+    /// `DSP_STAND`.
+    reads: Vec<(u32, u32, u32)> = []
+}
+
+/// What stands in for a picture behind words until it is here, when more of them read on it than without: a grey as far from white
+/// as from black.
+priv const DSP_STAND: u32 = 0xff6e6e73
+priv const DSP_READS: f32 = 3.0
+
+/// Pictures told apart when asked what lies over one; those after are one large one.
+priv const DSP_PICTURES: u64 = 256
+/// Stops of gradients one page holds, each box its own; past them a gradient is its first two. Mail has some dozens.
+priv const DSP_STOPS: u64 = 65536
+
+/// The corners of a box `w` by `h` with style `s`. A percentage is of the width across and of the height down, so that half of
+/// both makes an oval of the box: all four corners are then half its longer side, more than round ones ever are, and paint.blood
+/// draws it so (`is_oval`). Any other corner that is wider than high is the round one that takes as much away.
+priv fn dsp_radii(s: Style, w: f32, h: f32) -> Radii {
+    let c = s.radii
+    if c == (Corners {}) { return Radii {} }
+    let x = Radii { tl: c.tl.of(w), tr: c.tr.of(w), br: c.br.of(w), bl: c.bl.of(w) }
+    let y = Radii { tl: c.tl.of(h), tr: c.tr.of(h), br: c.br.of(h), bl: c.bl.of(h) }
+    let k = dsp_meet(x, y, w, h)
+    let wide = lesser(lesser(x.tl, x.tr), lesser(x.br, x.bl)) * k
+    let high = lesser(lesser(y.tl, y.tr), lesser(y.br, y.bl)) * k
+    if std.f32.abs(w - h) > 1.5 && wide * 2.0 > w - 0.5 && high * 2.0 > h - 0.5 {
+        let half = greater(w, h) / 2.0
+        return Radii { tl: half, tr: half, br: half, bl: half }
+    }
+    let r = Radii { tl: std.f32.sqrt(x.tl * y.tl) * k, tr: std.f32.sqrt(x.tr * y.tr) * k, br: std.f32.sqrt(x.br * y.br) * k, bl: std.f32.sqrt(x.bl * y.bl) * k }
+    let q = dsp_meet(r, r, w, h)
+    Radii { tl: r.tl * q, tr: r.tr * q, br: r.br * q, bl: r.bl * q }
+}
+
+/// Whether corners `q` make an oval of `r` (`dsp_radii`).
+pub fn is_oval(r: Rect, q: Radii) -> bool {
+    q.tl > lesser(r.w, r.h) / 2.0 + 0.5 && std.f32.abs(q.tl * 2.0 - greater(r.w, r.h)) < 0.5 && q.tl == q.tr && q.tr == q.br && q.br == q.bl
+}
+
+/// What corners `x` wide and `y` high are multiplied by, all together, so that no two of them overlap.
+priv fn dsp_meet(x: Radii, y: Radii, w: f32, h: f32) -> f32 {
+    dsp_fit(y.tr, y.br, h, dsp_fit(y.tl, y.bl, h, dsp_fit(x.bl, x.br, w, dsp_fit(x.tl, x.tr, w, 1.0))))
+}
+
+/// `r` with its edges on whole pixels, as Chrome paints every box: two that touch still do, without a seam of what is
+/// behind them, and one with any size keeps a pixel of it.
+pub fn whole_pixels(r: Rect) -> Rect {
+    // A half that adding up left a hair short is still one.
+    let half = 0.5 + HAIR / 2.0
+    let x = std.f32.floor(r.x + half)
+    let y = std.f32.floor(r.y + half)
+    let w = std.f32.floor(r.x + r.w + half) - x
+    let h = std.f32.floor(r.y + r.h + half) - y
+    Rect { x, y, w: if w < 1.0 && r.w > 0.0625 { 1.0 } else { w }, h: if h < 1.0 && r.h > 0.0625 { 1.0 } else { h } }
+}
+
+/// The corners of what lies `q` in from the edges of a box with corners `r`.
+priv fn dsp_within(r: Radii, q: Quad) -> Radii {
+    Radii {
+        tl: greater(0.0, r.tl - greater(q.top, q.left)), tr: greater(0.0, r.tr - greater(q.top, q.right))
+        br: greater(0.0, r.br - greater(q.bottom, q.right)), bl: greater(0.0, r.bl - greater(q.bottom, q.left))
+    }
+}
+
+priv fn dsp_fit(a: f32, b: f32, side: f32, k: f32) -> f32 { if a + b > side && a + b > 0.0 { lesser(k, side / (a + b)) } else { k } }
+
+priv fn dsp_meets(a: Rect, b: Rect) -> bool { a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h }
+
+/// The part of `r` that clip `k` and those around it leave.
+priv fn dsp_cut(p: Page, k: u32, r: Rect) -> Rect {
+    let x0 = r.x
+    let y0 = r.y
+    let x1 = r.x + r.w
+    let y1 = r.y + r.h
+    let i = k
+    while i != 0 {
+        let c = p.clips[(i - 1).to_u64()]
+        x0 = greater(x0, c.at.x)
+        y0 = greater(y0, c.at.y)
+        x1 = lesser(x1, c.at.x + c.at.w)
+        y1 = lesser(y1, c.at.y + c.at.h)
+        i = c.under
+    }
+    Rect { x: x0, y: y0, w: greater(0.0, x1 - x0), h: greater(0.0, y1 - y0) }
+}
+
+/// Whether `r` lies over a picture drawn so far.
+priv fn dsp_lifted(d: DspState, r: Rect) -> bool {
+    for k in d.pictures { if dsp_meets(k, r) { return true } }
+    false
+}
+
+/// Adds a mark unless nothing of it can be seen; says whether it did.
+priv fn dsp_mark(mut d: DspState, said: Mark) -> bool {
+    // The rest are on whole pixels already (`dsp_paint`).
+    let m = if said.kind is .Picture { Mark { at: whole_pixels(said.at), ..said } } else { said }
+    if d.page.marks.len() >= MAX_MARKS {
+        d.page.truncated = true
+        return false
+    }
+    let seen = dsp_cut(d.page, m.clip, m.at)
+    if !(seen.w > 0.0) || !(seen.h > 0.0) { return false }
+    let lifted = dsp_lifted(d, seen)
+    // What is lifted hides the fills after it as a picture does, and so does a gradient that is no plain run.
+    if lifted || (m.kind is .Picture | .Backdrop) || ((m.kind is .Blend) && !d.page.blends[m.of.to_u64()].is_plain()) {
+        let n = d.pictures.len()
+        if n < DSP_PICTURES { d.pictures.push(seen) } else { d.pictures[n - 1] = dsp_round_both(d.pictures[n - 1], seen) }
+    }
+    d.page.marks.push(Mark { lifted, ..m })
+    true
+}
+
+/// The rectangle round two.
+priv fn dsp_round_both(a: Rect, b: Rect) -> Rect {
+    let x = lesser(a.x, b.x)
+    let y = lesser(a.y, b.y)
+    Rect { x, y, w: greater(a.x + a.w, b.x + b.w) - x, h: greater(a.y + a.h, b.y + b.h) - y }
+}
+
+/// Notes that this page draws picture `i`, first at byte `at` of the text: only then may the host load it.
+priv fn dsp_shown(mut d: DspState, i: u32, at: u32) {
+    let k = i.to_u64()
+    if d.page.images[k].shown { return }
+    d.page.images[k].shown = true
+    d.page.images[k].start = at
+    d.page.images[k].end = at
+}
+
+/// The inside of the border `pen` of box `r`.
+priv fn dsp_inner(r: Rect, pen: Quad) -> Rect { Rect { x: r.x + pen.left, y: r.y + pen.top, w: greater(0.0, r.w - pen.across()), h: greater(0.0, r.h - pen.down()) } }
+
+/// How large a picture nobody has yet may turn out to be, when the question is whether any of it would show.
+priv const DSP_VAST: f32 = 4096.0
+/// The most a picture is a side that is put there to be counted, as in links.blood; and the most that shows of a box nobody
+/// would put a picture behind to be seen.
+priv const DSP_SPECK: f32 = 3.0
+priv const DSP_LINE: f32 = 1.0
+
+/// Whether anyone could see backdrop `b` in `seen`, what shows of the inside `room` of its box. One set at no size, or off its box,
+/// or in a hairline of one, is there to be fetched and not to be seen: it has no mark, and so nobody asks for it.
+priv fn dsp_visible(b: Backdrop, room: Rect, seen: Rect, own: Area) -> bool {
+    let known = own.w > 0.0 && own.h > 0.0
+    let at = dsp_tile(b, room, if known { own } else { Area { w: DSP_VAST, h: DSP_VAST } }).at
+    // Where one side is stated, the other is as long as the picture will make it.
+    let w = if known || !b.w.is_auto() || b.h.is_auto() { at.w } else { DSP_VAST }
+    let h = if known || !b.h.is_auto() || b.w.is_auto() { at.h } else { DSP_VAST }
+    if !(w > 0.0) || !(h > 0.0) || (!b.w.is_auto() && !b.h.is_auto() && w <= DSP_SPECK && h <= DSP_SPECK) { return false }
+    let across = if b.repeat is .Both | .X { seen.w } else { lesser(seen.x + seen.w, at.x + w) - greater(seen.x, at.x) }
+    let down = if b.repeat is .Both | .Y { seen.h } else { lesser(seen.y + seen.h, at.y + h) - greater(seen.y, at.y) }
+    across > DSP_LINE && down > DSP_LINE
+}
+
+/// One copy of the picture of backdrop `b` behind a box whose inside is `room`: placed and sized against that.
+/// A picture whose size nobody knows yet is as large as the box.
+priv fn dsp_tile(b: Backdrop, room: Rect, own: Area) -> Tile {
+    if !(own.w > 0.0) || !(own.h > 0.0) { return Tile { at: room, repeat: .None } }
+    let w = own.w
+    let h = own.h
+    if b.fit is .Cover | .Contain {
+        let k = if b.fit is .Cover { greater(room.w / w, room.h / h) } else { lesser(room.w / w, room.h / h) }
+        w = w * k
+        h = h * k
+    } else {
+        // One side stated: the other keeps the picture's shape.
+        if !b.w.is_auto() { w = greater(0.0, b.w.of(room.w)) }
+        if !b.h.is_auto() { h = greater(0.0, b.h.of(room.h)) }
+        if b.w.is_auto() && !b.h.is_auto() { w = own.w * h / own.h }
+        if b.h.is_auto() && !b.w.is_auto() { h = own.h * w / own.w }
+    }
+    Tile { at: Rect { x: room.x + b.x.of(room.w - w), y: room.y + b.y.of(room.h - h), w, h }, repeat: b.repeat }
+}
+
+/// Ink `c` over what is behind box `at`, at that box's opacity. Over one colour the two are mixed here, as
+/// Chrome mixes them; over a picture the toolkit has to.
+priv fn dsp_ink(c: u32, at: DspAt, flat: bool) -> u32 {
+    if alpha(c) == 0 || (alpha(c) == 255 && at.opacity >= 1.0) { return c }
+    if flat { return lay_over(c, at.ground, at.opacity) }
+    clear_ink(((alpha(c).to_f32() * at.opacity + 0.5).to_u32() << 24) | (c & 0xffffff))
+}
+
+/// How many pixels a gradient runs from its start to its end in a box `w` by `h`: a round one as far as it reaches to
+/// the side.
+priv fn dsp_way(g: Ground, w: f32, h: f32) -> f32 {
+    let turn = g.angle * 0.017453292
+    greater(1.0, if g.radial { w * 0.70710678 } else { std.f32.abs(w * std.f32.sin(turn)) + std.f32.abs(h * std.f32.cos(turn)) })
+}
+
+/// A box's own paint, bottom up: its colour, its picture or gradient, its border. `opens` and `closes` say
+/// whether the left and right sides are the box's own (`Strip`).
+priv fn dsp_paint(mut d: DspState, src: Source, t: Tree, s: Style, at: DspAt, box: Rect, b: Box, opens: bool, closes: bool) {
+    let r = whole_pixels(box)
+    let link = b.link
+    let edged = pens(s) != (Quad {}) && !at.ruled
+    let radii = dsp_radii(s, r.w, r.h)
+    if !opens { radii = Radii { tl: 0.0, bl: 0.0, ..radii } }
+    if !closes { radii = Radii { tr: 0.0, br: 0.0, ..radii } }
+    if alpha(s.fill) > 0 {
+        // Its own colour is already in `ground`.
+        let ink = if at.flat { at.ground } else { dsp_ink(s.fill, at, false) }
+        let mark = Mark { kind: .Fill, at: r, radii, ink, clip: at.inside, link }
+        if radii != (Radii {}) && edged && dsp_covers(s, at) {
+            // Only as far as the middle of a border round it, or a hair of it would show outside round corners.
+            let half = Quad { top: s.border.top.w / 2.0, right: s.border.right.w / 2.0, bottom: s.border.bottom.w / 2.0, left: s.border.left.w / 2.0 }
+            mark.at = Rect { x: r.x + half.left, y: r.y + half.top, w: r.w - half.across(), h: r.h - half.down() }
+            mark.radii = dsp_within(radii, half)
+        }
+        let _ = dsp_mark(mut d, mark)
+    }
+    // A border that hides all under it goes first, and the picture inside it (`Page.hole_of`): over a picture it would
+    // be over every later one too.
+    let first = edged && s.back != 0 && dsp_covers(s, at)
+    if first { dsp_edge(mut d, s, at, r, radii, link, opens, closes) }
+    if s.back != 0 {
+        let g = src.rules.grounds[t.backs[(s.back - 1).to_u64()].ground.to_u64()]
+        if g.image == 0 {
+            let from = d.page.stops.len().to_u32()
+            let way = if first { dsp_way(g, r.w - pens(s).across(), r.h - pens(s).down()) } else { dsp_way(g, r.w, r.h) }
+            let n = if from.to_u64() + g.stops.n.to_u64() <= DSP_STOPS { g.stops.n } else { std.num.min<u32>(g.stops.n, 2) }
+            for i in 0..n.to_u64() {
+                let stop = src.rules.stops[g.stops.at.to_u64() + i]
+                d.page.stops.push(Stop { at: if stop.at < 0.0 { stop.at } else { greater(0.0, stop.at + stop.px / way) }, ink: if at.flat { lay_over(stop.ink, at.ground, at.opacity) } else { dsp_ink(stop.ink, at, false) } })
+            }
+            d.page.blends.push(Blend { angle: g.angle, radial: g.radial, stops: Slice { at: from, n } })
+            let of = (d.page.blends.len() - 1).to_u32()
+            let _ = dsp_mark(mut d, Mark { kind: .Blend, at: r, radii, of, clip: at.inside, link })
+        } else if !d.page.images[(g.image - 1).to_u64()].tracker {
+            let img = (g.image - 1).to_u64()
+            let own = Area { w: d.page.images[img].px_w.to_f32(), h: d.page.images[img].px_h.to_f32() }
+            let back = t.backs[(s.back - 1).to_u64()]
+            let room = dsp_inner(r, pens(s))
+            if dsp_visible(back, room, dsp_cut(d.page, at.inside, room), own) {
+                d.page.tiles.push(dsp_tile(back, room, own))
+                let tile = (d.page.tiles.len() - 1).to_u32()
+                let mark = Mark { kind: .Backdrop, at: r, radii, of: g.image - 1, tile, fit: back.fit, alpha: at.opacity, clip: at.inside, link, node: b.node }
+                if dsp_mark(mut d, mark) { dsp_shown(mut d, g.image - 1, b.at) }
+            }
+        }
+    }
+    if edged && !first { dsp_edge(mut d, s, at, r, radii, link, opens, closes) }
+}
+
+/// A box's border.
+priv fn dsp_edge(mut d: DspState, s: Style, at: DspAt, r: Rect, radii: Radii, link: u32, opens: bool, closes: bool) {
+    let border = s.border
+    if !opens { border.left = Pen {} }
+    if !closes { border.right = Pen {} }
+    let flat = at.over == 0
+    border.top.ink = dsp_ink(border.top.ink, at, flat)
+    border.right.ink = dsp_ink(border.right.ink, at, flat)
+    border.bottom.ink = dsp_ink(border.bottom.ink, at, flat)
+    border.left.ink = dsp_ink(border.left.ink, at, flat)
+    d.page.frames.push(Frame { border })
+    let of = (d.page.frames.len() - 1).to_u32()
+    let _ = dsp_mark(mut d, Mark { kind: .Frame, at: r, radii, of, clip: at.inside, link })
+}
+
+/// Whether nothing shows through a border.
+priv fn dsp_covers(s: Style, at: DspAt) -> bool {
+    if at.opacity < 1.0 { return false }
+    for p in [s.border.top, s.border.right, s.border.bottom, s.border.left] {
+        if p.w > 0.0 && (alpha(p.ink) < 255 || (p.kind is .Dashed | .Dotted | .Double)) { return false }
+    }
+    true
+}
+
+/// What stands behind the text of a box with style `s`, given what stands behind the box.
+priv fn dsp_behind(mut a: DspAt, src: Source, t: Tree, s: Style, b: u64) {
+    a.flat = a.over == 0
+    if alpha(s.fill) > 0 {
+        a.ground = lay_over(s.fill, a.ground, a.opacity)
+        if alpha(s.fill).to_f32() * a.opacity >= 252.0 { a.over = 0 }
+    }
+    if s.back != 0 {
+        let g = src.rules.grounds[t.backs[(s.back - 1).to_u64()].ground.to_u64()]
+        // Of pictures over one another the lowest counts: one that stood in for a shade over it would hide it.
+        if a.over != 1 { a.behind = b.to_u32() + 1 }
+        a.over = if g.image != 0 { 1 } else { 2 }
+    }
+}
+
+priv fn dsp_look(mut d: DspState, s: Style, k: Strut, a: DspAt) -> u32 {
+    let ink = lay_over(s.color, a.ground, a.opacity)
+    let look = Look {
+        slot: k.slot, family: s.family, italic: s.italic, light: k.light, deco: s.deco, over: a.over, weight: s.weight, stack: s.stack, size: s.size
+        letter: s.letter, ink
+        // A line whose colour nobody gave has the text's.
+        deco_ink: if s.deco == 0 { 0 } else { lay_over(if s.deco_ink == 0 { s.color } else { s.deco_ink }, a.ground, a.opacity) }, ground: a.ground
+        lean: if s.size > 0.0 { k.lean / s.size } else { 0.0 }
+    }
+    if d.looks.lookup(look) is .Some(i) { return i }
+    let i = d.page.looks.len().to_u32()
+    d.page.looks.push(look)
+    d.looks.insert(look, i)
+    i
+}
+
+/// The look of a picture's description. Cells that hold pictures often set type of no size, to close the gaps between them, and
+/// some set it in the colour of the ground: neither is meant of words that stand in for the picture.
+priv fn dsp_said(mut d: DspState, s: Style, k: Strut, a: DspAt) -> u32 {
+    let ink = lay_over(s.color, a.ground, a.opacity)
+    // Weak ink is made strong: it stands on the grey of the place too.
+    let color = if a.over == 0 && paper.contrast(ink, a.ground) < 5.5 { paper.readable(ink, a.ground, 7.0) } else { ink }
+    dsp_look(mut d, Style { size: if s.size < 10.0 { 13.0 } else { lesser(s.size, 20.0) }, letter: 0.0, deco: 0, color, ..s }, k, DspAt { opacity: 1.0, ..a })
+}
+
+/// How deep box `b` is in quotations and lists, and what kind of block its text, from byte `start`, is.
+priv fn dsp_block(src: Source, t: Tree, b: u64, start: u32) -> Blk {
+    let out = Blk { start, end: 0, at: Rect {} }
+    let k = b.to_u32()
+    let named = false
+    while k != NONE {
+        let x = t.boxes[k.to_u64()]
+        let s = t.style(k.to_u64())
+        // The first words of a list item say so.
+        if (out.marker is .None) && x.at >= start && (s.display is .ListItem) && !(s.bullet is .None) {
+            out.marker = if s.bullet is .Disc | .Circle | .Square { paper.Marker.Bullet } else { paper.Marker.Number { n: x.num } }
+        }
+        if x.node != NONE {
+            match src.dom.nodes[x.node.to_u64()].tag {
+                .Blockquote => if out.quote < paper.MAX_QUOTE { out.quote += 1 }
+                .Ul | .Ol => if out.indent < paper.MAX_INDENT { out.indent += 1 }
+                .H1 => if !named { out.kind = paper.BlockKind.Heading { level: 1 } }
+                .H2 => if !named { out.kind = paper.BlockKind.Heading { level: 2 } }
+                .H3 => if !named { out.kind = paper.BlockKind.Heading { level: 3 } }
+                .H4 | .H5 | .H6 => if !named { out.kind = paper.BlockKind.Heading { level: 4 } }
+                .Pre => if !named { out.kind = paper.BlockKind.Pre }
+                _ => ()
+            }
+            named = true
+        }
+        k = x.parent
+    }
+    out
+}
+
+/// Where the first line of list item `b` starts whose marker stands on it, that marker left out.
+priv fn dsp_start(d: DspState, t: Tree, l: Layout, b: u64) -> f32 {
+    let c = if t.boxes[b].kind is .Lines { b } else { b + 1 }
+    let k = c + 1
+    while k < t.boxes[c].end.to_u64() && (t.boxes[k].kind is .Inline) { k += 1 }
+    let own = l.geo[c].made
+    let first = Slice {}
+    if own.n > 0 { first = l.lines[own.at.to_u64()].runs }
+    let x = l.geo[c].inset.left + marker_room(t, c)
+    if first.n > 0 { x = l.runs[first.at.to_u64()].x }
+    if k < t.boxes[c].end.to_u64() && !(t.boxes[k].kind is .Text | .Break) { x = l.geo[k].x }
+    d.at[c].x + x
+}
+
+/// The marker of list item `b`, hung left of its content, or of what stands on its first line, on that line's baseline: a
+/// shape as large as Chrome makes it of the font's ascent, or its number's room, whose right edge is where the text starts.
+priv fn dsp_bullet(mut d: DspState, t: Tree, l: Layout, g: Geo, b: u64, s: Style, a: DspAt) {
+    let k = t.strut(b)
+    if k.ascent < 2.0 { return }
+    let base = a.y + g.drop + (if g.first >= 0.0 { g.first } else { g.inset.top + k.above })
+    let within = holds_marker(t, b)
+    let left = if within { dsp_start(d, t, l, b) } else { a.x + g.inset.left }
+    let right = a.x + g.w - g.inset.right
+    let look = dsp_look(mut d, Style { deco: 0, ..s }, k, a)
+    let at = if s.bullet is .Disc | .Circle | .Square {
+        let third = std.f32.floor(k.ascent * 2.0 / 3.0)
+        let side = std.f32.floor((third + 1.0) / 2.0)
+        Rect { x: if within { left - t.pieces[t.boxes[b].pieces.at.to_u64()].w } else if s.rtl { right + third + 7.0 - side } else { left - third - 7.0 }, y: base - k.ascent + std.f32.floor(3.0 * (k.ascent - third) / 2.0), w: side, h: side }
+    } else {
+        let wide = s.size * 4.0
+        Rect { x: if s.rtl { right } else { left - wide }, y: base - k.ascent, w: wide, h: k.ascent + k.descent }
+    }
+    let _ = dsp_mark(mut d, Mark { kind: .Bullet, at, look, bullet: s.bullet, of: t.boxes[b].num, clip: a.clip, fit: if s.rtl { .None } else { .Fill } })
+}
+
+/// The lines between the cells of table `b`, over everything in it: each a border with one side. They run along the
+/// middle of a pixel as often as not, and are moved to whole ones.
+priv fn dsp_rulings(mut d: DspState, l: Layout, b: u64) {
+    let own = l.geo[b].made
+    let a = d.at[b]
+    if a.opacity < 0.05 { return }
+    for i in own.at..own.at + own.n {
+        let u = l.rulings[i.to_u64()]
+        let x = std.f32.round(a.x + u.at.x)
+        let y = std.f32.round(a.y + u.at.y)
+        let at = Rect { x, y, w: greater(1.0, std.f32.round(a.x + u.at.x + u.at.w) - x), h: greater(1.0, std.f32.round(a.y + u.at.y + u.at.h) - y) }
+        let flat = at.w >= at.h
+        let pen = Pen { w: if flat { at.h } else { at.w }, ink: dsp_ink(u.ink, a, a.over == 0), kind: u.kind }
+        d.page.frames.push(Frame { border: if flat { Border { top: pen } } else { Border { left: pen } } })
+        let _ = dsp_mark(mut d, Mark { kind: .Frame, at, of: (d.page.frames.len() - 1).to_u32(), clip: a.inside })
+    }
+}
+
+/// Whether all of `r`, whose corners are `q`, lies inside clip `c`, so that the clip takes nothing from it.
+priv fn dsp_inside(c: Clip, r: Rect, q: Radii) -> bool {
+    let left = r.x - c.at.x
+    let top = r.y - c.at.y
+    let right = c.at.x + c.at.w - r.x - r.w
+    let bottom = c.at.y + c.at.h - r.y - r.h
+    if left < 0.0 - HAIR || top < 0.0 - HAIR || right < 0.0 - HAIR || bottom < 0.0 - HAIR { return false }
+    dsp_rounds(c.radii.tl, q.tl, left, top) && dsp_rounds(c.radii.tr, q.tr, right, top) && dsp_rounds(c.radii.br, q.br, right, bottom) && dsp_rounds(c.radii.bl, q.bl, left, bottom)
+}
+
+/// The same of one corner: `big` is the clip's radius, `own` that of what lies `dx` and `dy` further in.
+priv fn dsp_rounds(big: f32, own: f32, dx: f32, dy: f32) -> bool {
+    if big <= 0.0 { return true }
+    let q = lesser(big, own)
+    let x = greater(0.0, big - dx - q)
+    let y = greater(0.0, big - dy - q)
+    std.f32.sqrt(x * x + y * y) + q <= big + 0.05 || x == 0.0 || y == 0.0
+}
+
+// ---- What is painted over what ----
+
+/// What box `b` is to the paint of the boxes around it: 0 a part of theirs, else a thing painted whole, in its turn (`dsp_stack`): 1 a
+/// float, 2 one that stands on a line or in a flex row, 3 a see-through one.
+priv fn dsp_apart(t: Tree, b: u64) -> u64 {
+    let x = t.boxes[b]
+    if x.kind is .Text | .Break | .Inline { return 0 }
+    if t.style(b).opacity < 1.0 { return 3 }
+    if x.stand is .Left | .Right { return 1 }
+    if (x.stand is .Inline) || ((x.stand is .Part) && (t.boxes[x.parent.to_u64()].kind is .Flex)) { 2 } else { 0 }
+}
+
+/// Paints box `root` and all in it in the order of CSS: first every ground and border, its own and those of the blocks, tables and
+/// cells in it; then its floats; then what stands on its lines, and pictures; and what is see-through last. So a picture
+/// that hangs over the next row lies on that row's colour, though the row comes after it. Text is over all of it.
+priv fn dsp_stack(mut d: DspState, src: Source, t: Tree, l: Layout, root: u64) {
+    let end = t.boxes[root].end.to_u64()
+    // Tables whose lines are still to be drawn, once every ground in them is.
+    let ruled: Vec<u64> = []
+    let due: [bool; 4] = [true, false, true, false]
+    for turn in 0..4u64 {
+        if !due[turn] { continue }
+        let b = root
+        while b < end {
+            dsp_ruled(mut d, t, l, mut ruled, b)
+            let own = if b == root { 0 } else { dsp_apart(t, b) }
+            if own != 0 {
+                due[own] = true
+                if own == turn { dsp_stack(mut d, src, t, l, b) }
+                b = t.boxes[b].end.to_u64()
+                continue
+            }
+            if !(t.boxes[b].kind is .Text | .Break | .Inline) && d.at[b].opacity >= 0.05 {
+                if turn == 2 { dsp_face(mut d, src, t, l, b) } else if turn == 0 {
+                    dsp_ground(mut d, src, t, l, b)
+                    if (t.boxes[b].kind is .Table) && d.at[b].ruled { ruled.push(b) }
+                }
+            }
+            b += 1
+        }
+        dsp_ruled(mut d, t, l, mut ruled, end)
+    }
+}
+
+/// Draws the lines of the tables in `ruled` that end before box `b`.
+priv fn dsp_ruled(mut d: DspState, t: Tree, l: Layout, mut ruled: Vec<u64>, b: u64) {
+    while ruled.len() > 0 && t.boxes[ruled[ruled.len() - 1]].end.to_u64() <= b {
+        dsp_rulings(mut d, l, ruled[ruled.len() - 1])
+        ruled.truncate(ruled.len() - 1)
+    }
+}
+
+priv fn dsp_box(d: DspState, l: Layout, b: u64) -> Rect { Rect { x: d.at[b].x, y: d.at[b].y, w: l.geo[b].w, h: l.geo[b].h } }
+
+/// The ground and the border of box `b`.
+priv fn dsp_ground(mut d: DspState, src: Source, t: Tree, l: Layout, b: u64) {
+    let r = dsp_box(d, l, b)
+    let a = d.at[b]
+    dsp_paint(mut d, src, t, t.style(b), a, r, t.boxes[b], true, true)
+    let cut = dsp_cut(d.page, a.inside, r)
+    if cut.h > 0.0 { d.page.reach = greater(d.page.reach, cut.x + cut.w) }
+}
+
+/// What stands on the ground of box `b`: its marker, its picture, and what the inline boxes in it draw behind their
+/// part of each line, over the block and under what stands on it.
+priv fn dsp_face(mut d: DspState, src: Source, t: Tree, l: Layout, b: u64) {
+    let x = t.boxes[b]
+    let s = t.style(b)
+    let g = l.geo[b]
+    let a = d.at[b]
+    if (s.display is .ListItem) && !(s.bullet is .None) { dsp_bullet(mut d, t, l, g, b, s, a) }
+    if (x.kind is .Picture) && x.image != 0 && d.page.images[(x.image - 1).to_u64()].keeps_box() {
+        let r = dsp_box(d, l, b)
+        // A description is set in the type of the picture's place, for as long as there is no picture.
+        let look = if d.page.images[(x.image - 1).to_u64()].alt == "" { 0 } else { dsp_said(mut d, s, t.strut(b), a) }
+        let mark = Mark { kind: .Picture, at: dsp_inner(r, g.inset), radii: dsp_within(dsp_radii(s, r.w, r.h), g.inset), of: x.image - 1, look, fit: s.fit, fit_x: s.fit_x, fit_y: s.fit_y, alpha: a.opacity, clip: a.inside, link: x.link, node: x.node }
+        if dsp_mark(mut d, mark) { dsp_shown(mut d, x.image - 1, x.at) }
+    }
+    if !(x.kind is .Lines) { return }
+    for i in g.made.at..g.made.at + g.made.n {
+        let q = l.lines[i.to_u64()].strips
+        for k in q.at..q.at + q.n {
+            let p = l.strips[k.to_u64()]
+            let own = d.at[p.box.to_u64()]
+            if own.opacity < 0.05 { continue }
+            dsp_paint(mut d, src, t, t.style(p.box.to_u64()), own, Rect { x: a.x + p.at.x, y: a.y + g.drop + p.at.y, w: p.at.w, h: p.at.h }, t.boxes[p.box.to_u64()], p.opens, p.closes)
+        }
+    }
+}
+
+/// Lets go of the clips that take nothing from what is in them, most of them in real mail: each would cost
+/// the toolkit nodes and a layer. What stood in one stands in the clip round it.
+priv fn dsp_release(mut p: Page) {
+    let n = p.clips.len()
+    if n == 0 { return }
+    let busy = std.Vec.filled<bool>(n, false)
+    for m in p.marks { dsp_try(p.clips, mut busy, m.clip, m.at, m.radii) }
+    for f in p.frags { dsp_try(p.clips, mut busy, f.clip, Rect { x: f.x, y: f.y, w: f.w, h: f.h }, Radii {}) }
+    // The number each clip has from now on; one that goes has that of the clip round it.
+    let to: Vec<u32> = []
+    let left: Vec<Clip> = []
+    for i in 0..n {
+        let c = p.clips[i]
+        let under = if c.under == 0 { 0 } else { to[(c.under - 1).to_u64()] }
+        if busy[i] { left.push(Clip { under, ..c }) }
+        to.push(if busy[i] { left.len().to_u32() } else { under })
+    }
+    for i in 0..p.marks.len() { if p.marks[i].clip != 0 { p.marks[i].clip = to[(p.marks[i].clip - 1).to_u64()] } }
+    for i in 0..p.frags.len() { if p.frags[i].clip != 0 { p.frags[i].clip = to[(p.frags[i].clip - 1).to_u64()] } }
+    p.clips = move left
+}
+
+/// Notes which of clip `k` and those round it take something from `r`.
+priv fn dsp_try(clips: Vec<Clip>, mut busy: Vec<bool>, k: u32, r: Rect, q: Radii) {
+    let i = k
+    while i != 0 {
+        let c = (i - 1).to_u64()
+        if !busy[c] && !dsp_inside(clips[c], r, q) { busy[c] = true }
+        i = clips[c].under
+    }
+}
+
+/// A description as one line: every run of white space a single space, and nothing in it that no one sees.
+priv fn dsp_line(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    let gap = false
+    while i < s.len() {
+        let (c, n) = paper.char_at(s, i)
+        if c <= 32 || c == 0xa0 { gap = out.len() > 0 } else if !paper.unseen(c) {
+            if gap { out.push(" ") }
+            gap = false
+            out.push(s[i..i + n])
+        }
+        i += n
+    }
+    out
+}
+
+/// Turns a laid-out message into its page. `view` gives the page's own ground; whose colours it ends up in
+/// is sheet.blood's to say.
+/// TODO(display): whether a box reaches across the fold.
+pub fn compose(src: Source, t: Tree, l: Layout, view: View) -> Page {
+    let n = t.boxes.len()
+    let d = DspState { page: Page { w: view.w, text: t.text.clone(), truncated: t.truncated }, at: [], looks: std.Map.new<Look, u32>(), pictures: [] }
+    d.page.sheet = Sheet { dark: view.dark, paper: view.canvas, ink: view.ink, link: view.link }
+    d.page.h = l.geo[0].h
+    for k in src.links { d.page.links.push(paper.Link { href: k.href.clone(), kind: k.kind, host: k.host.clone(), flags: k.flags }) }
+    for k in src.images {
+        d.page.images.push(paper.Image {
+            src: k.src.clone(), alt: dsp_line(k.alt), kind: k.kind, w: k.w, h: k.h, tracker: k.tracker, withheld: k.withheld, vouched: k.vouched, link: k.link
+            tex: k.tex, px_w: k.px_w, px_h: k.px_h, plate: k.plate, bare: k.bare, reserve: k.reserve
+        })
+    }
+    // First where every box is and what it hands down, then the paint, bottom up.
+    d.at.reserve(n)
+    for b in 0..n {
+        let x = t.boxes[b]
+        let s = t.style(b)
+        let g = l.geo[b]
+        let up = if x.parent == NONE { DspAt { ground: view.canvas } } else { d.at[x.parent.to_u64()] }
+        let drop = if x.parent == NONE { 0.0 } else { l.geo[x.parent.to_u64()].drop }
+        let a = DspAt { x: up.x + g.x, y: up.y + drop + g.y, inside: up.clip, clip: up.clip, opacity: up.opacity, ground: up.ground, over: up.over, behind: up.behind, ruled: shares_border(t, b), bay: up.bay }
+        if bay_height(t, l, b) is .Some(h) {
+            d.page.bays.push(Bay { at: Rect { x: a.x, y: a.y, w: g.w, h }, up: up.bay, cell: is_cell(t, b) })
+            a.bay = (d.page.bays.len() - 1).to_u32()
+        }
+        if !(x.kind is .Text | .Break) {
+            a.opacity = a.opacity * s.opacity
+            dsp_behind(mut a, src, t, s, b)
+            if s.clip && !(x.kind is .Inline | .Picture) {
+                let i = pens(s)
+                let r = whole_pixels(Rect { x: a.x, y: a.y, w: g.w, h: g.h })
+                d.page.clips.push(Clip {
+                    at: Rect { x: r.x + i.left, y: r.y + i.top, w: greater(0.0, r.w - i.across()), h: greater(0.0, r.h - i.down()) }
+                    radii: dsp_within(dsp_radii(s, g.w, g.h), i), under: a.inside
+                })
+                a.clip = d.page.clips.len().to_u32()
+            }
+        }
+        if t.quote == b.to_u32() {
+            d.page.fold_y = a.y
+            d.page.fold_at = x.at
+        }
+        d.at.push(a)
+    }
+    if n > 0 { dsp_stack(mut d, src, t, l, 0) }
+    dsp_text(mut d, src, t, l)
+    dsp_stands(mut d, t)
+    for f in d.page.frags { d.page.reach = greater(d.page.reach, dsp_cut(d.page, f.clip, Rect { x: f.x, y: f.y, w: f.w, h: f.h }).x + dsp_cut(d.page, f.clip, Rect { x: f.x, y: f.y, w: f.w, h: f.h }).w) }
+    dsp_release(mut d.page)
+    d.page.reach = greater(d.page.reach, view.w)
+    dsp_seal(mut d.page, d.unseen)
+    let DspState { page, .. } = move d
+    page
+}
+
+/// Whether Chrome sets the character as a colour emoji by itself; any other takes U+FE0F or a keycap after it.
+priv fn dsp_emoji(c: u32) -> bool {
+    match c {
+        0x231a | 0x231b | 0x23e9..=0x23ec | 0x23f0 | 0x23f3 | 0x25fd | 0x25fe | 0x2614 | 0x2615 | 0x2648..=0x2653 | 0x267f | 0x2693 | 0x26a1 => true
+        0x26aa | 0x26ab | 0x26bd | 0x26be | 0x26c4 | 0x26c5 | 0x26ce | 0x26d4 | 0x26ea | 0x26f2 | 0x26f3 | 0x26f5 | 0x26fa | 0x26fd | 0x2705 => true
+        0x270a | 0x270b | 0x2728 | 0x274c | 0x274e | 0x2753..=0x2755 | 0x2757 | 0x2795..=0x2797 | 0x27b0 | 0x27bf | 0x2b1b | 0x2b1c | 0x2b50 | 0x2b55 => true
+        0x1f004 | 0x1f0cf | 0x1f18e | 0x1f191..=0x1f19a | 0x1f1e6..=0x1f201 | 0x1f21a | 0x1f22f | 0x1f232..=0x1f23a | 0x1f250 | 0x1f251 => true
+        0x1f300..=0x1f64f | 0x1f680..=0x1f6ff | 0x1f7e0..=0x1f7f0 | 0x1f900..=0x1faff => true
+        _ => false
+    }
+}
+
+/// Whether there is a colour emoji in `s[a..b]`. Text of one and two bytes a letter is passed over quickly.
+pub fn has_emoji(s: str, a: u64, b: u64) -> bool {
+    let i = a
+    while i < b {
+        if s.byte(i) < 0xe2 {
+            i += 1
+            continue
+        }
+        let (c, n) = paper.char_at(s, i)
+        if dsp_emoji(c) || c == 0xfe0f || c == 0x20e3 { return true }
+        i += n
+    }
+    false
+}
+
+/// Whether `s[a..b]` has letters that run from right to left. They join, and are never set apart.
+priv fn dsp_turned(s: str, a: u64, b: u64) -> bool {
+    let i = a
+    while i < b {
+        if s.byte(i) < 0xd6 {
+            i += 1
+            continue
+        }
+        let (c, n) = paper.char_at(s, i)
+        if (c >= 0x590 && c <= 0x8ff) || (c >= 0xfb1d && c <= 0xfdff) || (c >= 0xfe70 && c <= 0xfefc) { return true }
+        i += n
+    }
+    false
+}
+
+/// How far a letter may stand from its place in a chip of several, in pixels: too little to see.
+priv const DSP_NEAR: f32 = 0.1
+
+/// Adds a chip of the run that starts at chip `from`, or makes the last one longer: words at the font's own
+/// distance are one.
+priv fn dsp_chip(mut p: Page, from: u64, c: Chip, joins: bool) {
+    let n = p.chips.len()
+    if joins && n > from && !p.chips[n - 1].emoji && !c.emoji {
+        p.chips[n - 1].end = c.end
+        p.chips[n - 1].w = c.x + c.w - p.chips[n - 1].x
+    } else { p.chips.push(c) }
+}
+
+/// The parts run `r` is drawn in, when the font alone would not put its letters where layout did: every few
+/// letters where they are spaced, every word where words are, and each colour emoji. None for other text.
+priv fn dsp_chips(mut d: DspState, t: Tree, r: Run, s: Style) -> Slice {
+    let from = d.page.chips.len()
+    let loose = s.letter != 0.0 || s.word != 0.0
+    if !(r.w > 0.0) || from + 1 >= MAX_FRAGS || (!loose && !has_emoji(t.text, r.at.to_u64(), r.stop.to_u64())) || dsp_turned(t.text, r.at.to_u64(), r.stop.to_u64()) { return Slice {} }
+    let own = t.boxes[r.box.to_u64()].pieces
+    if d.box != r.box {
+        d.box = r.box
+        d.piece = own.at
+    }
+    // Letters that may share a chip, which then stands in the middle of the places they would have.
+    let most: f32 = if s.letter == 0.0 { 1000000.0 } else { std.f32.floor(1.0 + 2.0 * DSP_NEAR / std.f32.abs(s.letter)) }
+    let x: f32 = 0.0
+    while d.piece < own.at + own.n {
+        let p = t.pieces[d.piece.to_u64()]
+        let stop = p.at + p.len
+        if stop <= r.at && stop < r.stop {
+            d.piece += 1
+            continue
+        }
+        if p.at >= r.stop { break }
+        let a = (if p.at > r.at { p.at } else { r.at }).to_u64()
+        let e = (if stop < r.stop { stop } else { r.stop }).to_u64()
+        let k = if p.cut == 0 { 0 } else { (p.cut - 1).to_u64() }
+        let before = dsp_far(t, p, a, mut k)
+        // Letter by letter, as many to a chip as may be.
+        let i = a
+        let at = x
+        let first = a
+        let n: f32 = 0.0
+        while i < e {
+            let next = std.num.min<u64>(std.text.next_grapheme(t.text, i), e)
+            let far = x + dsp_far(t, p, next, mut k) - before
+            let picture = t.text.byte(i) != ' ' && has_emoji(t.text, i, next)
+            n += 1.0
+            let last = next >= e || n >= most || (has_emoji(t.text, next, std.num.min<u64>(next + 4, e)))
+            if picture || last {
+                let air = if picture { s.letter } else { s.letter * spaced_count(t.text[first..next]) }
+                let shift = if picture { 0.0 } else { (n - 1.0) * s.letter / 2.0 }
+                dsp_chip(mut d.page, from, Chip { start: first.to_u32(), end: next.to_u32(), x: (at + shift) / r.w, w: (far - at - air) / r.w, emoji: picture }, !loose)
+                first = next
+                at = far
+                n = 0.0
+            }
+            i = next
+        }
+        x += dsp_far(t, p, e, mut k) - before
+        if e < stop.to_u64() { break }
+        x += p.gap
+        d.piece += 1
+    }
+    Slice { at: from.to_u32(), n: (d.page.chips.len() - from).to_u32() }
+}
+
+/// How far into piece `p` byte `at` of the text stands. `k` is where in `Tree.cuts` the last answer was: it only
+/// moves on.
+priv fn dsp_far(t: Tree, p: Piece, at: u64, mut k: u64) -> f32 {
+    let n = at.to_u32() - p.at
+    if n == 0 { return 0.0 }
+    if n >= p.len { return p.w }
+    if p.cut == 0 { return p.w * n.to_f32() / p.len.to_f32() }
+    while t.cuts[k].len < n { k += 1 }
+    t.cuts[k].w
+}
+
+/// Notes that nobody sees the bytes `at..stop`, when they are of a link.
+priv fn dsp_unseen(mut d: DspState, link: u32, at: u32, stop: u32) {
+    let n = d.unseen.len()
+    if link != 0 && stop > at && (n == 0 || d.unseen[n - 1].stop() < stop.to_u64()) { d.unseen.push(Span { at, len: stop - at }) }
+}
+
+/// Gives every link the warnings its address and its words give. The words are what is read on the page: a sender who puts
+/// something no one sees into "bank.com" (`unseen`, or a character without a width or a shape) still says "bank.com".
+priv fn dsp_seal(mut p: Page, unseen: Vec<Span>) {
+    let k: u64 = 0
+    for i in 0..p.links.len() {
+        let start = p.links[i].start
+        let end = p.links[i].end
+        let words = ""
+        let at = start.to_u64()
+        let same = true
+        while k < unseen.len() && unseen[k].stop() <= at { k += 1 }
+        let j = k
+        while at < end.to_u64() {
+            if j < unseen.len() && at >= unseen[j].at.to_u64() {
+                at = std.num.max<u64>(at, unseen[j].stop())
+                j += 1
+                same = false
+                continue
+            }
+            let (c, n) = paper.char_at(p.text, at)
+            if paper.unseen(c) { same = false } else { words.push(p.text[at..at + n]) }
+            at += n
+        }
+        if same {
+            paper.seal_link(p.text, mut p.links[i])
+            continue
+        }
+        p.links[i].start = 0
+        p.links[i].end = words.len().to_u32()
+        paper.seal_link(words, mut p.links[i])
+        p.links[i].start = start
+        p.links[i].end = end
+        p.words.push((i.to_u32(), words))
+    }
+}
+
+/// What link `i` says to who looks at the page, when that is not all of its stretch of `Page.text`.
+pub fn Page.words_of(p: Page, i: u64) -> Option<str> {
+    for (k, words) in p.words { if k.to_u64() == i { return .Some(words.clone()) } }
+    .None
+}
+
+/// Gives the pictures behind boxes what stands in for them while they are not here (`Mark.ink`).
+priv fn dsp_stands(mut d: DspState, t: Tree) {
+    if d.reads.len() == 0 { return }
+    // By element, how many more read on the stand-in.
+    let more = std.Map.new<u32, i64>()
+    for (b, bare, stand) in d.reads {
+        let k = t.boxes[b.to_u64()].node
+        more.insert(k, (more.lookup(k) ?? 0) + stand.to_i64() - bare.to_i64())
+    }
+    for i in 0..d.page.marks.len() { if (d.page.marks[i].kind is .Backdrop) && (more.lookup(d.page.marks[i].node) ?? 0) > 0 { d.page.marks[i].ink = DSP_STAND } }
+}
+
+/// The runs that can be seen, in reading order, grouped into lines and blocks.
+priv fn dsp_text(mut d: DspState, src: Source, t: Tree, l: Layout) {
+    let order: Vec<u64> = []
+    for b in 0..t.boxes.len() {
+        if !(t.boxes[b].kind is .Lines) { continue }
+        let own = l.geo[b].made
+        for i in own.at..own.at + own.n {
+            let q = l.lines[i.to_u64()].runs
+            for k in q.at..q.at + q.n { order.push((l.runs[k.to_u64()].at.to_u64() << 32) | k.to_u64()) }
+        }
+    }
+    order.sort_u64()
+    let block_of: u32 = NONE
+    let line_of: u32 = NONE
+    let line: u32 = 0
+    for key in order {
+        let r = l.runs[key & 0xffffffff]
+        let b = r.box.to_u64()
+        let s = t.style(b)
+        let a = d.at[b]
+        let own = t.boxes[b]
+        if a.opacity < 0.05 || alpha(s.color).to_f32() * a.opacity < 12.75 {
+            dsp_unseen(mut d, own.link, own.at, own.stop)
+            continue
+        }
+        let host = l.lines[r.line.to_u64()].box
+        let o = d.at[host.to_u64()]
+        let k = t.strut(b)
+        let base = o.y + l.geo[host.to_u64()].drop + r.base
+        let at = Rect { x: o.x + r.x, y: base - k.ascent, w: r.w, h: k.ascent + k.descent }
+        let cut = dsp_cut(d.page, a.clip, at)
+        if s.size < 3.0 {
+            dsp_unseen(mut d, own.link, own.at, own.stop)
+            if at.w > 0.0 && at.h >= 2.0 && cut.w * cut.h >= 0.5 * at.w * at.h { d.page.specks += 1 }
+            continue
+        }
+        if !(at.w > 0.0) || at.h < 2.0 || cut.w * cut.h < 0.5 * at.w * at.h {
+            dsp_unseen(mut d, own.link, r.at, r.stop)
+            continue
+        }
+        if d.page.frags.len() >= MAX_FRAGS {
+            d.page.truncated = true
+            return
+        }
+        // A new block where another box's lines start, or after a forced break.
+        let from = d.page.frags.len()
+        let forced = from > 0 && d.page.frags[from - 1].end <= r.at && d.page.text[d.page.frags[from - 1].end.to_u64()..r.at.to_u64()].contains("\n")
+        if host != block_of || forced {
+            let p = dsp_block(src, t, host.to_u64(), r.at)
+            let g = l.geo[host.to_u64()]
+            p.bay = o.bay
+            p.at = Rect { x: o.x + g.inset.left, y: at.y, w: g.w - g.inset.across(), h: 0.0 }
+            p.frags.at = from.to_u32()
+            p.gap = if from > 0 && d.page.text[d.page.frags[from - 1].end.to_u64()..r.at.to_u64()].contains("\n\n") { paper.GAP_PARA } else { paper.GAP_NONE }
+            d.page.blocks.push(p)
+            block_of = host
+        }
+        if r.line != line_of {
+            line += 1
+            line_of = r.line
+        }
+        let look = dsp_look(mut d, s, k, a)
+        if a.over == 1 {
+            let ink = d.page.looks[look.to_u64()].ink
+            let n = r.stop - r.at
+            d.reads.push((a.behind - 1, if paper.contrast(ink, a.ground) >= DSP_READS { n } else { 0 }, if paper.contrast(ink, DSP_STAND) >= DSP_READS { n } else { 0 }))
+        }
+        let chips = dsp_chips(mut d, t, r, s)
+        let j = d.page.blocks.len() - 1
+        d.page.frags.push(Frag { start: r.at, end: r.stop, x: at.x, y: at.y, w: at.w, h: at.h, base, look, link: t.boxes[b].link, clip: a.clip, line, block: j.to_u32(), dots: r.dots, lifted: s.deco != 0 && dsp_lifted(d, at), chips })
+        d.page.blocks[j].end = r.stop
+        d.page.blocks[j].frags.n = (from + 1).to_u32() - d.page.blocks[j].frags.at
+        d.page.blocks[j].at.h = greater(d.page.blocks[j].at.h, at.y + at.h - d.page.blocks[j].at.y)
+        let link = t.boxes[b].link
+        if link != 0 {
+            let q = (link - 1).to_u64()
+            if d.page.links[q].end == 0 { d.page.links[q].start = r.at }
+            d.page.links[q].end = r.stop
+        }
+    }
+}

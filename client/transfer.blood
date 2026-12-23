@@ -125,7 +125,7 @@ fn transfer_mail(mut db: sqlite.Db, login: SignIn, pull: bool) -> Transfer
     // using a stable local reason rather than a server response.
     if !pull { return exchange_mail(mut db, login, false, .None)? }
     let reason = "Other"
-    errdefer { let _ = post.sync_outcome(mut db, login.account, reason, wall_ms()) ?? () }
+    errdefer { let _ = pull_outcome(mut db, login.account, reason, wall_ms()) ?? () }
     let received = try {
         exchange_mail(mut db, login, true, .None)?
     } catch {

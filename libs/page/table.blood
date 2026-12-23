@@ -1,0 +1,921 @@
+/// Tables: the grid their spans make, the widths of their columns and the heights of their rows. Four
+/// messages in five are tables inside tables, so this follows Chrome number for number.
+///
+/// Automatic widths, in short. A column's least is its widest unbreakable content and its most the
+/// width a cell states or its longest line. A width to share out first gives every column its least,
+/// then percentages what they ask, then stated widths, then the rest up to their most, and what is
+/// left goes to the columns that stated nothing. Widths between two of those steps are in between.
+namespace page
+
+/// The percentage of a column that asked for one when nothing was left: it still counts as asking.
+priv const TBL_TRACE: f32 = 0.0001
+
+/// Lines between cells that are worked out for one table with collapsed borders; a larger one has none.
+priv const TBL_RULES: u64 = 16384
+
+priv fn tbl_span(src: Source, node: u32, key: Key, most: i32) -> u32 {
+    if node == NONE { return 1 }
+    let n = src.dom.nodes[node.to_u64()]
+    let .Some(v) = src.dom.attr(n, key) else { return 1 }
+    let k = whole(src.dom.words(v)) ?? 1
+    // `rowspan="0"`: down to the end of the section.
+    if k == 0 && key is .Rowspan { return most.to_u32() }
+    if k < 1 { 1 } else if k > most { most.to_u32() } else { k.to_u32() }
+}
+
+/// Styles made for colours that are handed on (`tbl_fills`). Mail needs a few; what comes after them is drawn on its row.
+priv const TBL_DYED: u64 = 2048
+
+/// Rows gone over for the cells of one table that stand in several. Cells past it are only as tall as their rows.
+priv const TBL_SPANS: u64 = 1000000
+
+/// Whether the first row and `<col>` alone decide on the columns: `table-layout: fixed` with a width.
+priv fn tbl_set(s: Style) -> bool { s.fixed && !s.w.is_auto() }
+
+/// The widths `<col>` and `<colgroup>` give the columns of table element `node`, in order.
+priv fn tbl_cols(src: Source, st: Styles, node: u32) -> Vec<Len> {
+    let out: Vec<Len> = []
+    if node == NONE { return out }
+    let i = node.to_u64() + 1
+    let end = src.dom.nodes[node.to_u64()].end.to_u64()
+    let group = Len.auto()
+    let within: u64 = 0
+    while i < end && out.len() < MAX_COLS {
+        let n = src.dom.nodes[i]
+        let next = n.end.to_u64()
+        if i >= within { group = Len.auto() }
+        // One that a phone's rules hide says nothing.
+        if (n.tag is .Colgroup | .Col) && !(st.list[st.of[i].to_u64()].display is .None) {
+            let w = st.list[st.of[i].to_u64()].w
+            if (n.tag is .Colgroup) && next > i + 1 {
+                group = w
+                within = next
+                i += 1
+                continue
+            }
+            for _ in 0..tbl_span(src, i.to_u32(), .Span, 1000) { if out.len() < MAX_COLS { out.push(if w.is_auto() { group } else { w }) } }
+        }
+        i = next
+    }
+    out
+}
+
+/// Lays the grid of every table of the tree: which rows and columns each cell takes, spans cut to what is
+/// there, and what `<col>` says of the columns. Once per tree, before anything is measured.
+///
+/// Of the columns, only those are there that a cell starts in or a `<col>` gives a width, and those between
+/// them, which are `merged`: no room, no spacing. A table with fixed columns has all that anything names.
+pub fn lay_grids(mut t: Tree, src: Source, st: Styles) {
+    let dyed = std.Map.new<u64, u32>()
+    for b in 0..t.boxes.len() {
+        if !(t.boxes[b].kind is .Table) { continue }
+        let g = Grid { box: b.to_u32(), slots: Slice { at: t.slots.len().to_u32() }, columns: Slice { at: t.columns.len().to_u32() } }
+        let set = tbl_set(t.style(b))
+        let given = tbl_cols(src, st, t.boxes[b].node)
+        for i in 0..given.len() {
+            let w = given[i]
+            // A width of nothing makes no column, but a column that is there keeps to it.
+            t.columns.push(Column { w, merged: !set && (w.is_auto() || (w.px == 0.0 && w.pct == 0.0)) })
+        }
+        let first = g.columns.at.to_u64()
+        // Per column, how many more rows a cell above still takes.
+        let taken: Vec<u32> = []
+        let r = b + 1
+        let stop = t.boxes[b].end.to_u64()
+        let section = NONE
+        let opened = t.slots.len()
+        while r < stop {
+            let next = t.boxes[r].end.to_u64()
+            if !(t.boxes[r].kind is .Row) {
+                r = next
+                continue
+            }
+            // 1 + the section the row stands in, which boxes.blood left there; 0 for the table itself.
+            let own = t.boxes[r].num
+            if own != section {
+                // No cell goes on into another section.
+                tbl_cut(mut t, opened, g.rows)
+                opened = t.slots.len()
+                taken.clear()
+                section = own
+            }
+            let at: u64 = 0
+            let c = r + 1
+            while c < next {
+                while at < taken.len() && taken[at] > 0 { at += 1 }
+                let wide = tbl_span(src, t.boxes[c].node, .Colspan, 1000).to_u64()
+                let tall = tbl_span(src, t.boxes[c].node, .Rowspan, 65534)
+                if at >= MAX_COLS { at = MAX_COLS - 1 }
+                wide = std.num.min<u64>(wide, MAX_COLS - at)
+                while taken.len() < at + wide { taken.push(0) }
+                for k in at..at + wide { if taken[k] < tall { taken[k] = tall } }
+                let need = first + at + if set { wide } else { 1 }
+                while t.columns.len() < need { t.columns.push(Column { merged: !set }) }
+                t.columns[first + at].merged = false
+                t.slots.push(Slot { box: c.to_u32(), row: g.rows, col: at.to_u32(), rows: tall, cols: wide.to_u32(), span: wide.to_u32() })
+                at += wide
+                c = t.boxes[c].end.to_u64()
+            }
+            for k in 0..taken.len() { if taken[k] > 0 { taken[k] = taken[k] - 1 } }
+            g.rows += 1
+            r = next
+        }
+        tbl_cut(mut t, opened, g.rows)
+        let last = t.columns.len()
+        while last > first && t.columns[last - 1].merged { last -= 1 }
+        t.columns.truncate(last)
+        g.cols = (last - first).to_u32()
+        g.columns.n = g.cols
+        g.slots.n = t.slots.len().to_u32() - g.slots.at
+        for k in g.slots.at.to_u64()..t.slots.len() {
+            let left = g.cols - t.slots[k].col
+            if t.slots[k].cols > left { t.slots[k].cols = left }
+        }
+        t.boxes[b].num = t.grids.len().to_u32()
+        t.grids.push(g)
+        tbl_fills(mut t, st, b, g, mut dyed)
+    }
+}
+
+/// Puts the colours of the rows of table `b`, and of the sections round them, where they are seen: behind cells, and
+/// not in the space between them or where a cell is missing. A row its own cells fill keeps its colour, mixed with
+/// that of its section, as one rectangle; else each of its cells takes it under its own.
+/// TODO(table): the opacity of a section, its picture or gradient, and its border where borders are collapsed.
+priv fn tbl_fills(mut t: Tree, st: Styles, b: u64, g: Grid, mut dyed: std.Map<u64, u32>) {
+    let k = g.slots.at.to_u64()
+    let stop = k + g.slots.n.to_u64()
+    let y: u32 = 0
+    let r = b + 1
+    while r < t.boxes[b].end.to_u64() {
+        let next = t.boxes[r].end.to_u64()
+        if !(t.boxes[r].kind is .Row) {
+            r = next
+            continue
+        }
+        let from = k
+        while k < stop && t.slots[k].row == y { k += 1 }
+        let within = t.boxes[r].num
+        let own = t.style(r).fill
+        let fill = if within == 0 { own } else { tbl_mix(own, st.list[st.of[(within - 1).to_u64()].to_u64()].fill) }
+        if alpha(fill) > 0 {
+            // A row has no corners of its own, whatever it says.
+            let whole = tbl_spacing(t.style(b), g).0 == 0.0 && t.style(r).radii == (Corners {})
+            let cols: u32 = 0
+            for i in from..k {
+                let q = t.slots[i]
+                if q.rows == 1 { cols += q.cols }
+                // A cell's round corners cut the colours behind it too.
+                if t.style(q.box.to_u64()).radii != (Corners {}) { whole = false }
+            }
+            // A row with a picture keeps its colour under that.
+            if t.style(r).back != 0 || (whole && cols == g.cols) { tbl_dye(mut t, r, fill, mut dyed) } else {
+                tbl_dye(mut t, r, 0, mut dyed)
+                for i in from..k {
+                    let c = t.slots[i].box.to_u64()
+                    tbl_dye(mut t, c, tbl_mix(t.style(c).fill, fill), mut dyed)
+                }
+            }
+        }
+        y += 1
+        r = next
+    }
+}
+
+/// Gives box `b` the background colour `fill`. `dyed` holds the styles made for that, by the one they came from and
+/// the colour.
+priv fn tbl_dye(mut t: Tree, b: u64, fill: u32, mut dyed: std.Map<u64, u32>) {
+    let was = t.boxes[b].style
+    if t.style(b).fill == fill { return }
+    let key = (was.to_u64() << 32) | fill.to_u64()
+    if dyed.lookup(key) is .Some(i) {
+        t.boxes[b].style = i
+        return
+    }
+    if dyed.len() >= TBL_DYED { return }
+    let s = t.style_copy(b)
+    s.fill = fill
+    let i = t.styles.len().to_u32()
+    t.styles.push(s)
+    dyed.insert(key, i)
+    t.boxes[b].style = i
+}
+
+/// Colour `top` over `under`, either of which may let through what is behind both.
+priv fn tbl_mix(top: u32, under: u32) -> u32 {
+    let a = alpha(top).to_f32() / 255.0
+    let all = a + alpha(under).to_f32() / 255.0 * (1.0 - a)
+    if all <= 0.0 { return 0 }
+    ((all * 255.0 + 0.5).to_u32() << 24) | (lay_over(top | 0xff000000, under | 0xff000000, a / all) & 0xffffff)
+}
+
+/// Ends the cells from slot `from` on at row `rows`.
+priv fn tbl_cut(mut t: Tree, from: u64, rows: u32) {
+    for k in from..t.slots.len() {
+        let left = rows - t.slots[k].row
+        if t.slots[k].rows > left { t.slots[k].rows = left }
+    }
+}
+
+/// The spaces of a table: between columns, between rows, and on both outsides. One with no cell has none.
+priv fn tbl_spacing(s: Style, g: Grid) -> (f32, f32) { if s.collapse || g.cols == 0 { (0.0, 0.0) } else { (s.spacing_x, s.spacing_y) } }
+
+/// A length that is a percentage and nothing else, over 0; else 0. Sums of both kinds say nothing to a column.
+priv fn tbl_part(l: Len) -> f32 { if l.is_part() && l.px == 0.0 && l.pct > 0.0 { l.pct } else { 0.0 } }
+
+// ---- Collapsed borders ----
+
+/// The lines between the cells of a table with collapsed borders, each what is left of the borders that meet
+/// there. Every cell gives half of its lines' widths, and so does the table.
+priv struct TblRules {
+    /// Down: row by row, the line before each column and the one after the last.
+    down: Vec<Pen>
+    /// Across: over each row, column by column, and under the last.
+    over: Vec<Pen>
+}
+
+priv fn tbl_rank(k: PenKind) -> u32 {
+    match k {
+        .Double => 8
+        .Solid => 7
+        .Dashed => 6
+        .Dotted => 5
+        .Ridge => 4
+        .Outset => 3
+        .Groove => 2
+        .Inset => 1
+        _ => 0
+    }
+}
+
+/// Border `p` where line `i` is. A hidden one ends it; else the wider wins, then the kind, then who came first.
+priv fn tbl_meet(mut lines: Vec<Pen>, i: u64, p: Pen) {
+    let q = lines[i]
+    if (q.kind is .Hidden) || (p.kind is .None) { return }
+    if (p.kind is .Hidden) || p.w > q.w || (p.w == q.w && tbl_rank(p.kind) > tbl_rank(q.kind)) { lines[i] = p }
+}
+
+/// Borders `e` round the cells from row `r` and column `c` on.
+priv fn tbl_round(mut k: TblRules, g: Grid, r: u64, c: u64, rows: u64, cols: u64, e: Border, rtl: bool) {
+    let n = g.cols.to_u64()
+    for i in c..c + cols {
+        tbl_meet(mut k.over, r * n + i, e.top)
+        tbl_meet(mut k.over, (r + rows) * n + i, e.bottom)
+    }
+    for i in r..r + rows {
+        tbl_meet(mut k.down, i * (n + 1) + c, if rtl { e.right } else { e.left })
+        tbl_meet(mut k.down, i * (n + 1) + c + cols, if rtl { e.left } else { e.right })
+    }
+}
+
+/// The lines of table `b`, `None` when its borders are its cells' own or nobody draws any.
+priv fn tbl_rules(t: Tree, b: u64, g: Grid) -> Option<TblRules> {
+    let s = t.style_copy(b)
+    let rows = g.rows.to_u64()
+    let cols = g.cols.to_u64()
+    if !s.collapse || rows == 0 || cols == 0 || rows * cols > TBL_RULES { return .None }
+    let any = s.border != Border {}
+    let from = g.slots.at.to_u64()
+    let to = from + g.slots.n.to_u64()
+    let r = b + 1
+    while !any && r < t.boxes[b].end.to_u64() {
+        any = (t.boxes[r].kind is .Row) && t.style(r).border != Border {}
+        r = t.boxes[r].end.to_u64()
+    }
+    for i in from..to { if !any { any = t.style(t.slots[i].box.to_u64()).border != Border {} } }
+    if !any { return .None }
+    let k = TblRules { down: std.Vec.filled<Pen>(rows * (cols + 1), Pen {}), over: std.Vec.filled<Pen>((rows + 1) * cols, Pen {}) }
+    let shut = Pen { kind: .Hidden }
+    for i in from..to {
+        let q = t.slots[i]
+        let y = q.row.to_u64()
+        let x = q.col.to_u64()
+        // No line goes through a cell.
+        for j in y..y + q.rows.to_u64() { for m in x + 1..x + q.cols.to_u64() { k.down[j * (cols + 1) + m] = shut } }
+        for j in y + 1..y + q.rows.to_u64() { for m in x..x + q.cols.to_u64() { k.over[j * cols + m] = shut } }
+        tbl_round(mut k, g, y, x, q.rows.to_u64(), q.cols.to_u64(), t.style(q.box.to_u64()).border, s.rtl)
+    }
+    r = b + 1
+    let y: u64 = 0
+    while r < t.boxes[b].end.to_u64() {
+        if t.boxes[r].kind is .Row {
+            tbl_round(mut k, g, y, 0, 1, cols, t.style(r).border, s.rtl)
+            y += 1
+        }
+        r = t.boxes[r].end.to_u64()
+    }
+    tbl_round(mut k, g, 0, 0, rows, cols, s.border, s.rtl)
+    .Some(k)
+}
+
+/// Half of the widest line on each side of the cells from row `r` and column `c` on.
+priv fn tbl_halves(k: TblRules, g: Grid, r: u64, c: u64, rows: u64, cols: u64, rtl: bool) -> Quad {
+    let n = g.cols.to_u64()
+    let q = Quad {}
+    for i in c..c + cols {
+        q.top = greater(q.top, k.over[r * n + i].w)
+        q.bottom = greater(q.bottom, k.over[(r + rows) * n + i].w)
+    }
+    for i in r..r + rows {
+        q.left = greater(q.left, k.down[i * (n + 1) + c].w)
+        q.right = greater(q.right, k.down[i * (n + 1) + c + cols].w)
+    }
+    Quad { top: q.top / 2.0, bottom: q.bottom / 2.0, left: (if rtl { q.right } else { q.left }) / 2.0, right: (if rtl { q.left } else { q.right }) / 2.0 }
+}
+
+/// The borders cell `q` has: half of the lines round it, its own when `rules` is `None`.
+priv fn tbl_pens(rules: Option<TblRules>, g: Grid, q: Slot, rtl: bool) -> Option<Quad> {
+    let .Some(k) = rules else { return .None }
+    .Some(tbl_halves(k, g, q.row.to_u64(), q.col.to_u64(), q.rows.to_u64(), q.cols.to_u64(), rtl))
+}
+
+/// The border and padding of table `b` itself.
+priv fn tbl_inset(rules: Option<TblRules>, g: Grid, s: Style, base: f32, set: Option<Quad>) -> Quad {
+    let .Some(k) = rules else { return if s.collapse && g.cols == 0 { Quad {} } else { insets(s, base, set) } }
+    tbl_halves(k, g, 0, 0, g.rows.to_u64(), g.cols.to_u64(), s.rtl)
+}
+
+// ---- Columns ----
+
+/// What a cell asks of its columns: its least and most border box, the percentage it wants and whether it states
+/// a width. With `set` columns only what it states counts, and `max` of a percentage is what comes on top of it.
+priv fn tbl_cell(t: Tree, b: u64, set: bool, pens: Option<Quad>) -> Column {
+    let s = t.style_copy(b)
+    let across = insets(s, 0.0, pens).across()
+    let own = Column { pct: tbl_part(s.w), held: !s.w.is_auto() && !s.w.is_part() }
+    if own.pct > 0.0 && tbl_part(s.max_w) > 0.0 { own.pct = lesser(own.pct, s.max_w.pct) }
+    if set {
+        if own.held {
+            own.min = stated_width(s, 0.0, across)
+            own.max = own.min
+        } else if own.pct > 0.0 && !s.border_box { own.max = across }
+        return own
+    }
+    let k = t.bounds[b]
+    let least = if s.min_w.is_part() { 0.0 } else { held_width(Style { max_w: Len.auto(), ..s }, 0.0, across, 0.0) }
+    own.min = greater(k.min + across, if s.min_w.px > 0.0 { least } else { 0.0 })
+    own.max = if own.held { stated_width(s, 0.0, across) } else { k.max + across }
+    if !s.max_w.is_auto() && !s.max_w.is_part() {
+        // A maximum holds even against what does not fit in it.
+        let most = greater(least, held_width(Style { min_w: Len {}, ..s }, 0.0, across, MAX_PX))
+        own.min = lesser(own.min, most)
+        own.max = lesser(own.max, most)
+    }
+    own.max = greater(own.max, own.min)
+    own
+}
+
+/// Column `i` once cell `k` stands in it. A stated width counts for more than the longest line of the others.
+priv fn tbl_take(mut t: Tree, i: u64, k: Column) {
+    let c = t.columns[i]
+    let max = if c.held == k.held { greater(c.max, k.max) } else if k.held { greater(k.max, c.min) } else { greater(c.max, k.min) }
+    c.min = greater(c.min, k.min)
+    c.max = greater(max, c.min)
+    c.pct = greater(c.pct, k.pct)
+    c.held = c.held || k.held
+    t.columns[i] = c
+}
+
+/// The spacing between the columns `from..to`.
+priv fn tbl_between(t: Tree, from: u64, to: u64, gap: f32) -> f32 {
+    let n: f32 = 0.0
+    if gap > 0.0 { for i in from..to { if !t.columns[i].merged { n += 1.0 } } }
+    greater(0.0, n - 1.0) * gap
+}
+
+/// Shares what cell `k` asks for out between the columns `from..to` it stands in: its percentage to those that have
+/// none, by their most; its least and its most like the width of a table.
+priv fn tbl_spread(mut t: Tree, from: u64, to: u64, gap: f32, k: Column, mut out: Vec<f32>) {
+    let inner = tbl_between(t, from, to, gap)
+    let open: f32 = 0.0
+    let many: f32 = 0.0
+    let left = k.pct
+    for i in from..to {
+        let c = t.columns[i]
+        if c.merged { continue }
+        if c.pct > 0.0 { left -= c.pct } else {
+            open += c.max
+            many += 1.0
+        }
+    }
+    if left > TBL_TRACE && many > 0.0 {
+        for i in from..to {
+            let c = t.columns[i]
+            if !c.merged && c.pct == 0.0 { t.columns[i].pct = greater(TBL_TRACE, left * (if open > 0.0 { c.max / open } else { 1.0 / many })) }
+        }
+    }
+    tbl_share(t, from, to, greater(0.0, k.min - inner), true, mut out)
+    for i in from..to { t.columns[i].min = greater(t.columns[i].min, out[i - from]) }
+    tbl_share(t, from, to, greater(0.0, k.max - inner), k.held, mut out)
+    for i in from..to { t.columns[i].max = greater(greater(t.columns[i].min, t.columns[i].max), out[i - from]) }
+}
+
+/// The same for a table whose columns are set: evenly, to those no `<col>` spoke of.
+priv fn tbl_spread_set(mut t: Tree, from: u64, to: u64, gap: f32, k: Column) {
+    let n = greater(1.0, (to - from).to_f32())
+    let each = greater(0.0, k.max - tbl_between(t, from, to, gap)) / n
+    for i in from..to {
+        let c = t.columns[i]
+        if !c.w.is_auto() { continue }
+        if k.held { t.columns[i] = Column { min: each, max: each, held: true, ..c } }
+        else if k.pct > 0.0 { t.columns[i].pct = k.pct / n }
+    }
+}
+
+/// The least and the most the columns of a table want together, without spacing. `parts` says whether percentages
+/// count: a column at 20% makes the table five times as wide as it.
+priv fn tbl_want(t: Tree, g: Grid, parts: bool) -> (f32, f32) {
+    let min: f32 = 0.0
+    let max: f32 = 0.0
+    let part: f32 = 0.0
+    let plain: f32 = 0.0
+    let left: f32 = 100.0
+    for k in g.columns.at.to_u64()..(g.columns.at + g.columns.n).to_u64() {
+        let c = t.columns[k]
+        min += c.min
+        max += c.max
+        left -= c.pct
+        if c.pct > TBL_TRACE { part = greater(part, c.max * 100.0 / c.pct) } else { plain += c.max }
+    }
+    if parts && left < 100.0 {
+        max = greater(max, part)
+        if plain > 0.0 { max = if left > 0.001 { greater(max, plain * 100.0 / left) } else { MAX_PX } }
+    }
+    (min, lesser(MAX_PX, greater(min, max)))
+}
+
+/// Works out `Column.min`, `max`, `pct` and `held` for table `b`, and its `Tree.bounds`: its columns with the
+/// spacing round them, or the pixel width it states when that is more.
+pub fn bound_table(mut t: Tree, b: u64) {
+    let g = t.grids[t.boxes[b].num.to_u64()]
+    let s = t.style_copy(b)
+    let set = tbl_set(s)
+    let rules = tbl_rules(t, b, g)
+    // An empty table asks for its spacing all the same, though it takes none.
+    let gap = if s.collapse { 0.0 } else { s.spacing_x }
+    let at = g.columns.at.to_u64()
+    let to = at + g.cols.to_u64()
+    for k in at..to {
+        let w = t.columns[k].w
+        let px = if w.is_auto() || w.is_part() { 0.0 } else { greater(0.0, w.px) }
+        t.columns[k] = Column { w, min: if set { px } else { 0.0 }, max: px, pct: tbl_part(w), held: !w.is_auto() && !w.is_part(), merged: t.columns[k].merged }
+    }
+    // Cells in one column, then those in two, and so on, each time from the left.
+    let wide: Vec<u64> = []
+    for i in g.slots.at.to_u64()..(g.slots.at + g.slots.n).to_u64() {
+        let q = t.slots[i]
+        if set && q.row > 0 { break }
+        if q.span != 1 {
+            wide.push((q.span.to_u64() << 40) | (q.col.to_u64() << 32) | i)
+            continue
+        }
+        let k = tbl_cell(t, q.box.to_u64(), set, tbl_pens(rules, g, q, s.rtl))
+        let c = at + q.col.to_u64()
+        let o = t.columns[c]
+        if !set { tbl_take(mut t, c, k) }
+        else if !o.held && !(o.pct > 0.0 && k.held) { t.columns[c] = if o.pct > 0.0 && o.pct >= k.pct { o } else { Column { min: k.min, max: k.max, pct: k.pct, held: k.held, ..o } } }
+    }
+    wide.sort_u64()
+    let out: Vec<f32> = []
+    for key in wide {
+        let q = t.slots[key & 0xffffffff]
+        let k = tbl_cell(t, q.box.to_u64(), set, tbl_pens(rules, g, q, s.rtl))
+        let c = at + q.col.to_u64()
+        if set { tbl_spread_set(mut t, c, c + q.cols.to_u64(), gap, k) } else { tbl_spread(mut t, c, c + q.cols.to_u64(), gap, k, mut out) }
+    }
+    // Percentages past 100 are cut from the left, or all in proportion when the columns are set.
+    let left: f32 = 100.0
+    for k in at..to {
+        let c = t.columns[k]
+        if c.pct > greater(0.0, left) && !set { t.columns[k].pct = greater(TBL_TRACE, left) }
+        left -= t.columns[k].pct
+    }
+    if set && left < 0.0 { for k in at..to { t.columns[k].pct = t.columns[k].pct * 100.0 / (100.0 - left) } }
+    let (min, max) = tbl_want(t, g, !tbl_inner(t, b))
+    let extra = tbl_between(t, at, to, gap) + 2.0 * gap
+    let across = tbl_inset(rules, g, s, 0.0, .None).across()
+    let lo = min + extra
+    let hi = max + extra
+    if !s.w.is_auto() && !s.w.is_part() {
+        lo = greater(lo, held_width(Style { max_w: if s.max_w.is_part() { Len.auto() } else { s.max_w }, ..s }, 0.0, across, stated_width(s, 0.0, across)) - across)
+        hi = lo
+    } else if set { hi = MAX_PX }
+    // The box around it adds the border the style names; with collapsed borders that is not the one it has.
+    let fix = across - insets(s, 0.0, .None).across()
+    t.bounds[b] = Bounds { min: greater(0.0, lo + fix), max: greater(0.0, hi + fix) }
+}
+
+/// Whether what table `b` asks for settles the width of a cell or a flex item around it. Percentages of its
+/// columns do not count then: they would be of a width that is itself being worked out.
+priv fn tbl_inner(t: Tree, b: u64) -> bool {
+    let k = t.boxes[b].parent
+    while k != NONE {
+        let x = t.boxes[k.to_u64()]
+        if x.kind is .Row | .Flex { return true }
+        k = x.parent
+    }
+    false
+}
+
+/// Shares `w0`, or the least they need when that is more, out between the columns `from..to` of a table with
+/// automatic layout. What is left when all have their most goes to those that state nothing, else to stated widths
+/// if `grows`, else to percentages.
+priv fn tbl_share(t: Tree, from: u64, to: u64, w0: f32, grows: bool, mut out: Vec<f32>) {
+    out.clear()
+    // Four guesses, each at least as wide as the one before it.
+    let sums: [f32; 4] = [0.0; 4]
+    for k in from..to { for step in 0..4u64 { sums[step] = sums[step] + tbl_guess(t.columns[k], step, w0) } }
+    let w = greater(w0, sums[0])
+    let step: u64 = 0
+    while step < 4 && sums[step] < w { step += 1 }
+    if step < 4 {
+        let before = if step == 0 { 0 } else { step - 1 }
+        let span = sums[step] - sums[before]
+        let part = if span > 0.0 { (w - sums[before]) / span } else { 0.0 }
+        for k in from..to {
+            let a = tbl_guess(t.columns[k], before, w)
+            // Exactly what was asked: no rounding on the way, a line may fit to the hair.
+            out.push(if part == 1.0 { tbl_guess(t.columns[k], step, w) } else { a + (tbl_guess(t.columns[k], step, w) - a) * part })
+        }
+        return
+    }
+    let many: [f32; 3] = [0.0; 3]
+    let total: [f32; 3] = [0.0; 3]
+    for k in from..to {
+        let c = t.columns[k]
+        if c.merged { continue }
+        let i = tbl_class(c)
+        many[i] = many[i] + 1.0
+        total[i] = total[i] + if i == 2 { c.pct } else { c.max }
+    }
+    let kind: u64 = if many[0] > 0.0 { 0 } else if many[1] > 0.0 && grows { 1 } else { 2 }
+    for k in from..to {
+        let c = t.columns[k]
+        let own = tbl_guess(c, 3, w)
+        if !c.merged && tbl_class(c) == kind {
+            own += (w - sums[3]) * (if total[kind] > 0.0 { (if kind == 2 { c.pct } else { c.max }) / total[kind] } else { 1.0 / many[kind] })
+        }
+        out.push(own)
+    }
+}
+
+priv fn tbl_guess(c: Column, step: u64, w: f32) -> f32 {
+    if step == 0 || c.merged { return c.min }
+    if c.pct > 0.0 { return greater(c.min, if c.pct > TBL_TRACE { c.pct * w / 100.0 } else { 0.0 }) }
+    if step == 1 || (step == 2 && !c.held) { return c.min }
+    c.max
+}
+
+/// 0: states nothing, 1: a width, 2: a percentage.
+priv fn tbl_class(c: Column) -> u64 { if c.pct > 0.0 { 2 } else if c.held { 1 } else { 0 } }
+
+/// Shares `w` out between the columns of a table that are set: stated widths first, then percentages in what they
+/// leave, then the rest evenly. With nothing of the later kinds the earlier ones grow.
+priv fn tbl_fixed(t: Tree, g: Grid, w: f32, mut out: Vec<f32>) {
+    let from = g.columns.at.to_u64()
+    let to = from + g.columns.n.to_u64()
+    let stated: f32 = 0.0
+    let parts: f32 = 0.0
+    let open: f32 = 0.0
+    for k in from..to {
+        let c = t.columns[k]
+        if c.pct > 0.0 { parts += c.pct * w / 100.0 + c.max } else if c.held { stated += c.max } else { open += 1.0 }
+    }
+    let room = greater(0.0, w - parts)
+    let grown = if stated > w || (stated < room && open == 0.0 && stated > 0.0) { room / stated } else { 1.0 }
+    let left = greater(0.0, w - stated * grown)
+    let part = if parts > left || (open == 0.0 && stated == 0.0 && parts > 0.0) { left / parts } else { 1.0 }
+    left = greater(0.0, left - parts * part)
+    // Columns with a width of nothing share only when there are no others.
+    let none = open == 0.0 && stated == 0.0 && parts == 0.0
+    for k in from..to {
+        let c = t.columns[k]
+        out.push(if c.pct > 0.0 { (c.pct * w / 100.0 + c.max) * part } else if none { w / (to - from).to_f32() } else if c.held { c.max * grown } else { left / open })
+    }
+}
+
+// ---- Rows ----
+
+/// One row while heights are worked out.
+@derive(Copy)
+priv struct TblRow {
+    box: u32
+    h: f32 = 0.0
+    /// The hundredths of the table's height it or a cell in it asks for.
+    pct: f32 = 0.0
+    /// It or a cell in it states a height.
+    held: bool = false
+    /// A cell that starts in it goes on into the next row.
+    opens: bool = false
+    /// Its baseline: how far under its top the first lines of the cells that stand on it are, below 0 with none, and
+    /// how much such a cell has under that.
+    base: f32 = -1.0
+    under: f32 = -1000000.0
+    /// The least border and padding under a cell, for a row no cell gives a baseline.
+    foot: f32 = MAX_PX
+}
+
+/// Makes the rows `from..to` `want` tall together, spacing not counted. `spans` says it is for a cell that goes
+/// over them, not for the table. `base` is what percentages are of, below 0 when that is not known.
+///
+/// Rows in percent grow to what they ask. Then rows another tall cell starts in, for a cell; then rows that state
+/// nothing, by their height; then empty ones; then all.
+priv fn tbl_grow(mut rows: Vec<TblRow>, from: u64, to: u64, want: f32, spans: bool, base: f32) {
+    let more = want
+    let lack: f32 = 0.0
+    for i in from..to {
+        more -= rows[i].h
+        if base >= 0.0 && rows[i].pct > 0.0 { lack += greater(0.0, rows[i].pct * base / 100.0 - rows[i].h) }
+    }
+    if !(more > 0.0) { return }
+    if lack > 0.0 {
+        let k = lesser(1.0, more / lack)
+        for i in from..to { if rows[i].pct > 0.0 { rows[i].h = rows[i].h + greater(0.0, rows[i].pct * base / 100.0 - rows[i].h) * k } }
+        more -= lack * k
+        if !(more > 0.0) { return }
+    }
+    let have: f32 = 0.0
+    let loose: f32 = 0.0
+    // Rows a tall cell starts in, empty rows, and empty rows that state nothing.
+    let opens: f32 = 0.0
+    let empty: u64 = 0
+    let bare: f32 = 0.0
+    for i in from..to {
+        let r = rows[i]
+        have += r.h
+        if spans && r.opens && i > from { opens += 1.0 }
+        if r.h == 0.0 {
+            empty += 1
+            if !tbl_firm(r, base) { bare += 1.0 }
+        } else if !tbl_firm(r, base) { loose += r.h }
+    }
+    if opens > 0.0 {
+        for i in from + 1..to { if rows[i].opens { rows[i].h = rows[i].h + more / opens } }
+    } else if loose > 0.0 {
+        for i in from..to { if !tbl_firm(rows[i], base) { rows[i].h = rows[i].h * (1.0 + more / loose) } }
+    } else if spans && empty == to - from {
+        rows[to - 1].h = more
+    } else if !spans && empty > 0 {
+        for i in from..to { if rows[i].h == 0.0 && (bare == 0.0 || !tbl_firm(rows[i], base)) { rows[i].h = more / (if bare > 0.0 { bare } else { empty.to_f32() }) } }
+    } else { for i in from..to { rows[i].h = rows[i].h * (1.0 + more / have) } }
+}
+
+/// Whether a row holds to the height it states: a percentage does once it is known of what.
+priv fn tbl_firm(r: TblRow, base: f32) -> bool { r.held && (r.pct == 0.0 || base >= 0.0) }
+
+/// Lays out table `b` in `room`: its width, its columns, its rows, and every cell in them. Sets its size
+/// and insets like `lay`, which hands tables here.
+pub fn lay_table(mut l: Layout, t: Tree, b: u64, room: Room) {
+    let s = t.style_copy(b)
+    let g = t.grids[t.boxes[b].num.to_u64()]
+    let rules = tbl_rules(t, b, g)
+    let (gap_x, gap_y) = tbl_spacing(s, g)
+    let inset = tbl_inset(rules, g, s, room.w, room.pens)
+    let across = inset.across()
+    let first = g.columns.at.to_u64()
+    let cols = g.cols.to_u64()
+    let gaps = tbl_between(t, first, first + cols, gap_x) + 2.0 * gap_x
+    let (min, max) = tbl_want(t, g, true)
+    let w = room.set_w
+    if w < 0.0 {
+        w = stated_width(s, room.w, across)
+        if w < 0.0 { w = lesser(greater(min + gaps + across, room.w - margins(s, room.w).across()), max + gaps + across) }
+        w = held_width(s, room.w, across, w)
+    }
+    // Whatever is asked of it, a table is never narrower than its columns.
+    w = greater(w, min + gaps + across)
+    let share = greater(0.0, w - across - gaps)
+    let widths: Vec<f32> = []
+    if tbl_set(s) { tbl_fixed(t, g, share, mut widths) } else { tbl_share(t, first, first + cols, share, true, mut widths) }
+    l.geo[b].w = w
+    l.geo[b].inset = inset
+    // Where each column starts and ends, from the side the first one is on.
+    let left: Vec<f32> = []
+    let right: Vec<f32> = []
+    let x = if s.rtl { inset.right } else { inset.left }
+    for i in 0..cols {
+        if !t.columns[first + i].merged { x += gap_x }
+        left.push(x)
+        x += widths[i]
+        right.push(x)
+    }
+    // Captions, then the heights of the rows: what a cell of one row needs, then what spans still lack.
+    let y = inset.top
+    let c = b + 1
+    let rows: Vec<TblRow> = []
+    while c < t.boxes[b].end.to_u64() {
+        if t.boxes[c].kind is .Row {
+            let h = t.style(c).h
+            rows.push(TblRow { box: c.to_u32(), h: if h.is_part() { 0.0 } else { greater(0.0, h.px) }, pct: tbl_part(h), held: !h.is_auto() })
+        } else {
+            lay(mut l, t, c, Room { w: w, set_w: w })
+            l.geo[c].x = 0.0
+            l.geo[c].y = y
+            y += l.geo[c].h
+        }
+        c = t.boxes[c].end.to_u64()
+    }
+    let from = g.slots.at.to_u64()
+    let to = from + g.slots.n.to_u64()
+    let tall: Vec<u64> = []
+    for i in from..to {
+        let q = t.slots[i]
+        let e = q.box.to_u64()
+        lay(mut l, t, e, Room { w: share, set_w: right[(q.col + q.cols).to_u64() - 1] - left[q.col.to_u64()], pens: tbl_pens(rules, g, q, s.rtl) })
+        let h = t.style(e).h
+        let r = rows[q.row.to_u64()]
+        let o = l.geo[e]
+        if (tbl_stands(t, e)) && o.first >= 0.0 {
+            r.base = greater(r.base, o.first)
+            r.under = if q.rows == 1 { greater(r.under, o.h - o.first) } else if r.under <= -MAX_PX { 0.0 } else { r.under }
+        }
+        r.foot = lesser(r.foot, o.inset.bottom)
+        if q.rows == 1 {
+            r.h = greater(r.h, tbl_tall(l, t, e))
+            r.pct = greater(r.pct, tbl_part(h))
+            r.held = r.held || !h.is_auto()
+        } else {
+            r.opens = true
+            // Those that end first come first, and of those that end together the one further in.
+            tall.push(((q.row + q.rows).to_u64() << 44) | ((MAX_NODES - q.row.to_u64()) << 24) | (i - from))
+        }
+        rows[q.row.to_u64()] = r
+    }
+    let parts: f32 = 100.0
+    for j in 0..rows.len() {
+        let r = rows[j]
+        rows[j].h = greater(r.h, r.base + r.under)
+        if r.pct > greater(0.0, parts) { rows[j].pct = greater(TBL_TRACE, parts) }
+        parts -= rows[j].pct
+    }
+    tall.sort_u64()
+    let gone: u64 = 0
+    for key in tall {
+        let q = t.slots[from + (key & 0xffffff)]
+        let r = q.row.to_u64()
+        gone += q.rows.to_u64()
+        if gone > TBL_SPANS { break }
+        tbl_grow(mut rows, r, r + q.rows.to_u64(), tbl_tall(l, t, q.box.to_u64()) - (q.rows - 1).to_f32() * gap_y, true, -1.0)
+    }
+    let shell = inset.down() + (y - inset.top) + 2.0 * gap_y
+    let down = shell + greater(0.0, rows.len().to_f32() - 1.0) * gap_y
+    let want = held_height(Style { max_h: Len.auto(), ..s }, room.h, inset.down(), stated_height(s, room.h, inset.down()))
+    tbl_grow(mut rows, 0, rows.len(), greater(want, room.set_h) - down, false, greater(0.0, greater(want, room.set_h) - shell))
+    // Rows from top to bottom, then each cell over the rows it takes.
+    let tops: Vec<f32> = []
+    y += gap_y
+    for r in rows {
+        let e = r.box.to_u64()
+        tops.push(y)
+        l.geo[e].x = inset.left + gap_x
+        l.geo[e].y = y
+        l.geo[e].w = greater(0.0, w - across - 2.0 * gap_x)
+        l.geo[e].h = r.h
+        y += r.h + gap_y
+    }
+    tops.push(y - gap_y)
+    for i in from..to {
+        let q = t.slots[i]
+        let e = q.box.to_u64()
+        let r = q.row.to_u64()
+        let last = r + q.rows.to_u64() - 1
+        let h = tops[last] + rows[last].h - tops[r]
+        if (tbl_states(t.style(e)) || (!s.h.is_auto() && h > l.geo[e].h)) && tbl_waits(t, e) { tbl_again(mut l, t, e, h) }
+        let o = l.geo[e]
+        let extra = greater(0.0, h - o.h)
+        l.geo[e].x = (if s.rtl { w - left[q.col.to_u64()] - o.w } else { left[q.col.to_u64()] }) - inset.left - gap_x
+        l.geo[e].y = 0.0
+        l.geo[e].h = h
+        l.geo[e].drop = match t.style(e).valign {
+            .Middle => extra / 2.0
+            .Bottom => extra
+            .Top => 0.0
+            _ => if o.first >= 0.0 { greater(0.0, rows[r].base - o.first) } else { 0.0 }
+        }
+        if o.last >= 0.0 { l.geo[b].last = tops[r] + o.last + l.geo[e].drop }
+    }
+    // The table stands on its first row: on the line its cells share, or with none on the end of the lowest content.
+    if rows.len() > 0 { l.geo[b].first = tops[0] + if rows[0].base >= 0.0 { rows[0].base } else { greater(0.0, rows[0].h - rows[0].foot) } }
+    l.geo[b].h = lesser(MAX_PX, greater(greater(y + inset.bottom, want), room.set_h))
+    if rules is .Some(k) {
+        left.push(x)
+        if s.rtl { for i in 0..left.len() { left[i] = w - left[i] } }
+        tbl_lines(mut l, b, k, g, left, tops)
+    }
+}
+
+/// How many cells inside one another are laid out a second time: work doubles with each.
+priv const TBL_AGAIN: u32 = 5
+
+/// Whether a style has a height in pixels.
+priv fn tbl_states(s: Style) -> bool { !s.h.is_auto() && !s.h.is_part() }
+
+/// Whether something in cell `e` takes its height from the cell's. That is only known once all rows are, and only
+/// when the cell states its height in pixels or the table states any.
+priv fn tbl_waits(t: Tree, e: u64) -> bool {
+    let c = e + 1
+    let any = false
+    while !any && c < t.boxes[e].end.to_u64() {
+        let x = t.boxes[c]
+        let s = t.style(c)
+        any = !(x.kind is .Text) && (s.h.is_part() || s.min_h.is_part() || s.max_h.is_part())
+        // Only what stands in the cell itself: inline and made-up boxes are not in between.
+        c = if (x.kind is .Inline) || (x.node == NONE && !(x.kind is .Table)) { c + 1 } else { x.end.to_u64() }
+    }
+    if !any { return false }
+    // The cells around this one that may be laid out twice themselves.
+    let deep: u32 = 0
+    let k = t.boxes[t.boxes[e].parent.to_u64()].parent
+    while k != NONE && deep < TBL_AGAIN {
+        let up = t.boxes[k.to_u64()].parent
+        if is_cell(t, k.to_u64()) {
+            if tbl_states(t.style(k.to_u64())) || !t.style(t.boxes[up.to_u64()].parent.to_u64()).h.is_auto() { deep += 1 }
+        }
+        k = up
+    }
+    deep < TBL_AGAIN
+}
+
+/// Lays out what is in cell `e` again, now that the cell is `h` tall.
+priv fn tbl_again(mut l: Layout, t: Tree, e: u64, h: f32) {
+    let inset = l.geo[e].inset
+    for b in e..t.boxes[e].end.to_u64() {
+        l.geo[b].first = -1.0
+        l.geo[b].last = -1.0
+    }
+    let was = l.floats.enter()
+    let own = lay_content(mut l, t, e, Room { w: greater(0.0, l.geo[e].w - inset.across()), h: greater(0.0, h - inset.down()), x: inset.left, y: inset.top })
+    l.geo[e].h = greater(l.floats.bottom(own + inset.top), own + inset.top) + inset.bottom
+    l.floats.leave(was)
+}
+
+/// Whether cell `b` stands on its row's baseline: every `vertical-align` but three means that on a cell.
+priv fn tbl_stands(t: Tree, b: u64) -> bool { !(t.style(b).valign is .Top | .Middle | .Bottom) }
+
+/// How tall a cell that is laid out wants its rows: its content, or the pixel height it states when that is
+/// more. Maximum and minimum heights mean nothing on a cell.
+priv fn tbl_tall(l: Layout, t: Tree, b: u64) -> f32 { greater(l.geo[b].h, stated_height(t.style(b), -1.0, l.geo[b].inset.down())) }
+
+/// Whether box `b` does not draw its own border: rows never do, and where borders are collapsed the table and its
+/// cells have them drawn together (`Layout.rulings`).
+pub fn shares_border(t: Tree, b: u64) -> bool {
+    let x = t.boxes[b]
+    if x.kind is .Row { return true }
+    let k = if x.kind is .Table { b } else if is_cell(t, b) { t.boxes[x.parent.to_u64()].parent.to_u64() } else { return false }
+    t.style(k).collapse
+}
+
+/// The lines of table `b` as rectangles: `xs` and `ys` are where they run. Where lines cross, the wider goes
+/// through and the other stops at its side; of two alike it is the one across. A line of one kind is one rectangle.
+priv fn tbl_lines(mut l: Layout, b: u64, k: TblRules, g: Grid, xs: Vec<f32>, ys: Vec<f32>) {
+    let rows = g.rows.to_u64()
+    let cols = g.cols.to_u64()
+    let from = l.rulings.len().to_u32()
+    for r in 0..rows + 1 {
+        let c: u64 = 0
+        while c < cols {
+            let p = k.over[r * cols + c]
+            let a = c
+            c += 1
+            if p.w <= 0.0 { continue }
+            while c < cols && k.over[r * cols + c] == p && p.w >= tbl_down(k, g, r, c) { c += 1 }
+            let i = tbl_down(k, g, r, a) / 2.0
+            let j = tbl_down(k, g, r, c) / 2.0
+            let x = lesser(xs[a], xs[c]) - if tbl_over(k, g, r, a) >= i * 2.0 { i } else { -i }
+            let e = greater(xs[a], xs[c]) + if tbl_over(k, g, r, c) >= j * 2.0 { j } else { -j }
+            tbl_line(mut l, b, p, Rect { x, y: ys[r] - p.w / 2.0, w: e - x, h: p.w })
+        }
+    }
+    for c in 0..cols + 1 {
+        let r: u64 = 0
+        while r < rows {
+            let p = k.down[r * (cols + 1) + c]
+            let a = r
+            r += 1
+            if p.w <= 0.0 { continue }
+            while r < rows && k.down[r * (cols + 1) + c] == p && p.w > tbl_over(k, g, r, c) { r += 1 }
+            let i = tbl_over(k, g, a, c) / 2.0
+            let j = tbl_over(k, g, r, c) / 2.0
+            let y = ys[a] - if tbl_down(k, g, a, c) > i * 2.0 { i } else { -i }
+            let e = ys[r] + if tbl_down(k, g, r, c) > j * 2.0 { j } else { -j }
+            tbl_line(mut l, b, p, Rect { x: xs[c] - p.w / 2.0, y, w: p.w, h: e - y })
+        }
+    }
+    l.geo[b].made = Slice { at: from, n: l.rulings.len().to_u32() - from }
+}
+
+priv fn tbl_line(mut l: Layout, b: u64, p: Pen, at: Rect) {
+    // Between cells nothing is sunk or raised.
+    let kind = if p.kind is .Inset { PenKind.Ridge } else if p.kind is .Outset { PenKind.Groove } else { p.kind }
+    if alpha(p.ink) > 0 && at.w > 0.0 && at.h > 0.0 { l.rulings.push(Ruling { box: b.to_u32(), at, ink: p.ink, kind }) }
+}
+
+/// The widest line up or down from where row line `r` meets column line `c`, and the widest to its sides.
+priv fn tbl_down(k: TblRules, g: Grid, r: u64, c: u64) -> f32 {
+    let n = g.cols.to_u64() + 1
+    greater(if r > 0 { k.down[(r - 1) * n + c].w } else { 0.0 }, if r < g.rows.to_u64() { k.down[r * n + c].w } else { 0.0 })
+}
+
+priv fn tbl_over(k: TblRules, g: Grid, r: u64, c: u64) -> f32 {
+    let n = g.cols.to_u64()
+    greater(if c > 0 { k.over[r * n + c - 1].w } else { 0.0 }, if c < n { k.over[r * n + c].w } else { 0.0 })
+}

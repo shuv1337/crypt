@@ -1,0 +1,719 @@
+/// Fitting: nothing in the reader scrolls sideways, so whatever in a message is wider than its room is made to go into
+/// it, and nothing else is touched. A wide table in quoted history leaves the letter above it alone.
+///
+/// There are two ways, smaller type and narrower boxes, and most mail that is much too wide wants a bit of both. So a part
+/// is tried at a few type sizes from its own down, its pixel widths, sides and pictures narrowed in proportion by what
+/// the type leaves over, and the try that reads best is kept (`fit_cost`); a part a little too wide is mostly best as it
+/// was designed, a little smaller. In proportion, because that is what keeps a design: columns stay beside each other,
+/// and a margin made by a narrow table in a wide one stays a margin.
+///
+/// All of it is arithmetic on a copy of the tree: no font is asked, and the tree it started from is there for the next
+/// width.
+namespace page
+
+/// What is this near to fitting is best a little smaller: 14 px type is then 12.
+pub const FIT_NEAR: f32 = 0.85
+/// What it costs that a design is not kept as it was (`fit_cost`), and that a letter is not.
+priv const FIT_KEPT: f32 = 1.0
+priv const FIT_PLAIN: f32 = 0.1
+/// Every try sets type this much smaller than the one before.
+priv const FIT_STEP: f32 = 0.92
+/// The least type is set to where there is another way, and the least at all.
+priv const FIT_LEAST: f32 = 0.6
+priv const FIT_LAST: f32 = 0.3
+/// A picture no wider than this is a mark beside a word, and only as much smaller as the word is.
+priv const FIT_MARK: f32 = 64.0
+/// Padding is not narrowed under this.
+priv const FIT_PAD: f32 = 8.0
+/// The least room there is a point in fitting anything into: under it the sides of the boxes round it are what is too
+/// wide, and the message gets smaller as a whole.
+priv const FIT_ROOM: f32 = 16.0
+/// The widest margin a part keeps in a frame that something else in it made wider than the part is.
+priv const FIT_SIDE: f32 = 24.0
+/// A word wider than this may be cut to make its column narrower: an address or a code, not a word people read.
+priv const FIT_WORD: f32 = 160.0
+/// Boxes laid out for one part, all tries together: a page built to be slow gets fewer tries.
+priv const FIT_WORK: u64 = 200000
+/// How many parts further on one is looked for that belongs with one.
+priv const FIT_NEXT: u64 = 256
+
+@derive(Copy, Eq)
+priv enum FitWay {
+    /// Smaller as a whole: it says nothing, or says it by where its lines end.
+    Whole
+    /// Type of its own size. Its lines may end where they were not to, and what is in it keeps to its room.
+    Loose
+    /// What reads best of a few tries.
+    Try
+    /// It fits once the parts in it do, which are fitted with it.
+    Frame
+}
+
+/// A box that is wider than its room, both counted with its margins.
+@derive(Copy)
+priv struct FitPart {
+    box: u32
+    room: f32
+    need: f32
+    way: FitWay
+    /// Only its lines are too wide, not the box.
+    lines: bool = false
+    /// It stands in the last frame before it.
+    inner: bool = false
+}
+
+/// A style as a part wears it, made of style `from` of the message.
+@derive(Copy)
+priv struct FitSlot {
+    from: u32
+    part: u32
+    /// The picture or table it is alone for, `NONE` for a style several boxes wear.
+    box: u32
+    /// What does not fit there is cut off as designed (`fit_held`): its lines stay as they are.
+    held: bool
+}
+
+/// Parts that are fitted together. Their styles, new pieces and backdrops in the copy are those from these places on.
+priv struct FitJob {
+    parts: Vec<FitPart>
+    /// What it costs to narrow them: `FIT_KEPT` or `FIT_PLAIN`.
+    kept: f32
+    slots: Vec<FitSlot> = []
+    styles: u64 = 0
+    pieces: u64 = 0
+    backs: u64 = 0
+}
+
+/// How parts are set: their type `k` times as large and, when `tight`, their widths narrowed besides and wishes that
+/// give way (`Style.tight`). When `loose`, lines may end where they were not to, and long words anywhere.
+@derive(Copy)
+priv struct FitTry { k: f32, tight: bool = false, loose: bool = false }
+
+/// Where the boxes from one on start, and how far to the right anything in each reaches, from the left edge of the first.
+priv struct FitMap { x: Vec<f32>, far: Vec<f32>, from: u64 }
+
+// ---- What is too wide ----
+
+/// Whether a box ends its text where its room ends, as designed: a title of one line, a text of a few.
+priv fn fit_held(s: Style) -> bool { s.clip && (s.dots || (s.h.kind is .Px) || (s.max_h.kind is .Px)) }
+
+/// The same for whatever stands in a box `w` wide. One that is only as wide as the pane lets it be was not to cut
+/// anything off.
+priv fn fit_cuts(s: Style, w: f32) -> bool { fit_held(s) || (s.clip && ((s.w.kind is .Px) || ((s.max_w.kind is .Px) && w + 1.0 >= s.max_w.px))) }
+
+/// Whether a box is laid out by the lines around it, and has no place of its own.
+priv fn fit_inline(t: Tree, b: u64) -> bool { t.boxes[b].kind is .Inline | .Text | .Break }
+
+priv fn fit_map(t: Tree, l: Layout, u: u64) -> FitMap {
+    let end = t.boxes[u].end.to_u64()
+    let x: Vec<f32> = std.Vec.filled<f32>(end - u, 0.0)
+    let far: Vec<f32> = std.Vec.filled<f32>(end - u, 0.0)
+    for b in u + 1..end { x[b - u] = x[t.boxes[b].parent.to_u64() - u] + l.geo[b].x }
+    let b = end
+    while b > u {
+        b -= 1
+        let i = b - u
+        if !fit_inline(t, b) {
+            let g = l.geo[b]
+            if t.boxes[b].kind is .Lines { far[i] = greater(far[i], x[i] + fit_line(l, g)) }
+            if fit_cuts(t.style(b), g.w) { far[i] = lesser(far[i], x[i] + g.w) }
+            // Also what has no height: a table may be held wide by one that is empty.
+            far[i] = greater(far[i], x[i] + g.w)
+        }
+        if b > u {
+            let up = t.boxes[b].parent.to_u64() - u
+            far[up] = greater(far[up], far[i])
+        }
+    }
+    FitMap { x: move x, far: move far, from: u }
+}
+
+/// How far the text of the lines in `g` reaches from its box's left edge.
+priv fn fit_line(l: Layout, g: Geo) -> f32 {
+    let out: f32 = 0.0
+    for k in g.made.at..g.made.at + g.made.n {
+        let q = l.lines[k.to_u64()].runs
+        for r in q.at..q.at + q.n { out = greater(out, l.runs[r.to_u64()].x + l.runs[r.to_u64()].w) }
+    }
+    out
+}
+
+priv fn fit_across(t: Tree, b: u64, room: f32) -> f32 { margins(t.style(b), room).across() }
+
+priv fn fit_said(t: Tree, b: u64) -> u64 { (t.boxes[b].stop - t.boxes[b].at).to_u64() }
+
+/// Whether table `b` has one column: it is a frame round what stands in it.
+priv fn fit_single(t: Tree, b: u64) -> bool {
+    let g = t.grids[t.boxes[b].num.to_u64()]
+    let n: u64 = 0
+    for k in g.columns.at..g.columns.at + g.columns.n { if !t.columns[k.to_u64()].merged { n += 1 } }
+    n == 1
+}
+
+/// Finds what reaches past `edge` in box `b`, which will be `over` narrower than `l` has it.
+priv fn fit_seek(t: Tree, mut l: Layout, m: FitMap, b: u64, over: f32, edge: f32, mut out: Vec<FitPart>) {
+    let g = l.geo[b]
+    let s = t.style(b)
+    if fit_cuts(s, g.w) { return }
+    let room = g.w - g.inset.across() - over
+    if room < FIT_ROOM { return }
+    let left = m.x[b - m.from]
+    let most = if over > 0.0 { lesser(edge, left + g.inset.left + room) } else if s.clip { lesser(edge, left + g.w) } else { edge }
+    let end = t.boxes[b].end.to_u64()
+    let kind = t.boxes[b].kind
+    let before = out.len()
+    let c = b + 1
+    while c < end {
+        if (kind is .Table) && (t.boxes[c].kind is .Row) || fit_inline(t, c) {
+            c += 1
+            continue
+        }
+        if m.far[c - m.from] > most + 1.0 { if kind is .Table | .Flex { fit_seek(t, mut l, m, c, over, edge, mut out) } else { fit_look(t, mut l, m, c, room, over, most, mut out) } }
+        c = t.boxes[c].end.to_u64()
+    }
+    // What stands in the lines goes first: they are looked at again once that fits.
+    if !(kind is .Lines) || out.len() > before { return }
+    if over > 0.0 { fit_lay(mut l, t, b, Room { w: room, set_w: g.w - over }) }
+    let wide = fit_line(l, l.geo[b]) - g.inset.left
+    c = b + 1
+    while c < end {
+        if (t.boxes[c].stand is .Inline) && !fit_inline(t, c) { wide = greater(wide, l.geo[c].x - g.inset.left + l.geo[c].w) }
+        c = if fit_inline(t, c) { c + 1 } else { t.boxes[c].end.to_u64() }
+    }
+    if wide <= room + 1.0 { return }
+    let side = fit_across(t, b, room)
+    let own = g.w - over + side
+    let need = wide + g.inset.across() + side
+    // Lines that are kept as they were written say something by where they end.
+    let near = (s.space is .Pre) && own / need >= FIT_NEAR
+    out.push(FitPart { box: b.to_u32(), room: own, need, way: if near { .Whole } else { .Loose }, lines: true })
+}
+
+/// What is made smaller as a whole when nothing in the message can be fitted: the quoted history when that alone is too
+/// wide, so that the letter over it stays as it is, else the message.
+priv fn fit_rest(t: Tree, l: Layout, m: FitMap, w: f32, mut out: Vec<FitPart>) {
+    let n = t.boxes.len()
+    let q = if t.quote == NONE { n } else { t.quote.to_u64() }
+    // The boxes that end before it, and those that start after each other from it on.
+    let b: u64 = 1
+    let clear = q < n
+    while b < q && clear {
+        let end = t.boxes[b].end.to_u64()
+        if end <= q && m.far[b] > w + 1.0 { clear = false }
+        b = if end <= q { end } else { b + 1 }
+    }
+    b = q
+    while b < n && clear {
+        let up = t.boxes[b].parent.to_u64()
+        let g = l.geo[up]
+        let room = lesser(g.w - g.inset.across(), w - m.x[up] - g.inset.left)
+        if !(t.boxes[up].kind is .Flow) || room < FIT_ROOM { clear = false }
+        if m.far[b] > w + 1.0 { out.push(FitPart { box: b.to_u32(), room, need: lesser(m.far[b] - m.x[b] + fit_across(t, b, room), room / FIT_LAST), way: .Whole }) }
+        b = t.boxes[b].end.to_u64()
+    }
+    if clear && out.len() > 0 { return }
+    out.clear()
+    out.push(FitPart { box: 0, room: w, need: lesser(m.far[0], w / FIT_LAST), way: .Whole })
+}
+
+/// Looks at box `c`, which stands in one that will be `room` wide inside and is `less` wider yet: it is too wide itself, or
+/// something in it is.
+priv fn fit_look(t: Tree, mut l: Layout, m: FitMap, c: u64, room: f32, less: f32, edge: f32, mut out: Vec<FitPart>) {
+    let s = t.style(c)
+    let kind = t.boxes[c].kind
+    let g = l.geo[c]
+    let side = fit_across(t, c, room)
+    if room - side < FIT_ROOM { return }
+    let over = g.w - (room - side)
+    let row = (kind is .Flex) && t.bounds[c].min + g.inset.across() > g.w - greater(0.0, over) + 1.0
+    if over <= 1.0 && !row {
+        fit_seek(t, mut l, m, c, 0.0, edge, mut out)
+        return
+    }
+    // One that states no width is as wide as its room, or as what is in it: then that is what has to change.
+    let free = !row && (s.w.is_auto() || s.w.is_part()) && (s.min_w.is_part() || s.min_w.px <= room - side)
+    // It gives way by itself when nothing in it needs the room.
+    let gives = free && outer_bounds(t, c).min <= room + 1.0
+    let from = out.len()
+    if free && (kind is .Flow | .Lines) {
+        if !gives { fit_seek(t, mut l, m, c, over, edge, mut out) }
+        // As wide as its room, and then its own sides: it is that much narrower, and nothing in it changes.
+        if out.len() == from && s.w.is_part() && over <= g.inset.across() + 1.0 { out.push(FitPart { box: c.to_u32(), room, need: g.w + side, way: .Loose }) }
+        return
+    }
+    if gives { return }
+    if free && (kind is .Table) && fit_single(t, c) { fit_seek(t, mut l, m, c, over, edge, mut out) }
+    let need = greater(g.w, m.far[c - m.from] - m.x[c - m.from]) + side
+    if out.len() > from {
+        fit_frame(t, c, room, need, from, mut out)
+        return
+    }
+    // The margins it had on both sides of it are narrower in proportion, and no wider than they need to be.
+    let air = greater(0.0, room + less - need) / 2.0 * room / (room + less)
+    out.push(FitPart { box: c.to_u32(), room: room - 2.0 * lesser(FIT_SIDE, air), need, way: if fit_said(t, c) == 0 { .Whole } else { .Try } })
+}
+
+/// Makes one thing of the parts from `from` on, all in table `c`, when they are most of what it says: a design. In a letter
+/// they are things by themselves.
+priv fn fit_frame(t: Tree, c: u64, room: f32, need: f32, from: u64, mut out: Vec<FitPart>) {
+    let said: u64 = 0
+    for i in from..out.len() { if !out[i].inner { said += fit_said(t, out[i].box.to_u64()) } }
+    if said * 2 <= fit_said(t, c) { return }
+    // It is as much narrower as what stands in it, whose room is less than its own.
+    let most = need
+    for i in from..out.len() { if !(out[i].way is .Whole) { most = greater(most, room * out[i].need / out[i].room) } }
+    let parts: Vec<FitPart> = [FitPart { box: c.to_u32(), room, need: most, way: .Frame }]
+    // A frame in it is nothing more than the rest of it.
+    for i in from..out.len() { if !(out[i].way is .Frame) { parts.push(FitPart { inner: true, ..out[i] }) } }
+    out.truncate(from)
+    for p in parts { out.push(p) }
+}
+
+// ---- One try ----
+
+/// Lays out box `b` by itself, whatever was made of it before.
+priv fn fit_lay(mut l: Layout, t: Tree, b: u64, room: Room) {
+    for i in b..t.boxes[b].end.to_u64() { l.geo[i] = Geo {} }
+    let was = l.floats.enter()
+    lay(mut l, t, b, room)
+    l.floats.leave(was)
+}
+
+priv fn fit_len(v: Len, k: f32) -> Len { Len { px: v.px * k, ..v } }
+
+/// Padding `v` of text `k` times as large, `a` times as wide but never next to nothing where there was some.
+priv fn fit_pad(v: Len, k: f32, a: f32) -> Len { Len { px: greater(v.px * a, lesser(v.px, FIT_PAD) * k), ..v } }
+
+/// Try `q` as part `p` takes it, and how many times as wide its boxes are then.
+priv fn fit_take(p: FitPart, q: FitTry) -> (FitTry, f32) {
+    let own = lesser(q.k, p.room / p.need)
+    if p.way is .Whole { return (FitTry { k: own }, own) }
+    // What stands in a frame and is no part goes in as it is.
+    (q, if q.tight && !(p.way is .Frame | .Loose) { greater(q.k / 2.0, own) } else { q.k })
+}
+
+/// The box after `b` in a loop over part `i` of `j`: the parts in it are their own.
+priv fn fit_after(t: Tree, j: FitJob, i: u64, b: u64, mut next: u64) -> u64 {
+    let c = b + 1
+    if j.parts[i].inner { return c }
+    while next < j.parts.len() && j.parts[next].inner && j.parts[next].box.to_u64() == c {
+        c = t.boxes[c].end.to_u64()
+        next += 1
+    }
+    c
+}
+
+/// Style `o` with its type and heights `q.k` times as large and its widths `a` times.
+priv fn fit_style(o: Style, q: FitTry, a: f32, held: bool) -> Style {
+    let k = q.k
+    let s = o
+    s.size = o.size * k
+    if o.line is .Px { px } { s.line = LineHeight.Px { px: px * k } }
+    s.letter = o.letter * k
+    s.word = o.word * k
+    s.indent = fit_len(o.indent, a)
+    s.spacing_x = o.spacing_x * a
+    s.spacing_y = o.spacing_y * k
+    s.raise = fit_len(o.raise, k)
+    s.column_gap = o.column_gap * a
+    // A small box that states both sides is a mark too: a square, a round button.
+    let wide = if (o.w.kind is .Px) && (o.h.kind is .Px) && o.w.px <= FIT_MARK { k } else { a }
+    s.w = fit_len(o.w, wide)
+    s.min_w = fit_len(o.min_w, wide)
+    s.max_w = fit_len(o.max_w, wide)
+    s.h = fit_len(o.h, k)
+    s.min_h = fit_len(o.min_h, k)
+    s.max_h = fit_len(o.max_h, k)
+    s.margin = Sides { top: fit_len(o.margin.top, k), right: fit_len(o.margin.right, a), bottom: fit_len(o.margin.bottom, k), left: fit_len(o.margin.left, a) }
+    s.pad = Sides { top: fit_len(o.pad.top, k), right: fit_pad(o.pad.right, k, a), bottom: fit_len(o.pad.bottom, k), left: fit_pad(o.pad.left, k, a) }
+    s.border.top.w = o.border.top.w * k
+    s.border.right.w = o.border.right.w * k
+    s.border.bottom.w = o.border.bottom.w * k
+    s.border.left.w = o.border.left.w * k
+    s.radii = Corners { tl: fit_len(o.radii.tl, k), tr: fit_len(o.radii.tr, k), br: fit_len(o.radii.br, k), bl: fit_len(o.radii.bl, k) }
+    s.tight = q.tight
+    // Columns that are set would let words run into each other.
+    if q.tight { s.fixed = false }
+    if q.loose && !held {
+        if o.space is .NoWrap { s.space = .Normal }
+        if o.space is .Pre { s.space = .PreWrap }
+    }
+    s
+}
+
+/// The style of a picture or a table that was laid out as `g`: what it was, not what it stated, is what is narrowed.
+priv fn fit_alone(o: Style, table: bool, g: Geo, q: FitTry, a: f32, held: bool) -> Style {
+    let s = fit_style(o, q, a, held)
+    let pad = if o.border_box { insets(s, 0.0, .None) } else { Quad {} }
+    if table {
+        if o.w.kind is .Px { s.w = Len.fixed(if o.border_box { g.w * a } else { greater(0.0, g.w * a - insets(s, 0.0, .None).across()) }) }
+        return s
+    }
+    let f = if g.w > FIT_MARK { greater(a, FIT_MARK * q.k / g.w) } else { q.k }
+    s.min_w = fit_len(o.min_w, f)
+    s.max_w = fit_len(o.max_w, f)
+    s.min_h = fit_len(o.min_h, f)
+    s.max_h = fit_len(o.max_h, f)
+    s.w = fit_len(o.w, f)
+    s.h = fit_len(o.h, f)
+    s.fit_x = fit_len(o.fit_x, f)
+    s.fit_y = fit_len(o.fit_y, f)
+    let w = g.w - g.inset.across()
+    if o.w.is_auto() && w > 0.0 {
+        s.w = Len.fixed(w * f + pad.across())
+        if o.h.is_auto() { s.h = Len.fixed(greater(0.0, g.h - g.inset.down()) * f + pad.down()) }
+    }
+    s
+}
+
+/// Gives every box of the parts of `j` a style in the copy `t` that no box outside them wears.
+priv fn fit_slots(o: Tree, mut t: Tree, mut j: FitJob) {
+    j.styles = t.styles.len()
+    j.pieces = t.pieces.len()
+    j.backs = t.backs.len()
+    for i in 0..j.parts.len() {
+        let u = j.parts[i].box.to_u64()
+        let known = std.Map.new<u32, u32>()
+        // Where the box ends that holds its lines as they are.
+        let held = u
+        let next = i + 1
+        let b = u
+        while b < o.boxes[u].end.to_u64() {
+            let x = o.boxes[b]
+            if b >= held && fit_held(o.style(b)) { held = x.end.to_u64() }
+            let alone = (x.kind is .Picture | .Table) && j.slots.len() < MAX_STYLES
+            let key = x.style * 2 + if b < held { 1 } else { 0 }
+            let at = if alone { NONE } else { known.lookup(key) ?? NONE }
+            if at == NONE {
+                at = j.slots.len().to_u32()
+                if !alone { known.insert(key, at) }
+                j.slots.push(FitSlot { from: x.style, part: i.to_u32(), box: if alone { b.to_u32() } else { NONE }, held: b < held })
+                t.styles.push(o.style_copy(b))
+                t.struts.push(o.struts[x.style.to_u64()])
+            }
+            t.boxes[b].style = j.styles.to_u32() + at
+            b = fit_after(o, j, i, b, mut next)
+        }
+    }
+}
+
+/// Makes the parts of `j` in the copy `t` what try `q` has them be. `o` is the message as it was and `l` its layout.
+priv fn fit_dress(src: Source, o: Tree, l: Layout, mut t: Tree, j: FitJob, q: FitTry) {
+    t.pieces.truncate(j.pieces)
+    t.backs.truncate(j.backs)
+    for i in 0..j.slots.len() {
+        let c = j.slots[i]
+        let (own, a) = fit_take(j.parts[c.part.to_u64()], q)
+        let k = own.k
+        let from = o.styles[c.from.to_u64()]
+        let s = if c.box == NONE { fit_style(from, own, a, c.held) } else { fit_alone(from, o.boxes[c.box.to_u64()].kind is .Table, l.geo[c.box.to_u64()], own, a, c.held) }
+        // But the frame may have been held as wide as they were.
+        if j.parts[c.part.to_u64()].way is .Frame { s.min_w = fit_len(from.min_w, lesser(k, j.parts[c.part.to_u64()].room / j.parts[c.part.to_u64()].need)) }
+        if s.back != 0 && k != 1.0 {
+            let b = o.backs[(s.back - 1).to_u64()]
+            let w = fit_len(b.w, k)
+            // One that is as large as its picture is, is that much smaller.
+            let i = src.rules.grounds[b.ground.to_u64()].image
+            if (b.fit is .Fill) && w.is_auto() && b.h.is_auto() && i != 0 && t.natural[(i - 1).to_u64()].w > 0.0 { w = Len.fixed(t.natural[(i - 1).to_u64()].w * k) }
+            t.backs.push(Backdrop { x: fit_len(b.x, k), y: fit_len(b.y, k), w, h: fit_len(b.h, k), ..b })
+            s.back = t.backs.len().to_u32()
+        }
+        t.styles[j.styles + i] = s
+        let u = o.struts[c.from.to_u64()]
+        t.struts[j.styles + i] = Strut { ascent: u.ascent * k, descent: u.descent * k, above: u.above * k, below: u.below * k, x_height: u.x_height * k, lean: u.lean * k, ..u }
+    }
+    for i in 0..j.parts.len() {
+        let u = j.parts[i].box.to_u64()
+        let (own, a) = fit_take(j.parts[i], q)
+        let next = i + 1
+        let b = u
+        while b < o.boxes[u].end.to_u64() {
+            let x = o.boxes[b]
+            if x.kind is .Table {
+                let g = o.grids[x.num.to_u64()].columns
+                for c in g.at..g.at + g.n { t.columns[c.to_u64()].w = fit_len(o.columns[c.to_u64()].w, a) }
+            }
+            if x.pieces.n > 0 { fit_words(o, mut t, b, own, j.slots[t.boxes[b].style.to_u64() - j.styles].held) }
+            b = fit_after(o, j, i, b, mut next)
+        }
+    }
+    for p in j.parts { if !p.inner { bound_some(mut t, p.box.to_u64(), o.boxes[p.box.to_u64()].end.to_u64()) } }
+}
+
+/// The pieces of box `b` as try `q` has them.
+priv fn fit_words(o: Tree, mut t: Tree, b: u64, q: FitTry, held: bool) {
+    let x = o.boxes[b]
+    let loose = q.loose && !held && (x.kind is .Text)
+    let space = o.style(b).space
+    t.boxes[b].pieces = x.pieces
+    for i in x.pieces.at.to_u64()..(x.pieces.at + x.pieces.n).to_u64() {
+        let p = o.pieces[i]
+        if p.cut != 0 && p.len > 0 {
+            let c = (p.cut - 1).to_u64()
+            while o.cuts[c].len < p.len {
+                t.cuts[c].w = o.cuts[c].w * q.k
+                c += 1
+            }
+            t.cuts[c].w = o.cuts[c].w * q.k
+        }
+        if loose && (space is .Pre) && p.len > 0 { p.flags = p.flags | (if (p.flags & PIECE_HANG) != 0 { PIECE_END } else { PIECE_CUT }) }
+        if loose && p.w > FIT_WORD && ((p.flags & PIECE_CUT) != 0 || (space is .NoWrap)) { p.flags = p.flags | PIECE_SOFT }
+        t.pieces[i] = Piece { w: p.w * q.k, gap: p.gap * q.k, ..p }
+    }
+    if !loose { return }
+    if space is .NoWrap { fit_release(mut t, b) }
+    // A no-break space at its end holds on to a picture that comes next: the line may end there all the same.
+    if b + 1 >= t.boxes.len() || !(t.boxes[b + 1].stand is .Inline) || fit_inline(t, b + 1) { return }
+    let i = (t.boxes[b].pieces.at + t.boxes[b].pieces.n - 1).to_u64()
+    let p = t.pieces[i]
+    let e = (p.at + p.len).to_u64()
+    if p.len < 2 || t.text.byte(e - 2) != 194 || t.text.byte(e - 1) != 160 { return }
+    let gap = lesser(p.w, t.style(b).size * 0.28)
+    t.pieces[i] = Piece { len: p.len - 2, w: p.w - gap, gap, cut: 0, flags: p.flags | PIECE_END, ..p }
+}
+
+/// Lets the lines of text box `b` end at its spaces, though it asked for one line; at its no-break spaces too, which
+/// are all a long run of names and bars often has.
+priv fn fit_release(mut t: Tree, b: u64) {
+    let q = t.boxes[b].pieces
+    let from = t.pieces.len()
+    if from + q.n.to_u64() > MAX_PIECES { return }
+    for i in q.at.to_u64()..(q.at + q.n).to_u64() {
+        let p = t.pieces[i]
+        let k = p.cut.to_u64()
+        // What is done of it: its bytes and their width.
+        let done = Cut { len: 0, w: 0.0 }
+        let last = done
+        while p.cut != 0 && last.len < p.len && t.pieces.len() < MAX_PIECES {
+            let c = t.cuts[k - 1]
+            let at = (p.at + last.len).to_u64()
+            if last.len > done.len && c.len < p.len && t.text.byte(at) == 194 && t.text.byte(at + 1) == 160 {
+                t.pieces.push(Piece { at: p.at + done.len, len: last.len - done.len, flags: p.turn() | PIECE_CUT | PIECE_END, w: last.w - done.w, gap: c.w - last.w })
+                done = c
+            }
+            last = c
+            k += 1
+        }
+        let flags = p.flags | PIECE_CUT | (if p.gap > 0.0 { PIECE_END } else { 0 })
+        t.pieces.push(if done.len == 0 { Piece { flags, ..p } } else { Piece { at: p.at + done.len, len: p.len - done.len, flags: flags & ~PIECE_SOFT, w: p.w - done.w, gap: p.gap } })
+    }
+    t.boxes[b].pieces = Slice { at: from.to_u32(), n: (t.pieces.len() - from).to_u32() }
+}
+
+/// Lays the parts out in their rooms. Whether all of them go in, and how far the one that does so least reaches, in
+/// rooms.
+priv fn fit_set(t: Tree, mut l: Layout, j: FitJob) -> (bool, f32) {
+    l.lines.clear()
+    l.runs.clear()
+    l.strips.clear()
+    l.rulings.clear()
+    let goes = true
+    let most: f32 = 0.0
+    for p in j.parts {
+        if p.inner { continue }
+        let b = p.box.to_u64()
+        let side = fit_across(t, b, p.room)
+        fit_lay(mut l, t, b, Room { w: p.room, shrink: !(t.boxes[b].stand is .Block), set_w: if p.lines { p.room - side } else { -1.0 } })
+        let wide = fit_map(t, l, b).far[0] + side
+        if wide > p.room + 1.0 { goes = false }
+        most = greater(most, wide / greater(1.0, p.room))
+    }
+    (goes, most)
+}
+
+// ---- What reads best ----
+
+/// What it costs a reader that type is `k` times as large: little at first, and more where it was small already.
+priv fn fit_small(t: Tree, j: FitJob, k: f32) -> f32 {
+    let all: f32 = 0.0
+    let sum: f32 = 0.0
+    for p in j.parts {
+        if p.inner { continue }
+        for b in p.box.to_u64()..t.boxes[p.box.to_u64()].end.to_u64() {
+            if !(t.boxes[b].kind is .Text) { continue }
+            let n = fit_said(t, b).to_f32()
+            let size = t.style(b).size
+            all += n
+            sum += n * (fit_tiny(size * k) - fit_tiny(size))
+        }
+    }
+    let less = (1.0 - k) / 0.15
+    less * std.f32.sqrt(greater(0.0, less)) + sum / greater(1.0, all)
+}
+
+priv fn fit_tiny(size: f32) -> f32 {
+    let d = greater(0.0, 11.5 - size) / 1.5
+    lesser(4.0, d * d)
+}
+
+/// What a try costs a reader besides its type: text in columns of a word or two, words cut in two, and what stood side
+/// by side and no longer does. `was` is the message as it was laid out and `l` the try.
+priv fn fit_cost(o: Tree, was: Layout, t: Tree, l: Layout, j: FitJob) -> f32 {
+    let all: f32 = 0.0
+    let thin: f32 = 0.0
+    let poor: f32 = 0.0
+    let torn: f32 = 0.0
+    let apart: f32 = 0.0
+    for p in j.parts {
+        if p.inner { continue }
+        for b in p.box.to_u64()..t.boxes[p.box.to_u64()].end.to_u64() {
+            let x = t.boxes[b]
+            if x.kind is .Lines | .Flow { apart += fit_apart(t, was, l, b) }
+            if !(x.kind is .Lines) || x.stop == x.at { continue }
+            let n = fit_said(t, b).to_f32()
+            all += n
+            let lines = l.geo[b].made.n
+            if lines <= was.geo[b].made.n || lines < 2 { continue }
+            let each = n / lines.to_f32()
+            thin += n * greater(0.0, 1.0 - each / 16.0)
+            if lines > 3 && each < 10.0 { poor += 1.0 }
+            torn += fit_torn(t, l, b)
+        }
+    }
+    6.0 * thin / greater(1.0, all) + 0.5 * lesser(6.0, poor) + 0.8 * lesser(5.0, torn) + 1.5 * lesser(4.0, apart)
+}
+
+/// Words of box `b` that a line ends in the middle of.
+priv fn fit_torn(t: Tree, l: Layout, b: u64) -> f32 {
+    let out: f32 = 0.0
+    let last = NONE
+    let own = l.geo[b].made
+    for k in own.at..own.at + own.n {
+        let q = l.lines[k.to_u64()].runs
+        if q.n == 0 { continue }
+        let at = l.runs[q.at.to_u64()].at
+        if at == last && at > 0 && fit_letter(t.text.byte(at.to_u64() - 1)) && fit_letter(t.text.byte(at.to_u64())) { out += 1.0 }
+        last = l.runs[(q.at + q.n - 1).to_u64()].stop
+    }
+    out
+}
+
+priv fn fit_letter(c: u8) -> bool { paper.is_alpha(c) || paper.is_digit(c) }
+
+/// How many neighbours in box `b` stood side by side in `was` and are one under the other in `l`.
+priv fn fit_apart(t: Tree, was: Layout, l: Layout, b: u64) -> f32 {
+    let out: f32 = 0.0
+    let last = NONE
+    let c = b + 1
+    while c < t.boxes[b].end.to_u64() {
+        if fit_inline(t, c) {
+            c += 1
+            continue
+        }
+        if !(t.boxes[c].stand is .Block) && was.geo[c].w > 20.0 && was.geo[c].h > 0.0 {
+            if last != NONE && fit_beside(was.geo[last.to_u64()], was.geo[c]) && !fit_beside(l.geo[last.to_u64()], l.geo[c]) { out += 1.0 }
+            last = c.to_u32()
+        }
+        c = t.boxes[c].end.to_u64()
+    }
+    out
+}
+
+priv fn fit_beside(a: Geo, b: Geo) -> bool { a.y < b.y + b.h && b.y < a.y + a.h && (a.x + a.w <= b.x + 1.0 || b.x + b.w <= a.x + 1.0) }
+
+/// Fits the parts of `j` in the copy `t`. `o` is the message as it was, and `was` its layout.
+priv fn fit_job(src: Source, o: Tree, was: Layout, mut t: Tree, mut l: Layout, mut j: FitJob) {
+    fit_slots(o, mut t, mut j)
+    let near: f32 = 1.0
+    let boxes: u64 = 1
+    let alone = true
+    for p in j.parts {
+        if !p.inner { boxes += (o.boxes[p.box.to_u64()].end - p.box).to_u64() }
+        // What says nothing is as large as goes in, whatever becomes of the rest.
+        if !(p.way is .Whole) || p.lines {
+            near = lesser(near, p.room / p.need)
+            alone = alone && (p.way is .Whole)
+        }
+    }
+    if alone {
+        fit_dress(src, o, was, mut t, j, FitTry { k: near })
+        return
+    }
+    let tries = FIT_WORK / boxes + 2
+    let lines = j.parts[0].way is .Loose
+    let best = FitTry { k: near }
+    let last = best
+    let least = MAX_PX
+    let far = MAX_PX
+    fit_dress(src, o, was, mut t, j, best)
+    // As designed, only smaller, is a way too.
+    if near >= FIT_LEAST && !lines && fit_set(t, mut l, j).0 { least = fit_small(o, j, near) }
+    let found = least < MAX_PX
+    let k: f32 = 1.0
+    while k >= (if found { FIT_LEAST } else { FIT_LAST }) && tries > 0 {
+        let small = fit_small(o, j, k) + if lines { 0.0 } else { j.kept }
+        if small >= least { break }
+        for loose in [false, true] {
+            if tries == 0 || (!loose && lines) { continue }
+            tries -= 1
+            last = FitTry { k, tight: true, loose }
+            fit_dress(src, o, was, mut t, j, last)
+            let (goes, wide) = fit_set(t, mut l, j)
+            if goes {
+                let cost = small + fit_cost(o, was, t, l, j) + if loose && !lines { 0.3 } else { 0.0 }
+                if cost < least {
+                    least = cost
+                    best = last
+                    found = true
+                }
+                break
+            }
+            if !found && wide < far {
+                far = wide
+                best = last
+            }
+        }
+        k = k * FIT_STEP
+    }
+    if best.k != last.k || best.loose != last.loose || best.tight != last.tight { fit_dress(src, o, was, mut t, j, best) }
+}
+
+// ---- The message ----
+
+priv fn fit_copy(t: Tree) -> Tree {
+    Tree {
+        boxes: t.boxes.clone(), styles: t.styles.clone(), backs: t.backs.clone(), text: t.text.clone(), pieces: t.pieces.clone(), cuts: t.cuts.clone()
+        struts: t.struts.clone(), bounds: t.bounds.clone(), grids: t.grids.clone(), slots: t.slots.clone(), columns: t.columns.clone(), natural: t.natural.clone()
+        quote: t.quote, truncated: t.truncated
+    }
+}
+
+/// Whether parts `a` and `b` are one thing to a reader, whose type is one size: tables under each other in one box, on the
+/// same side of where quoted history starts.
+priv fn fit_kin(t: Tree, a: FitPart, b: FitPart) -> bool {
+    (a.way is .Try | .Frame) && (b.way is .Try | .Frame) && t.boxes[a.box.to_u64()].parent == t.boxes[b.box.to_u64()].parent && (t.quote == NONE || (a.box < t.quote) == (b.box < t.quote))
+}
+
+/// The message of `t` for a page `w` wide, with everything narrowed that is too wide for it; `None` when nothing is.
+/// `plain` says that nobody designed it; with `whole` it is one part.
+pub fn fit(src: Source, t: Tree, w: f32, plain: bool, whole: bool) -> Option<Tree> {
+    if t.boxes.len() < 2 { return .None }
+    let l = lay_out(t, w)
+    let m = fit_map(t, l, 0)
+    if m.far[0] <= w + 1.0 { return .None }
+    let parts: Vec<FitPart> = []
+    if !whole { fit_seek(t, mut l, m, 0, 0.0, w, mut parts) }
+    if parts.len() == 0 { fit_rest(t, l, m, w, mut parts) }
+    let out = fit_copy(t)
+    let next = Layout {}
+    next.geo = std.Vec.filled<Geo>(t.boxes.len(), Geo {})
+    let done = std.Vec.filled<bool>(parts.len(), false)
+    for i in 0..parts.len() {
+        if done[i] { continue }
+        let a = parts[i]
+        let j = FitJob { parts: [a], kept: if plain { FIT_PLAIN } else { FIT_KEPT } }
+        let mine = true
+        for k in i + 1..parts.len() {
+            if !parts[k].inner {
+                if k > i + FIT_NEXT { break }
+                mine = !done[k] && fit_kin(t, a, parts[k])
+            }
+            if !mine { continue }
+            j.parts.push(parts[k])
+            done[k] = true
+        }
+        fit_job(src, t, l, mut out, mut next, mut j)
+    }
+    bound_boxes(mut out)
+    .Some(move out)
+}

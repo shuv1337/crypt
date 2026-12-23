@@ -12,7 +12,7 @@ Package {
             libs: ["dl", "pthread"]
         }
         macos: Link {
-            c_sources: ["mac/desktop.m", "mac/pictures.m", "mac/consent.m", "mac/beacon.m", "mac/printing.m", "mac/awaken.m", "mac/secrets.m", "oauth_bundle.c", "mac/login.m", "mac/contacts.m", "mac/quicklook.m", "mac/spell.m", "mac/polish.m"]
+            c_sources: ["mac/desktop.m", "mac/pictures.m", "mac/consent.m", "mac/beacon.m", "mac/printing.m", "mac/printing_page.m", "mac/awaken.m", "mac/secrets.m", "oauth_bundle.c", "mac/login.m", "mac/contacts.m", "mac/quicklook.m", "mac/spell.m", "mac/polish.m"]
             c_flags: ["-fobjc-arc"]
             frameworks: ["AppKit", "UniformTypeIdentifiers", "Network", "CoreGraphics", "ImageIO", "UserNotifications", "Security", "LocalAuthentication", "ServiceManagement", "Contacts", "Quartz"]
         }
@@ -27,6 +27,7 @@ Package {
         Dep { name: "post", allow_ffi: true }
         Dep { name: "letter" }
         Dep { name: "paper", allow_ffi: true }
+        Dep { name: "page", allow_ffi: true }
         Dep { name: "scribe", allow_ffi: true }
         Dep { name: "provider", allow_ffi: true }
         Dep { name: "http" }

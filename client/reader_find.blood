@@ -13,6 +13,9 @@
 /// touched: a step unfolds a message as a press on it would (`red_fold` keeps the frame's
 /// room), and marks are laid only while the frame has room for them (reader_find_lay.blood).
 ///
+/// In a message that is a page the marks are painted over it, where the page says its words stand
+/// (mail_page.blood `page_find`): no copy of it is made and no node is added.
+///
 /// What is derived (`hits`, `marked`) is made again by `rf_sync`, which `prepare` calls
 /// before every frame, whenever what it is made from changed. The bar, its keys and the way
 /// the current match is brought into sight are in reader_find_view.blood.
@@ -210,6 +213,7 @@ fn rf_hits_stamp(s: Shell) -> u64 {
 fn rf_places(msg: Message, needle: str, limit: u64) -> Vec<RfSpan> {
     let spans = rf_spans(msg.doc.text, needle, limit)
     if spans.len() == 0 { return spans }
+    if msg.page is .Some(p) { return rf_within(spans, page_stretches(p)) }
     let drawn = rf_stretches(msg.doc, msg.doc.blocks, false)
     let waiting = rf_stretches(msg.doc, msg.rest, false)
     for w in waiting { drawn.push(w) }
@@ -353,7 +357,7 @@ fn rf_go(mut s: Shell) -> bool {
     }
     if !hit.whole {
         let more = false
-        while !rf_shown(s.reader.messages[i], hit) && s.reader.messages[i].nodes + RICH_SHARE <= RICH_FRAME_MAX {
+        while !rf_shown(s.reader.messages[i], hit) && ((s.reader.messages[i].page is .Some(_)) || s.reader.messages[i].nodes + RICH_SHARE <= RICH_FRAME_MAX) {
             if s.reader.messages[i].rest.len() > 0 {
                 if !rich_show_more(mut s.reader.messages[i]) { break }
             } else if !quote_show(mut s.reader.messages[i]) {

@@ -117,11 +117,12 @@ pub fn print_scope(shown: u64, total: u64) -> str {
     "The newest ${fmt_count(shown)} of ${fmt_count(total)} messages."
 }
 
-/// Unshown pictures note (`"22 pictures weren’t shown in Crypt, so they aren’t printed."`), or `""`.
+/// The note on pictures that are missing (`"22 pictures aren’t printed."`): never loaded, hidden, or too large to
+/// keep for paper. `""` for none.
 pub fn print_pictures(n: u64) -> str {
     if n == 0 { return "" }
-    if n == 1 { return "1 picture wasn’t shown in Crypt, so it isn’t printed." }
-    "${fmt_count(n)} pictures weren’t shown in Crypt, so they aren’t printed."
+    if n == 1 { return "1 picture isn’t printed." }
+    "${fmt_count(n)} pictures aren’t printed."
 }
 
 /// A message's start collapsed onto one trimmed line of at most `max_bytes` UTF-8 bytes

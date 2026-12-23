@@ -116,14 +116,19 @@ pub fn Document.copy_text(doc: Document, from: u32, to: u32) -> str {
 priv fn seal_links(mut doc: Document) {
     let i: u64 = 0
     while i < doc.links.len() {
-        if doc.links[i].kind is .Web && direct_link(doc.links[i].href, doc.links[i].host) is .Some(link) {
-            doc.links[i].href = link.clone()
-            doc.links[i].host = link_host(link)
-        }
-        let flags = seal_flags(doc.text, doc.links[i].href, doc.links[i].host, doc.links[i].kind, doc.links[i].start, doc.links[i].end)
-        doc.links[i].flags = flags
+        seal_link(doc.text, mut doc.links[i])
         i += 1
     }
+}
+
+/// Finishes one link whose label is `text[link.start..link.end]`: a known redirector is unwrapped to where
+/// it goes, and `flags` gets the warnings its address and that label give. `page` seals its links with it.
+pub fn seal_link(text: str, mut link: Link) {
+    if link.kind is .Web && direct_link(link.href, link.host) is .Some(to) {
+        link.href = to.clone()
+        link.host = link_host(to)
+    }
+    link.flags = seal_flags(text, link.href, link.host, link.kind, link.start, link.end)
 }
 
 priv fn seal_flags(text: str, href: str, host: str, kind: LinkKind, start: u32, end: u32) -> u8 {

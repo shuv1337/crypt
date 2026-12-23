@@ -26,6 +26,13 @@ const PIC_KEPT: u64 = 512
 /// has 256 image slots; 128 MiB as RGBA).
 const PIC_SHOWN: u64 = 96
 const PIC_SHOWN_PIXELS: u64 = 33_554_432
+/// Bytes as sent that shown pictures keep for paper (printing.blood), all together.
+const PIC_PAPER_BYTES: u64 = 33_554_432
+/// The small textures of its pages (mail_page.blood `page_swatches`).
+const PIC_SWATCHES: u64 = 64
+/// Its cut pictures (mail_page.blood `page_cuts`), and the pixels they hold together (32 MiB as RGBA).
+const PIC_CUTS: u64 = 48
+const PIC_CUT_PIXELS: u64 = 8_388_608
 /// One picture's texture: its most pixels (16 MiB as RGBA) and its longest side.
 const PIC_TEX_PIXELS: u64 = 4_194_304
 const PIC_TEX_SIDE: u64 = 4096
@@ -56,8 +63,9 @@ pub struct Picture {
     version: u64 = 0
     cached_only: bool = false
     state: PicState = PicState.Refused
-    /// While it waits: its bytes as the message carries them, what their header says, and the
-    /// box in CSS pixels its text gives it (0 for a side it leaves open).
+    /// Its bytes as the message carries them, while it waits and, for as long as it shows, when it may have to be cut for
+    /// its box and where the app can print; what their header says; and the box in CSS pixels its text gives it
+    /// (0 for a side it leaves open).
     bytes: Vec<u8> = []
     face: letter.PicFace = letter.PicFace { kind: letter.PicKind.Png, w: 0, h: 0 }
     box_w: u16 = 0
@@ -82,7 +90,13 @@ pub struct Pictures {
     /// How many are shown, and the texels those hold.
     shown: u64 = 0
     texels: u64 = 0
+    /// The small textures its pages are painted with, by what they are made from (mail_page.blood).
+    swatches: Vec<(u64, ui.ImageId)> = []
+    /// What shows of the pictures the toolkit cannot place, by what each was cut from and for (the same).
+    cuts: Vec<PicCut> = []
 }
+
+pub struct PicCut { key: u64, tex: ui.ImageId, texels: u64 }
 
 /// A picture a document names: its key and the box its text gives it.
 struct PicWant {
@@ -217,16 +231,12 @@ fn pic_dark_ink(rgba: [u8], w: u64, h: u64) -> bool {
     clear * 4 >= all && seen > 0 && dark * 5 >= seen * 3
 }
 
-/// Decodes the waiting picture `i`, uploads its texels and notes it shown. It is refused
-/// instead when the conversation already holds its fill, when this system has no decoder, or
+/// A picture decoded: `w` by `h` texels from the front of `rgba`, 0 by 0 when it could not be.
+struct PicTexels { rgba: buf<u8> = std.buf.new<u8>(), w: u64 = 0, h: u64 = 0 }
+
+/// The picture in `bytes`, decoded to at most `want_w` by `want_h`. Not when this system has no decoder, or
 /// when the bytes are not the whole picture their header says.
-fn pic_show(mut p: Pictures, i: u64, mut sh: ui.WindowShell) needs { ui.WindowHost, NativeDesktop } {
-    let face = p.items[i].face
-    let (want_w, want_h) = pic_target(face, p.items[i].box_w, p.items[i].box_h)
-    let bytes: Vec<u8> = []
-    std.mem.swap(mut bytes, mut p.items[i].bytes)
-    p.items[i].state = PicState.Refused
-    if p.shown >= PIC_SHOWN || p.texels + want_w * want_h > PIC_SHOWN_PIXELS { return }
+fn pic_texels(face: letter.PicFace, bytes: [u8], want_w: u64, want_h: u64) -> PicTexels needs { NativeDesktop } {
     let side = std.num.max<u64>(want_w, want_h)
     // The decoder rounds the shorter side its own way, and turns a picture kept on its side.
     let room = (want_w + 1) * (want_h + 1) * 4
@@ -235,8 +245,34 @@ fn pic_show(mut p: Pictures, i: u64, mut sh: ui.WindowShell) needs { ui.WindowHo
         let target = std.buf.slice_mut<u8>(mut storage, 0, room)
         picture_texels(pic_code(face.kind), bytes, side, mut target)
     }
-    if w == 0 || h == 0 || w > side || h > side || w * h * 4 > room { return }
-    let view = storage.view_of()
+    if w == 0 || h == 0 || w > side || h > side || w * h * 4 > room { return PicTexels {} }
+    PicTexels { rgba: move storage, w, h }
+}
+
+/// The picture shown as texture `tex` decoded once more, as large as it was then.
+fn pic_again(p: Pictures, tex: u32) -> PicTexels needs { NativeDesktop } {
+    for item in p.items {
+        if item.tex.raw != tex || item.bytes.len() == 0 { continue }
+        let (want_w, want_h) = pic_target(item.face, item.box_w, item.box_h)
+        return pic_texels(item.face, item.bytes, want_w, want_h)
+    }
+    PicTexels {}
+}
+
+/// Decodes the waiting picture `i`, uploads its texels and notes it shown. It is refused
+/// instead when the conversation already holds its fill, or when it cannot be decoded (`pic_texels`).
+fn pic_show(mut p: Pictures, i: u64, mut sh: ui.WindowShell) needs { ui.WindowHost, NativeDesktop } {
+    let face = p.items[i].face
+    let (want_w, want_h) = pic_target(face, p.items[i].box_w, p.items[i].box_h)
+    let bytes: Vec<u8> = []
+    std.mem.swap(mut bytes, mut p.items[i].bytes)
+    p.items[i].state = PicState.Refused
+    if p.shown >= PIC_SHOWN || p.texels + want_w * want_h > PIC_SHOWN_PIXELS { return }
+    let px = pic_texels(face, bytes, want_w, want_h)
+    let w = px.w
+    let h = px.h
+    if w == 0 { return }
+    let view = px.rgba.view_of()
     let texels = view[0..w * h * 4]
     let tex = sh.upload_image(texels, w, h)
     if tex.is_none() { return }
@@ -249,6 +285,11 @@ fn pic_show(mut p: Pictures, i: u64, mut sh: ui.WindowShell) needs { ui.WindowHo
     p.items[i].px_h = std.num.max<u64>(1, (h * own + got / 2) / got).to_u32()
     p.items[i].plate = pic_dark_ink(texels, w, h)
     p.items[i].state = PicState.Shown
+    // What is set at another size than its box, or behind one, may have to be cut for it (mail_page.blood `page_cuts`);
+    // the rest is for paper.
+    let kept = bytes.len()
+    for item in p.items { if item.state == PicState.Shown { kept += item.bytes.len() } }
+    if p.items[i].box_w == 0 || (print_offered() && kept <= PIC_PAPER_BYTES) { std.mem.swap(mut bytes, mut p.items[i].bytes) }
     p.shown += 1
     p.texels += w * h
 }
@@ -286,10 +327,20 @@ pub fn pictures_deliver(mut s: Shell, message: str, result: str) -> bool {
     }
     if keys.len() == 0 { return true }
     let parts = pic_parts(result, keys)
+    pic_sizes(mut s, message, parts)
+    let late: Vec<str> = []
+    for msg in s.reader.messages {
+        if msg.id != message { continue }
+        for im in msg.doc.images { if im.kind is .Part && page_late(msg, im.src) { late.push(pic_cid(im.src)) } }
+    }
     for want in wants {
         if !keys.contains(want.cid) { continue }
         if s.pictures.items.len() >= PIC_KEPT { break }
         let item = Picture { message: message.clone(), cid: want.cid.clone(), box_w: want.w, box_h: want.h }
+        if late.contains(want.cid) {
+            item.box_w = 0
+            item.box_h = 0
+        }
         for part in mut parts {
             if part.cid != want.cid { continue }
             if letter.pic_probe(part.data) is .Some(face) {
@@ -304,6 +355,34 @@ pub fn pictures_deliver(mut s: Shell, message: str, result: str) -> bool {
     true
 }
 
+/// How large the parts of `message` are, told its page and kept for its next opening, since the original is
+/// often not kept here (photo_worker.blood).
+fn pic_sizes(mut s: Shell, message: str, parts: Vec<PicPart>) {
+    for i in 0..s.reader.messages.len() {
+        if s.reader.messages[i].id != message { continue }
+        let names: Vec<str> = []
+        let sizes: Vec<(u32, u32)> = []
+        for im in s.reader.messages[i].doc.images {
+            if !(im.kind is .Part) || names.contains(im.src) { continue }
+            for part in parts {
+                if part.cid != pic_cid(im.src) { continue }
+                if letter.pic_probe(part.data) is .Some(face) {
+                    let (w, h) = photo_stands(face, part.data)
+                    names.push(im.src.clone())
+                    sizes.push((w, h))
+                }
+                break
+            }
+        }
+        page_sizes(mut s.reader.messages[i], names, sizes)
+        if !s.photos.local { return }
+        for j in 0..names.len() {
+            let (w, h) = sizes[j]
+            s.photos.notes.push(PhotoNote { key: photo_digest(s.reader.key.account, message, names[j], []), w, h })
+        }
+    }
+}
+
 /// One turn of the host's loop, before the frame: pictures of a conversation since left are
 /// freed, what arrived is decoded and uploaded, what is loaded is set into the documents that
 /// name it, and an unfolded message that names pictures not asked for yet has its original
@@ -312,9 +391,13 @@ pub fn pictures_deliver(mut s: Shell, message: str, result: str) -> bool {
 pub fn pictures_turn(mut s: Shell, mut sh: ui.WindowShell) -> bool needs { ui.WindowHost, NativeDesktop } {
     if s.pictures.epoch != s.reader.epoch {
         for item in s.pictures.items { sh.release_image(item.tex) }
+        for (_, tex) in s.pictures.swatches { sh.release_image(tex) }
+        for c in s.pictures.cuts { sh.release_image(c.tex) }
         s.pictures = Pictures { epoch: s.reader.epoch }
     }
     if !s.reader.open { return false }
+    // What a page shows of its pictures is known once it is laid out (mail_page.blood).
+    let _ = page_sync(mut s, mut sh)
     let refresh = pic_stamp(s.reader) != s.pictures.stamp
     if refresh && s.photos.local { photo_retire(mut s, mut sh) }
     let loaded = pic_load(mut s.pictures, mut sh)
@@ -364,11 +447,13 @@ pub fn pictures_turn(mut s: Shell, mut sh: ui.WindowShell) -> bool needs { ui.Wi
         if set.message != last { s.reader.messages[set.message].doc_rev += 1 }
         last = set.message
     }
+    for msg in mut s.reader.messages { if msg.page is .Some(_) { page_pictures(mut msg) } }
+    let cut = page_cuts(mut s, mut sh)
     for id in asks {
         let key = s.reader.key.clone()
         s.pictures.asked.push(id.clone())
         request(mut s, .Pictures { key, message: id.clone() })
     }
     s.pictures.stamp = pic_stamp(s.reader)
-    loaded || sets.len() > 0 || asks.len() > 0
+    loaded || cut || sets.len() > 0 || asks.len() > 0
 }

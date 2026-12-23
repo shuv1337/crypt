@@ -25,7 +25,7 @@ pub fn rf_tint(dark: bool, current: bool) -> u32 {
 /// what is unfolded with the nodes it takes (the marks' room is what the frame has left).
 pub fn rf_lay_stamp(s: Shell) -> u64 {
     let h = std.hash.mix64(s.reader.find.hits_stamp ^ s.reader.find.at)
-    if s.prefs.dark { h = std.hash.mix64(h ^ 1) }
+    if tone_dark(s) { h = std.hash.mix64(h ^ 1) }
     for msg in s.reader.messages {
         let nodes: u64 = if msg.open { msg.nodes + 1 } else { 0 }
         h = std.hash.mix64(h ^ nodes)
@@ -113,8 +113,8 @@ fn rf_lay_one(s: Shell, i: u64, at: u64, room: u64, left: u64, mut marked: Vec<R
             }
         }
     }
-    let quiet = rf_tint(s.prefs.dark, false)
-    let strong = rf_tint(s.prefs.dark, true)
+    let quiet = rf_tint(tone_dark(s), false)
+    let strong = rf_tint(tone_dark(s), true)
     let doc = rf_marked(s.reader.messages[i].doc, marks, current, quiet, strong)
     let extra = rf_cost(s.reader.messages[i].doc, doc, marks)
     if extra > room {
@@ -128,7 +128,7 @@ fn rf_lay_one(s: Shell, i: u64, at: u64, room: u64, left: u64, mut marked: Vec<R
     }
     marked.push(RfMarked {
         message: i, id: s.reader.messages[i].id.clone(), doc_rev: s.reader.messages[i].doc_rev
-        doc: move doc, marks: marks.len(), extra, stamp: rf_marks_hash(marks, current, s.prefs.dark)
+        doc: move doc, marks: marks.len(), extra, stamp: rf_marks_hash(marks, current, tone_dark(s))
     })
     true
 }

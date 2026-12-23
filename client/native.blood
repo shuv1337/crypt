@@ -1,5 +1,10 @@
 namespace crypt
 
+/// The C type of `print_relay` (printing.blood): `uint64_t (*)(uint64_t context, uint64_t width)`.
+@derive(Copy)
+@repr(C, nopad)
+pub struct PrintRelayCAbi { priv tag: u8 }
+
 pub extern service NativeDesktop {
     fn google_json(mut bytes: [u8]) -> u64 = "blood_crypt_google_json"
     fn divider(show: u64) -> u64 = "blood_crypt_divider"
@@ -26,8 +31,13 @@ pub extern service NativeDesktop {
     fn beacon_retire(id: [u8]) -> u64 = "blood_crypt_beacon_retire"
     fn beacon_press(mut bytes: [u8]) -> u64 = "blood_crypt_beacon_press"
     fn beacon_settings() -> u64 = "blood_crypt_beacon_settings"
-    fn print_panel(host: u64, plan: [u8]) -> u64 = "blood_crypt_print"
-    fn print_pages(plan: [u8], paper_w: u64, paper_h: u64, mut pages: [u8]) -> u64 = "blood_crypt_print_pages"
+    // Print… (mac/printing.m): a Mac's alone, and called only from printing.blood, behind the target's
+    // own check. Each asks `relay` for the plan with `context`, and is handed it through `print_take`.
+    fn print_panel(host: u64, relay: std.ffi.CFn<PrintRelayCAbi>, context: u64) -> u64 = "blood_crypt_print"
+    fn print_pages(relay: std.ffi.CFn<PrintRelayCAbi>, context: u64, paper_w: u64, paper_h: u64, mut pages: [u8]) -> u64 = "blood_crypt_print_pages"
+    fn print_take(plan: [u8]) -> u64 = "blood_crypt_print_take"
+    @c_symbol("blood_crypt_print_relay")
+    fn print_relay_sym() -> std.ffi.CFn<PrintRelayCAbi>
     // A profile's open window and a later launch of that profile (awaken.blood), on every
     // desktop: mac/awaken.m, linux/awaken.c, win/awaken.c. `listen`, `attach`, `waiting`,
     // `take`, `show`, `answer` and `close` are the open copy's; `ask` is the launch's.

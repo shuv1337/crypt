@@ -1,0 +1,1084 @@
+/// A message's HTML as the page its sender made (libs/page), and what the reader asks of it.
+///
+/// A message with HTML is read once, when its text is here and it is unfolded (`mp_read`), and laid
+/// out before the next frame, where the window's fonts can be asked and once the sizes its pictures are known
+/// to have are here (`page_sync`): again only when the column's width or the appearance changes, or a
+/// picture's own size came to be known after that (mail_page_fit.blood). Plain
+/// text, and a message shown as plain text, stay documents of libs/paper; so does the rare page
+/// too dense to declare or with nothing to see in it.
+///
+/// `Message.doc` is then the page's outline: its text and its blocks, its links and its pictures by
+/// the same numbers, and no runs. Whatever reads a message's words, links or pictures reads it there,
+/// for a page and a document alike. The page itself is drawn by mail_page_view.blood, and only the
+/// stretch of it round what the window shows is declared (`page_bands`).
+namespace crypt
+
+/// Between a reply and the history quoted under it, once it is shown: the key and the air round it.
+const MP_GAP: f32 = RD_QUOTE_AIR + RD_QUOTE_H + RD_QUOTE_UNDER
+/// The heights a page's nodes are counted over, and how many of them stand on screen at most.
+const MP_STEP: f32 = 256.0
+const MP_STEPS: u64 = 8
+/// The colours looked at for the ground a page lies on.
+const MP_GROUNDS: u64 = 8
+/// The height of the stretches a page is looked at in for what is seen of them.
+const MP_ROW: f32 = 4.0
+/// How long the column has kept its width, in milliseconds, for a drag of it to be over.
+const MP_STILL_MS: u64 = 200
+/// The most stops of a gradient that gets a texture: each of its pixels is looked up among them, and no mail
+/// has near as many.
+const MP_STOPS: u32 = 64
+/// The most pixels the covers of one page's oval pictures are made of, and what each counts for besides its own: faces of
+/// people, as large as a palm. They take a while to draw.
+const MP_VEILS: u64 = 1_048_576
+const MP_VEIL: u64 = 4096
+/// How long a page just opened waits to be told the sizes of its pictures, in milliseconds.
+const MP_WAIT_MS: u64 = 120
+
+pub struct MailPage {
+    src: page.Source
+    made: page.Made
+    /// The font families it names (`page.families_of`).
+    want: u64 = 0
+    /// `made` is laid out, for a column `w` wide in this appearance; `stale` asks for it anew.
+    laid: bool = false
+    w: f32 = 0.0
+    dark: bool = false
+    stale: bool = false
+    /// Only its lines were laid out anew for this width: its styles and its scale are an older one's.
+    rough: bool = false
+    /// Whose colours it is shown in in a dark app, once that was asked: it is laid out for one first,
+    /// whatever the pane's tone is by then (pane_tone.blood).
+    night: Option<page.Tone> = .None
+    /// The ground it lies on (`mp_ground`).
+    ground: u32 = 0
+    /// Where the quoted history starts from the page's top, below 0 when it has none to put away.
+    cut: f32 = -1.0
+    /// Its marks still want their own small textures (`page_swatches`), its pictures are still to be cut for
+    /// their boxes where they must be (`page_cuts`).
+    bare: bool = false
+    whole: bool = false
+    /// The heights declared.
+    band: page.Band = page.Band { top: 0.0, bottom: 0.0 }
+    /// Each picture's own size the way it stands, `(0, 0)` while that is not known. The page is laid out by
+    /// these, but for the ones that came later and are not fitted in yet: `made.tree.natural` then
+    /// says something else, and the picture is set in its own shape inside the room it was given.
+    own: Vec<(u32, u32)> = []
+    /// They were asked for (photo_turn.blood `photo_look`), and the answer is here; its first layout waits for
+    /// that until `wait_by`, 0 before it was asked for. `was` is `PhotoSources.was`.
+    asked: bool = false
+    sized: bool = false
+    wait_by: u64 = 0
+    was: Option<Vec<str>> = .None
+    /// Until then, once, sizes may be fitted in that move what the window shows of it, as long as the
+    /// conversation stands at `free_y`, below 0 before the first look (mail_page_fit.blood).
+    free_by: u64 = 0
+    free_y: f32 = -1.0
+    /// What there was to fit in, and where the page stood, when that was last tried.
+    tried: u64 = 0
+    /// The find's marks in it, those of the match the reader is on from `found_at` to `found_end`, and
+    /// what they were made from.
+    found: Vec<page.Rect> = []
+    /// Of each of them, whether it is over light words on something dark (`mp_on_dark`).
+    found_dark: Vec<bool> = []
+    found_at: u64 = 0
+    found_end: u64 = 0
+    found_stamp: u64 = 0
+}
+
+/// Reads `msg`'s HTML. Its words are not known until it is laid out: until then its outline is empty.
+fn mp_read(mut msg: Message) {
+    let src = page.read(msg.html)
+    let want = page.families_of(src.rules.stacks)
+    let made = page.Made { tree: page.Tree {}, page: page.Page {}, view: page.View { w: 0.0, media_w: 0.0 } }
+    let p = MailPage { src: move src, made: move made, want }
+    p.own = std.Vec.filled<(u32, u32)>(p.src.images.len(), (0, 0))
+    if page_names(p).len() == 0 {
+        p.asked = true
+        p.sized = true
+        p.was = .Some([])
+    }
+    msg.page = .Some(move p)
+    msg.doc = paper.Document.new()
+    msg.rich = true
+    msg.sources = PhotoSources {}
+    msg.rest = []
+    msg.quote = QuoteFold {}
+    msg.nodes = 0
+    msg.doc_rev += 1
+    msg.doc_ready = true
+}
+
+/// The appearance a page is laid out for. One made for a light page alone is the same in both, so it is
+/// never laid out anew for the pane's turn.
+fn mp_dark(s: Shell, p: MailPage) -> bool {
+    if !s.prefs.dark { return false }
+    (p.night is .None | .Some(.LightOnly)) || tone_dark(s)
+}
+
+/// The words a message shows, in reading order: what a fact and a sign-in code are read from. The text of a page
+/// also has what its sender hid in it (no size, no opacity, cut off), which nobody reads.
+pub fn msg_words(msg: Message) -> str {
+    if msg.page is .Some(p) && p.laid { p.made.page.readable() } else { msg.doc.text.clone() }
+}
+
+/// The ground a page lies on: the last colour its sender painted from side to side under nearly all of it,
+/// in one piece or row by row, else its own paper. The one the page starts in comes before one that lies on it: in a
+/// narrow column a card is as wide as the column too. One that is covered all over gives way to the one seen most.
+fn mp_ground(p: page.Page) -> u32 {
+    let out = p.sheet.paper
+    let inks: Vec<u32> = []
+    // How much of the page each colour is under, how far down it has come, and whether that is nearly all of it.
+    let sums: Vec<f32> = []
+    let ends: Vec<f32> = []
+    let under: Vec<bool> = []
+    // What is seen on each stretch of the page: a colour by its place in `inks`, or something else.
+    let seen = std.Vec.filled<u8>((p.h / MP_ROW).to_u64() + 1, 255u8)
+    for m in p.marks {
+        if m.at.x >= 1.0 || m.at.x + m.at.w <= p.w - 1.0 { continue }
+        let plain = m.kind is .Fill && page.alpha(m.ink) == 255 && m.alpha >= 1.0
+        if !plain && !(m.kind is .Picture | .Blend) { continue }
+        let i = MP_GROUNDS
+        if plain {
+            i = 0
+            while i < inks.len() && inks[i] != m.ink { i += 1 }
+            if i == inks.len() && i < MP_GROUNDS {
+                inks.push(m.ink)
+                sums.push(0.0)
+                ends.push(0.0)
+                under.push(false)
+            }
+        }
+        let to = m.at.y + m.at.h
+        for r in (ui.nonneg_f32(m.at.y) / MP_ROW).to_u64()..std.num.min<u64>((ui.nonneg_f32(to) / MP_ROW).to_u64(), seen.len()) { seen[r] = i.to_u8() }
+        if i == MP_GROUNDS { continue }
+        let from = std.num.max<f32>(m.at.y, ends[i])
+        if to <= from { continue }
+        sums[i] = sums[i] + to - from
+        ends[i] = to
+        if !under[i] && sums[i] > 0.85 * p.h {
+            under[i] = true
+            out = m.ink
+        }
+    }
+    let first = seen[0].to_u64()
+    if first < inks.len() && under[first] && !mpv_white(inks[first]) { return inks[first] }
+    let shows = std.Vec.filled<u64>(256, 0)
+    for r in seen {
+        let i = r.to_u64()
+        shows[i] += 1
+    }
+    let most: u64 = 0
+    for i in 0..inks.len() {
+        if !under[i] { continue }
+        if inks[i] == out && shows[i] > 0 { return out }
+        if shows[i] > shows[most] || !under[most] { most = i }
+    }
+    if most < inks.len() && under[most] && shows[most] > 0 { inks[most] } else { out }
+}
+
+/// Whether a page needs a light pane in a dark app: its sender made it for a light page and gave it no
+/// dark ground of its own, which reads as well where it is dark.
+fn mp_lit(p: MailPage) -> bool { (p.night is .Some(.LightOnly)) && paper.luma(p.ground) >= 0.2 }
+
+/// Whether its sender designed it, and the app's own colours are nowhere in it.
+fn mp_designed(p: MailPage) -> bool { !(p.made.page.sheet.tone is .Adaptive) }
+
+/// How much of the page shows: all of it, or what stands over the history that is put away.
+fn mp_height(msg: Message, p: MailPage) -> f32 {
+    if msg.quote.found && !msg.quote.open && p.cut >= 0.0 { p.cut } else { p.made.page.h }
+}
+
+// ---- Layout ----
+
+/// The nodes `page.draw` and the press over it (mail_page_view.blood) declare at most for a stretch of text, and
+/// for a mark.
+fn mp_words_cost(f: page.Frag) -> u64 { if f.link != 0 { f.nodes() + 2 } else { f.nodes() } }
+
+fn mp_mark_cost(p: page.Page, m: page.Mark) -> u64 { if m.link != 0 { p.mark_nodes(m) + 2 } else { p.mark_nodes(m) } }
+
+/// Whether so much stands within one screen of the page that a frame would not hold it. No mail a
+/// person sent does; a page made to choke a reader might.
+fn mp_dense(p: page.Page) -> bool {
+    let n = std.num.min<u64>((p.h / MP_STEP).to_u64() + 1, 65536)
+    let at = std.Vec.filled<u64>(n, 0)
+    for f in p.frags {
+        let i = std.num.min<u64>((ui.nonneg_f32(f.y) / MP_STEP).to_u64(), n - 1)
+        at[i] += mp_words_cost(f)
+    }
+    for m in p.marks {
+        let i = std.num.min<u64>((ui.nonneg_f32(m.at.y) / MP_STEP).to_u64(), n - 1)
+        at[i] += mp_mark_cost(p, m)
+    }
+    let sum: u64 = 0
+    for i in 0..n {
+        sum += at[i]
+        if i >= MP_STEPS { sum -= at[i - MP_STEPS] }
+        if sum > RICH_FRAME_MAX { return true }
+    }
+    false
+}
+
+/// Whether anything of a page shows.
+fn mp_blank(p: page.Page) -> bool {
+    if p.frags.len() > 0 { return false }
+    for m in p.marks { if m.kind is .Picture | .Backdrop { return false } }
+    true
+}
+
+/// How wide each picture is set, for decoding it no larger than it shows: 0 where it is cut to
+/// fit or stands behind a box, and then it is decoded as it comes.
+fn mp_widths(p: page.Page) -> Vec<u16> {
+    let out = std.Vec.filled<u16>(p.images.len(), 0)
+    let whole = std.Vec.filled<bool>(p.images.len(), false)
+    for m in p.marks {
+        if !(m.kind is .Picture | .Backdrop) { continue }
+        let i = m.of.to_u64()
+        if (m.kind is .Backdrop) || (m.fit is .Cover | .None | .ScaleDown) { whole[i] = true }
+        let w = std.num.min<u64>((m.at.w + 0.99).to_u64(), 60000).to_u16()
+        if w > out[i] { out[i] = w }
+    }
+    for i in 0..out.len() { if whole[i] { out[i] = 0 } }
+    out
+}
+
+/// What a message showed before its page was laid out anew.
+struct MpShown { doc: paper.Document, sources: PhotoSources, quote: QuoteFold }
+
+/// The outline of a page just laid out, and the history it ends in put away as it was before. Its pictures keep
+/// the texture they have; `mp_here` finds the one of a picture that was not shown before. Gives back what the message
+/// showed until then.
+fn mp_outline(mut msg: Message, mut p: MailPage, first: bool) -> MpShown {
+    let doc = p.made.page.outline()
+    for l in p.made.page.links { doc.links.push(paper.Link { href: l.href.clone(), host: l.host.clone(), ..l }) }
+    let widths = mp_widths(p.made.page)
+    for i in 0..p.made.page.images.len() {
+        let im = p.made.page.images[i]
+        if im.tracker { doc.trackers += 1 } else if (im.kind is .Remote) && im.shown { doc.blocked_images += 1 }
+        doc.images.push(paper.Image { src: im.src.clone(), alt: im.alt.clone(), w: widths[i], h: 0, ..im })
+        if i >= msg.doc.images.len() { continue }
+        let old = msg.doc.images[i]
+        if !im.shown || !old.shown || old.src != im.src { continue }
+        doc.images[i].reserve = old.reserve
+        doc.images[i].tex = old.tex
+        doc.images[i].px_w = old.px_w
+        doc.images[i].px_h = old.px_h
+        doc.images[i].plate = old.plate
+    }
+    let sources = photo_sources(doc)
+    sources.was = p.was.clone()
+    let was = MpShown { doc: move doc, sources: move sources, quote: QuoteFold { checked: msg.quote.checked } }
+    std.mem.swap(mut was.doc, mut msg.doc)
+    std.mem.swap(mut was.sources, mut msg.sources)
+    std.mem.swap(mut was.quote, mut msg.quote)
+    let given_up = !first && !was.quote.found && was.quote.checked != 0
+    let open = was.quote.open
+    let checked = was.quote.checked
+    p.cut = -1.0
+    if given_up { return was }
+    let cut = quote_cut(msg.doc)
+    if cut.at >= msg.doc.blocks.len() { return was }
+    // Something that reaches across the line can't be cut there: the message then reads whole.
+    let y = p.made.page.cut_at(cut.at)
+    if !(y > 0.0) { return was }
+    p.cut = y
+    let at = msg.doc.blocks[cut.at].start
+    msg.quote = QuoteFold { found: true, at, heads: cut.heads, open, checked }
+    if open { mp_part(mut p.made.page, at, y, MP_GAP) } else { msg.quote.blocks = quote_tail(mut msg.doc.blocks, cut.at) }
+    was
+}
+
+/// Moves what stands from `y` down by `gap` (up, when it is below 0): the words from byte `at` on, and
+/// the marks that start there. A ground that runs on past `y` grows by as much.
+fn mp_part(mut p: page.Page, at: u32, y: f32, gap: f32) {
+    for i in 0..p.frags.len() {
+        if p.frags[i].start < at { continue }
+        p.frags[i].y = p.frags[i].y + gap
+        p.frags[i].base = p.frags[i].base + gap
+    }
+    for i in 0..p.blocks.len() { if p.blocks[i].start >= at { p.blocks[i].at.y = p.blocks[i].at.y + gap } }
+    for i in 0..p.marks.len() { p.marks[i].at = mp_moved(p.marks[i].at, y, gap) }
+    for i in 0..p.tiles.len() { p.tiles[i].at = mp_moved(p.tiles[i].at, y, gap) }
+    for i in 0..p.clips.len() { p.clips[i].at = mp_moved(p.clips[i].at, y, gap) }
+    for i in 0..p.bays.len() { p.bays[i].at = mp_moved(p.bays[i].at, y, gap) }
+    p.h = p.h + gap
+}
+
+fn mp_moved(r: page.Rect, y: f32, gap: f32) -> page.Rect {
+    if r.y >= y - 1.0 { return page.Rect { y: r.y + gap, ..r } }
+    if r.y + r.h > y + 1.0 { return page.Rect { h: ui.nonneg_f32(r.h + gap), ..r } }
+    r
+}
+
+/// Lays `msg`'s page out for `pane`: only the lines anew when a drag of the pane asks, else its styles
+/// too. False when there is no page to show in it: what it holds is then a document of libs/paper.
+pub fn page_lay<M: page.Measure + Clone>(mut msg: Message, pane: page.Pane, faces: page.Faces, mut widths: page.Widths, m: M) -> bool {
+    let held: Option<MailPage> = .None
+    std.mem.swap(mut held, mut msg.page)
+    let .Some(p) = move held else { return false }
+    let first = !p.laid
+    let was: Vec<page.Mark> = []
+    std.mem.swap(mut was, mut p.made.page.marks)
+    p.rough = !first && !p.stale && p.dark == pane.dark && page.reset(p.src, mut p.made, pane)
+    if !p.rough {
+        mp_dress(mut p, [])
+        p.made = page.make(p.src, pane, faces, mut widths, m)
+        if pane.dark { p.night = .Some(p.made.page.sheet.tone) }
+    }
+    mp_worn(was, mut p)
+    if mp_blank(p.made.page) {
+        rich_paper(mut msg, "")
+        return false
+    }
+    if mp_dense(p.made.page) {
+        let html = msg.html.clone()
+        rich_paper(mut msg, html)
+        return false
+    }
+    p.laid = true
+    p.bare = true
+    p.whole = true
+    p.stale = false
+    p.ground = mp_ground(p.made.page)
+    p.w = pane.w
+    p.dark = pane.dark
+    p.found_stamp = 0
+    let _ = mp_outline(mut msg, mut p, first)
+    msg.doc_rev += 1
+    msg.page = .Some(move p)
+    page_pictures(mut msg)
+    true
+}
+
+/// Before anything reads the unfolded messages (shell.blood `prepare`, and pictures.blood before it asks for
+/// a page's pictures): every one of them that is a page is laid out for the column and the
+/// appearance as they are now. Cheap when they are. True when one was laid out. A page is not laid out for the
+/// first time before the sizes of its pictures are here: bars stand in for it, a frame as a rule.
+pub fn page_sync(mut s: Shell, mut sh: ui.WindowShell) -> bool needs { ui.WindowHost } {
+    if !s.reader.open { return false }
+    let w = rd_measure(metrics(s))
+    if !(w > 1.0) { return false }
+    let changed = false
+    let waits = mp_waits(s)
+    let i: u64 = 0
+    while i < s.reader.messages.len() {
+        let at = i
+        i += 1
+        if !s.reader.messages[at].open || s.reader.messages[at].state != TextState.Here { continue }
+        let want: u64 = 0
+        let first = false
+        let dark = false
+        if s.reader.messages[at].page is .Some(p) {
+            dark = mp_dark(s, p)
+            if p.laid && !p.stale && p.w == w && p.dark == dark { continue }
+            first = !p.laid
+            if first && waits { continue }
+            want = p.want
+        } else { continue }
+        // A family no message named before is registered now; the rest were when the window opened.
+        if (s.faces.tried | want) != s.faces.tried {
+            page.load_faces(mut sh, mut s.faces, want)
+            s.widths.clear()
+        }
+        let m = page.host_measure(sh, s.faces)
+        let pane = page.Pane { w, dark, pal: paper.palette(dark) }
+        if page_lay(mut s.reader.messages[at], pane, s.faces, mut s.widths, m) {
+            if s.reader.messages[at].page is .Some(p) && p.band.bottom <= p.band.top { mp_band(mut s.reader.messages[at], 0.0, 2.0 * s.vh) }
+            if s.pictures.epoch == s.reader.epoch && mp_here(s.pictures, mut s.reader.messages[at]) { page_pictures(mut s.reader.messages[at]) }
+            if first { page_free(mut s.reader.messages[at], s.clock.now_ms + PAGE_OPENED_MS) }
+            // Now that it is known whether it needs a light pane, it may want the other look.
+            if s.reader.messages[at].page is .Some(p) && mp_dark(s, p) != p.dark { i = at }
+        } else {
+            red_fold(mut s.reader.messages, at)
+        }
+        changed = true
+    }
+    page_swatches(mut s, mut sh)
+    if changed { s.reader.laid_ms = s.clock.now_ms }
+    changed
+}
+
+/// Keeps the textures the marks of a page had before it was laid out anew, drawn out over their new size: those of its
+/// gradients and over its oval pictures while a drag of the pane only sets it in new lines, and its cut pictures until the next
+/// `pictures_turn`. They are made for that size once the drag is over (`page_settle`), not at every step.
+fn mp_worn(was: Vec<page.Mark>, mut p: MailPage) {
+    if was.len() != p.made.page.marks.len() { return }
+    for j in 0..was.len() {
+        let m = p.made.page.marks[j]
+        if was[j].of != m.of || was[j].lifted != m.lifted { continue }
+        if p.rough && (m.kind is .Picture) && (was[j].kind is .Picture) { p.made.page.marks[j].veil = was[j].veil }
+        if was[j].tex == 0 { continue }
+        let same = match m.kind {
+            .Blend => p.rough && (was[j].kind is .Blend)
+            .Picture => was[j].kind is .Picture
+            .Backdrop => was[j].kind is .Backdrop
+            _ => false
+        }
+        if same { p.made.page.marks[j].tex = was[j].tex }
+    }
+}
+
+/// Makes the small textures the marks of pages just laid out ask for (`page.Page.swatch`): without one a card or a
+/// button over a picture would lie under it. Few pages want any, and most of those one pixel of a colour,
+/// so the conversation keeps each once, by what it is made from (`mp_swatch_key`), and frees them with its
+/// pictures. A page may ask for any number: no pixel is made for one that is here already or has no room.
+fn page_swatches(mut s: Shell, mut sh: ui.WindowShell) needs { ui.WindowHost } {
+    if s.pictures.epoch != s.reader.epoch { return }
+    for i in 0..s.reader.messages.len() {
+        if s.reader.messages[i].page is .Some(p) { if !p.laid || !p.bare { continue } } else { continue }
+        if s.pictures.swatches.len() >= PIC_SWATCHES { mp_sweep(mut s, mut sh) }
+        let held: Option<MailPage> = .None
+        std.mem.swap(mut held, mut s.reader.messages[i].page)
+        let .Some(p) = move held else { continue }
+        p.bare = false
+        let under = mp_under(s, p)
+        let any = false
+        let veils = MP_VEILS
+        for j in 0..p.made.page.marks.len() {
+            let m = p.made.page.marks[j]
+            let over = m.kind is .Picture | .Backdrop
+            if over && m.veil != 0 { continue }
+            if m.kind is .Picture {
+                if !page.is_oval(m.at, m.radii) { continue }
+                let cost = MP_VEIL + std.num.min<u64>((m.at.w * m.at.h * 4.0).to_u64(), MP_VEILS)
+                if cost > veils { continue }
+                veils -= cost
+            } else if !over && m.tex != 0 { continue }
+            let tex = mp_swatch(mut s.pictures, p.made.page, j, under, mut sh)
+            if tex == 0 { continue }
+            if over { p.made.page.marks[j].veil = tex } else { p.made.page.marks[j].tex = tex }
+            any = true
+        }
+        s.reader.messages[i].page = .Some(move p)
+        if any { s.reader.messages[i].doc_rev += 1 }
+    }
+}
+
+/// The pane of a light app has another white: what covers the corners of an oval picture on it is made
+/// again (`page_swatches`). A designed page has the pane's from the start.
+fn page_unveil(mut s: Shell) {
+    for i in 0..s.reader.messages.len() {
+        if s.reader.messages[i].page is .Some(p) { if !p.laid || mp_designed(p) { continue } } else { continue }
+        let held: Option<MailPage> = .None
+        std.mem.swap(mut held, mut s.reader.messages[i].page)
+        let .Some(p) = move held else { continue }
+        for j in 0..p.made.page.marks.len() {
+            if p.made.page.marks[j].veil == 0 { continue }
+            p.made.page.marks[j].veil = 0
+            p.bare = true
+        }
+        s.reader.messages[i].page = .Some(move p)
+    }
+}
+
+/// The colour a page lies on once the pane is at rest: its sheet's, or the ground of the look it is shown in.
+fn mp_under(s: Shell, p: MailPage) -> u32 {
+    if mpv_sheet(p) is .Some(c) { return c }
+    let day = if s.prefs.dark { mp_lit(p) || !tone_dark(s) } else { s.tone.white || mp_designed(p) }
+    let tray = if day { tone_day(s).tray } else { s.look().tray }
+    let out: u32 = 0xff
+    for v in [tray.r, tray.g, tray.b] { out = (out << 8) | (tone_srgb(ui.clamp01(v)) * 255.0 + 0.5).to_u32() }
+    out
+}
+
+/// What the texture of mark `j` is made from, as one number: a colour, or a gradient and the size it is drawn at.
+/// 0 for a mark that has none, and for a picture, whose cover is known by its pixels.
+fn mp_swatch_key(p: page.Page, j: u64) -> u64 {
+    let m = p.marks[j]
+    if m.kind is .Fill | .Backdrop { return if m.lifted && page.alpha(m.ink) > 0 { std.hash.mix64(m.ink.to_u64()) | 1 } else { 0 } }
+    if !(m.kind is .Blend) { return 0 }
+    let b = p.blends[m.of.to_u64()]
+    if b.stops.n == 0 || b.stops.n > MP_STOPS || (b.is_plain() && !m.lifted) { return 0 }
+    let (r, _) = p.hole_of(j)
+    let h = std.hash.mix64((b.angle.to_bits().to_u64() << 1) | (if b.radial { 1 } else { 0 }))
+    h = std.hash.mix64(h ^ ((r.w * 4.0 + 0.5).to_u64() << 32) ^ (r.h * 4.0 + 0.5).to_u64())
+    for i in b.stops.at.to_u64()..(b.stops.at + b.stops.n).to_u64() {
+        h = std.hash.mix64(h ^ (p.stops[i].at.to_bits().to_u64() << 32) ^ p.stops[i].ink.to_u64())
+    }
+    h | 1
+}
+
+/// The texture of mark `j`, 0 when it has none or the conversation has no room for another: it is then drawn without.
+fn mp_swatch(mut p: Pictures, of: page.Page, j: u64, under: u32, mut sh: ui.WindowShell) -> u32 needs { ui.WindowHost } {
+    let key = mp_swatch_key(of, j)
+    let made: Option<page.Swatch> = .None
+    if of.marks[j].kind is .Picture {
+        made = of.swatch(j, under)
+        if made is .Some(w) { key = std.hash.wyhash(w.rgba.view_of(), (w.w.to_u64() << 32) | w.h.to_u64()) | 1 }
+    }
+    if key == 0 { return 0 }
+    for (k, tex) in p.swatches { if k == key { return tex.raw } }
+    if p.swatches.len() >= PIC_SWATCHES { return 0 }
+    if made is .None { made = of.swatch(j, under) }
+    let .Some(w) = made else { return 0 }
+    let tex = sh.upload_image(w.rgba.view_of(), w.w.to_u64(), w.h.to_u64())
+    if tex.is_none() { return 0 }
+    p.swatches.push((key, tex))
+    tex.raw
+}
+
+/// Frees the small textures no page shows any more: a gradient has another at every width of a drag.
+fn mp_sweep(mut s: Shell, mut sh: ui.WindowShell) needs { ui.WindowHost } {
+    let worn = mp_textures(s)
+    let kept: Vec<(u64, ui.ImageId)> = []
+    for (k, tex) in s.pictures.swatches { if worn.contains(tex.raw) { kept.push((k, tex)) } else { sh.release_image(tex) } }
+    s.pictures.swatches = move kept
+}
+
+/// The textures of their own that the marks of all pages have, each once.
+fn mp_textures(s: Shell) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for msg in s.reader.messages { if msg.page is .Some(p) { for m in p.made.page.marks { for tex in [m.tex, m.veil] { if tex != 0 && !out.contains(tex) { out.push(tex) } } } } }
+    out
+}
+
+// ---- The stretch that is declared ----
+
+/// Declares `msg`'s page from `top` to `bottom` and counts the nodes that takes.
+fn mp_band(mut msg: Message, top: f32, bottom: f32) {
+    let held: Option<MailPage> = .None
+    std.mem.swap(mut held, mut msg.page)
+    let .Some(p) = move held else { return }
+    p.band = page.Band { top, bottom }
+    let n: u64 = 16
+    if bottom > top {
+        n += page.nodes_of(p.made.page, p.band)
+        for f in p.made.page.frags { if f.link != 0 && f.y < bottom && f.y + f.h > top { n += 2 } }
+        for m in p.made.page.marks { if m.link != 0 && m.at.y < bottom && m.at.y + m.at.h > top { n += 2 } }
+    }
+    msg.nodes = n
+    msg.page = .Some(move p)
+}
+
+/// Where message `index`'s page starts from the conversation's top, in the frame the window holds.
+fn mp_top(s: Shell, w: ui.slab.Window<Act>, m: Metrics, index: u64) -> Option<f32> {
+    let all = w.slab.v.decl.find(rd_scroll_id(s, m).child("across"))?.to_u64()
+    let lay = w.slab.v.decl.find(rs_part_id(s, m, index, 0))?.to_u64()
+    if all >= w.slab.laid.target.len() || lay >= w.slab.laid.target.len() { return .None }
+    .Some(w.slab.laid.target[lay].y - w.slab.laid.target[all].y)
+}
+
+/// Follows what the window shows of the unfolded pages: each declares a screen more than that above
+/// and below, and is declared again once less than a quarter of one is left. A page far from
+/// sight declares nothing. Called before a frame, where a scroll is known, and after one was laid
+/// out, where a page's place is. True when a page is to be declared again.
+pub fn page_bands(mut s: Shell, w: ui.slab.Window<Act>) -> bool {
+    if !s.reader.open || s.draft.open { return false }
+    let any = false
+    for msg in s.reader.messages { if msg.open && (msg.page is .Some(_)) { any = true } }
+    if !any { return false }
+    let m = metrics(s)
+    let pane = rd_scroll_id(s, m)
+    let .Some(view) = w.slab.v.decl.find(pane) else { return false }
+    if view.to_u64() >= w.slab.laid.target.len() { return false }
+    let tall = w.slab.laid.target[view.to_u64()].h
+    let now = w.eph.scroll_at(pane, w.now_ns).x
+    let changed = false
+    for i in 0..s.reader.messages.len() {
+        if !s.reader.messages[i].open { continue }
+        let .Some(top) = mp_top(s, w, m, i) else { continue }
+        let band = page.Band { top: 0.0, bottom: 0.0 }
+        let h: f32 = 0.0
+        if s.reader.messages[i].page is .Some(p) {
+            if !p.laid { continue }
+            band = p.band
+            h = mp_height(s.reader.messages[i], p)
+        } else { continue }
+        // The page's own heights the window shows.
+        let lo = now - top
+        let hi = lo + tall
+        if hi < 0.0 - 2.0 * tall || lo > h + 2.0 * tall {
+            if band.bottom > band.top {
+                mp_band(mut s.reader.messages[i], 0.0, 0.0)
+                changed = true
+            }
+            continue
+        }
+        let from = std.num.max<f32>(0.0, lo - tall / 4.0)
+        let to = std.num.min<f32>(h, hi + tall / 4.0)
+        if from >= to || (band.top <= from && band.bottom >= to) { continue }
+        mp_band(mut s.reader.messages[i], lo - tall, hi + tall)
+        if s.reader.messages[i].nodes > RICH_FRAME_MAX { mp_band(mut s.reader.messages[i], lo - tall / 3.0, hi + tall / 3.0) }
+        changed = true
+    }
+    changed
+}
+
+/// Steps the window and, when that frame shows a page past what is declared of it, steps it again.
+pub fn page_step(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell) -> ui.slab.FrameKind needs { ui.WindowHost } {
+    let k = w.step_host(s, mut sh)
+    if k is .Idle { return k }
+    if page_bands(mut s, w) {
+        w.invalidate()
+        k = k.join(w.step_host(s, mut sh))
+    }
+    if s.reader.open { s.reader.seen_y = w.eph.scroll_at(rd_scroll_id(s, metrics(s)), w.now_ns).x }
+    if glyphs_drawn(mut s, w, mut sh) { w.invalidate() }
+    k
+}
+
+// ---- Quoted history ----
+
+/// Shows the history a page ends in under its key, or puts it away again. True when it changed.
+fn page_quote(mut msg: Message, on: bool) -> bool {
+    if !msg.quote.found || msg.quote.open == on { return false }
+    let held: Option<MailPage> = .None
+    std.mem.swap(mut held, mut msg.page)
+    let .Some(p) = move held else { return false }
+    let at = msg.quote.at
+    mp_part(mut p.made.page, at, p.cut, if on { MP_GAP } else { 0.0 - MP_GAP })
+    if on {
+        for b in msg.quote.blocks { msg.doc.blocks.push(b) }
+        msg.quote.blocks.clear()
+    } else {
+        let from = quote_first(msg.doc.blocks, at)
+        msg.quote.blocks = quote_tail(mut msg.doc.blocks, from)
+    }
+    msg.quote.open = on
+    msg.doc_rev += 1
+    // A ground that runs on under the history is as much taller, and so is what is cut for it.
+    p.whole = true
+    p.found_stamp = 0
+    msg.page = .Some(move p)
+    true
+}
+
+/// The fold given up (quote.blood `quote_release`): the page reads whole, with no key in it.
+fn page_release(mut msg: Message) {
+    if !msg.quote.open { let _ = page_quote(mut msg, true) }
+    let held: Option<MailPage> = .None
+    std.mem.swap(mut held, mut msg.page)
+    let .Some(p) = move held else { return }
+    mp_part(mut p.made.page, msg.quote.at, p.cut, 0.0 - MP_GAP)
+    p.cut = -1.0
+    msg.page = .Some(move p)
+    let checked = msg.quote.checked
+    msg.quote = QuoteFold { checked }
+    msg.doc_rev += 1
+}
+
+// ---- Pictures ----
+
+/// Sets the pictures that are loaded and that only this layout of `msg` shows (a narrow pane has others than a wide
+/// one), so that none waits for the end of a drag. True when there were any.
+fn mp_here(p: Pictures, mut msg: Message) -> bool {
+    let any = false
+    for j in 0..msg.doc.images.len() {
+        let im = msg.doc.images[j]
+        if !im.shown || im.tracker || im.tex != 0 { continue }
+        let at: Option<u64> = .None
+        if im.kind is .Part {
+            let cid = pic_cid(im.src)
+            if cid != "" { at = pic_find(p, msg.id, cid) }
+        } else if photo_enabled(msg) && msg.sources.urls.contains(im.src) { at = photo_find(p, msg.id, im.src) }
+        let .Some(k) = at else { continue }
+        if p.items[k].state != PicState.Shown { continue }
+        msg.doc.images[j].reserve = true
+        msg.doc.images[j].tex = p.items[k].tex.raw
+        msg.doc.images[j].px_w = p.items[k].px_w
+        msg.doc.images[j].px_h = p.items[k].px_h
+        msg.doc.images[j].plate = p.items[k].plate
+        any = true
+    }
+    any
+}
+
+/// Hands what the host knows of `msg`'s pictures (their texels, their own size) from its outline to its
+/// page. One whose size was not known when the page was laid out is set in its own shape inside the
+/// room kept for it, so nothing moves when it comes.
+fn page_pictures(mut msg: Message) {
+    let held: Option<MailPage> = .None
+    std.mem.swap(mut held, mut msg.page)
+    let .Some(p) = move held else { return }
+    mp_pictures(msg.doc, mut p)
+    msg.page = .Some(move p)
+}
+
+fn mp_pictures(doc: paper.Document, mut p: MailPage) {
+    let n = std.num.min<u64>(doc.images.len(), std.num.min<u64>(p.src.images.len(), p.made.page.images.len()))
+    let fresh = std.Vec.filled<bool>(n, false)
+    for i in 0..n {
+        let im = doc.images[i]
+        fresh[i] = im.tex != 0 && p.made.page.images[i].tex == 0
+        if im.tex != p.made.page.images[i].tex { p.whole = true }
+        p.made.page.images[i].tex = im.tex
+        p.made.page.images[i].plate = im.plate
+        p.made.page.images[i].reserve = im.reserve
+        if im.px_w == 0 || im.px_h == 0 { continue }
+        p.made.page.images[i].px_w = im.px_w
+        p.made.page.images[i].px_h = im.px_h
+    }
+    for k in 0..p.made.page.marks.len() {
+        let m = p.made.page.marks[k]
+        let i = m.of.to_u64()
+        // One taken back takes along what was cut from it.
+        if (m.kind is .Picture | .Backdrop) && i < n && p.made.page.images[i].tex == 0 { p.made.page.marks[k].tex = 0 }
+        if !(m.kind is .Picture) || i >= n || !fresh[i] || !mp_off(p, i) { continue }
+        let (own_w, own_h) = p.own[i]
+        let scale = std.num.min<f32>(m.at.w / own_w.to_f32(), m.at.h / own_h.to_f32())
+        let w = own_w.to_f32() * scale
+        p.made.page.marks[k].at = page.Rect { x: m.at.x + (m.at.w - w) / 2.0, y: m.at.y, w, h: own_h.to_f32() * scale }
+    }
+}
+
+/// Whether picture `i` was laid out by another size than its own, which came later.
+fn mp_off(p: MailPage, i: u64) -> bool {
+    let (w, h) = p.own[i]
+    if w == 0 || i >= p.made.tree.natural.len() { return false }
+    p.made.tree.natural[i] != (page.Area { w: w.to_f32(), h: h.to_f32() })
+}
+
+/// Has the next layout go by the own sizes of the pictures, but for the ones `later`: those keep to what they
+/// were laid out by.
+fn mp_dress(mut p: MailPage, later: Vec<bool>) {
+    for i in 0..p.own.len() {
+        let (w, h) = p.own[i]
+        if w == 0 { continue }
+        if i < later.len() && later[i] {
+            w = p.made.tree.natural[i].w.to_u32()
+            h = p.made.tree.natural[i].h.to_u32()
+        }
+        p.src.images[i].px_w = w
+        p.src.images[i].px_h = h
+    }
+}
+
+/// Has the next layout of `msg`'s page, which is one for paper, go by every size that came.
+fn page_dressed(mut msg: Message) {
+    let held: Option<MailPage> = .None
+    std.mem.swap(mut held, mut msg.page)
+    let .Some(p) = move held else { return }
+    mp_dress(mut p, [])
+    msg.page = .Some(move p)
+}
+
+/// The addresses of the pictures a page may show, each once: what `photo_look` asks the sizes of.
+fn page_names(p: MailPage) -> Vec<str> {
+    let out: Vec<str> = []
+    for im in p.src.images {
+        if im.src == "" || im.tracker || !(im.kind is .Remote | .Part) || out.contains(im.src) { continue }
+        out.push(im.src.clone())
+        if out.len() >= 256 { break }
+    }
+    out
+}
+
+/// Whether a page just opened waits for the sizes of its pictures. All of them wait for the last, so that the
+/// conversation is set once; none does while something is to be brought into sight in it.
+fn mp_waits(s: Shell) -> bool {
+    if !s.photos.local || s.reader.find.open || s.find.reveal || s.reader.msg_reveal { return false }
+    for m in s.reader.messages {
+        if !pic_reads(m) { continue }
+        if m.page is .Some(p) && !p.laid && !p.sized && (p.wait_by == 0 || s.clock.now_ms < p.wait_by) { return true }
+    }
+    false
+}
+
+/// Whether a page's sizes are still to be told, laid out or not (a capture waits for them all).
+fn page_waits(s: Shell) -> bool {
+    for m in s.reader.messages { if pic_reads(m) && (m.page is .Some(p)) && !p.sized { return true } }
+    false
+}
+
+/// The sizes of `msg`'s pictures were `asked` for, or there was no room to: its wait starts.
+fn page_asked(mut msg: Message, asked: bool, now_ms: u64) {
+    let held: Option<MailPage> = .None
+    std.mem.swap(mut held, mut msg.page)
+    let .Some(p) = move held else { return }
+    p.asked = asked
+    if p.wait_by == 0 { p.wait_by = now_ms + MP_WAIT_MS }
+    msg.page = .Some(move p)
+}
+
+/// Cuts the pictures of pages just laid out that the toolkit cannot place for their boxes (`page.Page.cut`: one behind
+/// a box narrower than it, set in its middle): each is decoded once more, and what shows of it is a
+/// texture of its own. Not while the pane is dragged: until that is over they keep the one they had
+/// (`mp_worn`). True when what a page shows changed.
+fn page_cuts(mut s: Shell, mut sh: ui.WindowShell) -> bool needs { ui.WindowHost, NativeDesktop } {
+    let owed: Vec<(u64, u64, u64)> = []
+    let changed: Vec<u64> = []
+    let any = false
+    for i in 0..s.reader.messages.len() {
+        if s.reader.messages[i].page is .Some(p) { if !p.laid || !p.whole || p.rough { continue } } else { continue }
+        let held: Option<MailPage> = .None
+        std.mem.swap(mut held, mut s.reader.messages[i].page)
+        let .Some(p) = move held else { continue }
+        p.whole = false
+        any = true
+        for j in 0..p.made.page.marks.len() {
+            let m = p.made.page.marks[j]
+            if !(m.kind is .Picture | .Backdrop) { continue }
+            let tex: u32 = 0
+            if p.made.page.images[m.of.to_u64()].tex != 0 && p.made.page.wants_cut(j) {
+                let key = mp_cut_key(p.made.page, j)
+                tex = mp_cut_kept(s.pictures, key)
+                if tex == 0 { owed.push((i, j, key)) }
+            }
+            if tex == m.tex { continue }
+            p.made.page.marks[j].tex = tex
+            if !changed.contains(i) { changed.push(i) }
+        }
+        s.reader.messages[i].page = .Some(move p)
+    }
+    if !any { return false }
+    // The ones no page wears any more go first, and make room.
+    let worn = mp_textures(s)
+    let kept: Vec<PicCut> = []
+    for c in s.pictures.cuts { if worn.contains(c.tex.raw) { kept.push(PicCut { key: c.key, tex: c.tex, texels: c.texels }) } else { sh.release_image(c.tex) } }
+    s.pictures.cuts = move kept
+    let px = PicTexels {}
+    let of: u32 = 0
+    let full = false
+    for (i, j, key) in owed {
+        let held: Option<MailPage> = .None
+        std.mem.swap(mut held, mut s.reader.messages[i].page)
+        let .Some(p) = move held else { continue }
+        // Two boxes of one size share theirs.
+        let tex = mp_cut_kept(s.pictures, key)
+        if tex == 0 && !full {
+            let own = p.made.page.images[p.made.page.marks[j].of.to_u64()].tex
+            // One picture with many small ones in it is decoded once.
+            if own != of {
+                of = own
+                px = pic_again(s.pictures, own)
+            }
+            if px.w > 0 {
+                tex = mp_cut(mut s.pictures, p.made.page, j, key, px, mut sh)
+                full = tex == 0
+            }
+        }
+        if tex != 0 {
+            p.made.page.marks[j].tex = tex
+            if !changed.contains(i) { changed.push(i) }
+        }
+        s.reader.messages[i].page = .Some(move p)
+    }
+    for i in changed { s.reader.messages[i].doc_rev += 1 }
+    changed.len() > 0
+}
+
+/// What the cut picture of mark `j` is made from, as one number: the picture, where one copy of it stands from
+/// its box, and the box.
+fn mp_cut_key(p: page.Page, j: u64) -> u64 {
+    let t = p.copy_of(p.marks[j])
+    let (r, _) = p.hole_of(j)
+    let h = std.hash.mix64((p.images[p.marks[j].of.to_u64()].tex.to_u64() << 2) | (match t.repeat { .None => 0, .X => 1, .Y => 2, .Both => 3 }))
+    for v in [r.w, r.h, t.at.x - r.x, t.at.y - r.y, t.at.w, t.at.h] { h = std.hash.mix64(h ^ v.to_bits().to_u64()) }
+    h
+}
+
+fn mp_cut_kept(p: Pictures, key: u64) -> u32 {
+    for c in p.cuts { if c.key == key { return c.tex.raw } }
+    0
+}
+
+/// The texture of what mark `j` shows of its picture, whose texels are `px`; 0 when there is no room for it, and
+/// the picture is then set from the left edge of its box.
+fn mp_cut(mut p: Pictures, of: page.Page, j: u64, key: u64, px: PicTexels, mut sh: ui.WindowShell) -> u32 needs { ui.WindowHost } {
+    if p.cuts.len() >= PIC_CUTS { return 0 }
+    let .Some(c) = of.cut(j, px.rgba.view_of(), px.w.to_u32(), px.h.to_u32()) else { return 0 }
+    let texels = c.w.to_u64() * c.h.to_u64()
+    let held = texels
+    for k in p.cuts { held += k.texels }
+    if held > PIC_CUT_PIXELS { return 0 }
+    let tex = sh.upload_image(c.rgba.view_of(), c.w.to_u64(), c.h.to_u64())
+    if tex.is_none() { return 0 }
+    p.cuts.push(PicCut { key, tex, texels })
+    tex.raw
+}
+
+/// The answer is here (`page_sizes`), and with it what an older version kept its pictures under.
+fn page_answered(mut msg: Message, was: Vec<str>) {
+    let held: Option<MailPage> = .None
+    std.mem.swap(mut held, mut msg.page)
+    let .Some(p) = move held else { return }
+    p.sized = true
+    p.was = .Some(was.clone())
+    msg.sources.was = .Some(was.clone())
+    msg.page = .Some(move p)
+    msg.doc_rev += 1
+}
+
+/// The own `sizes` of the pictures `names`, the way they stand: `(0, 0)` for one that is not known.
+fn page_sizes(mut msg: Message, names: Vec<str>, sizes: Vec<(u32, u32)>) {
+    let held: Option<MailPage> = .None
+    std.mem.swap(mut held, mut msg.page)
+    let .Some(p) = move held else { return }
+    for i in 0..p.own.len() {
+        for j in 0..names.len() {
+            let (w, h) = sizes[j]
+            if w == 0 || h == 0 || p.src.images[i].src != names[j] { continue }
+            p.own[i] = (w, h)
+            break
+        }
+    }
+    msg.page = .Some(move p)
+}
+
+/// Whether picture `src` came later than its page was laid out: how wide it will be set is not known then.
+fn page_late(msg: Message, src: str) -> bool {
+    let .Some(p) = msg.page else { return false }
+    for i in 0..p.own.len() { if p.src.images[i].src == src && mp_off(p, i) { return true } }
+    false
+}
+
+/// Has `msg`'s page laid out whole before the next frame.
+fn mp_again(mut msg: Message) {
+    let held: Option<MailPage> = .None
+    std.mem.swap(mut held, mut msg.page)
+    let .Some(p) = move held else { return }
+    p.stale = true
+    msg.page = .Some(move p)
+}
+
+// ---- Links ----
+
+/// The first `most` links of a message's document or page a press can reach (link_pick_rows.blood).
+pub fn msg_live(msg: Message, most: u64) -> Vec<u32> {
+    let .Some(p) = msg.page else { return lpr_live(msg.doc, most) }
+    let out: Vec<u32> = []
+    if most == 0 || !p.laid { return out }
+    let seen = std.Vec.filled<bool>(msg.doc.links.len(), false)
+    let end = mp_height(msg, p)
+    // In reading order: a link's words, then the pictures that are links without any.
+    for f in p.made.page.frags {
+        if f.link == 0 || f.y >= end { continue }
+        if mp_offers(msg.doc, f.link - 1, mut seen) { out.push(f.link - 1) }
+        if out.len() >= most { return out }
+    }
+    for m in p.made.page.marks {
+        if m.link == 0 || m.at.y >= end || !(m.kind is .Picture) { continue }
+        if mp_offers(msg.doc, m.link - 1, mut seen) { out.push(m.link - 1) }
+        if out.len() >= most { return out }
+    }
+    out
+}
+
+/// Whether link `at` is met for the first time and is one a press on it opens the card of.
+fn mp_offers(doc: paper.Document, at: u32, mut seen: Vec<bool>) -> bool {
+    let i = at.to_u64()
+    if i >= doc.links.len() || seen[i] { return false }
+    seen[i] = true
+    let l = doc.links[i]
+    l.kind.opens() && l.host != "" && !((l.kind is .Mail) && letter.mailto(l.href) is .None)
+}
+
+/// What link `at` is called: its words as they are seen, or the description of the picture it is round.
+pub fn msg_link_label(msg: Message, at: u64) -> str {
+    if at >= msg.doc.links.len() { return "" }
+    let seen: Option<str> = if msg.page is .Some(p) { p.made.page.words_of(at) } else { .None }
+    let label = if seen is .Some(words) { red_link_label(words, 0, words.len()) } else { red_link_label(msg.doc.text, msg.doc.links[at].start.to_u64(), msg.doc.links[at].end.to_u64()) }
+    if label != "" || msg.page is .None { return label }
+    for im in msg.doc.images {
+        if im.link.to_u64() == at + 1 && im.alt != "" { return red_link_label(im.alt, 0, im.alt.len()) }
+    }
+    ""
+}
+
+// ---- Find and selection ----
+
+/// Where a page's words stand in its text, shown or put away: what a find looks in.
+fn page_stretches(p: MailPage) -> Vec<RfSpan> {
+    let out: Vec<RfSpan> = []
+    for r in p.made.page.drawn() { out.push(RfSpan { start: r.at, end: r.stop().to_u32() }) }
+    out
+}
+
+/// The find's marks in the unfolded pages, made again when the find or a page changed: at most
+/// `RF_MARKS_MAX` of a page's matches, the ones round the match the reader is on. True when any were.
+pub fn page_find(mut s: Shell, sh: ui.WindowShell) -> bool needs { ui.WindowHost } {
+    if !s.reader.open { return false }
+    let changed = false
+    let n = s.reader.find.hits.len()
+    for i in 0..s.reader.messages.len() {
+        let stamp: u64 = if s.reader.find.open { std.hash.mix64(s.reader.find.lay_stamp ^ s.reader.messages[i].doc_rev) | 1 } else { 0 }
+        let rects: Vec<page.Rect> = []
+        let from: u64 = 0
+        let to: u64 = 0
+        if s.reader.messages[i].page is .Some(p) {
+            if !p.laid || p.found_stamp == stamp || (stamp == 0 && p.found.len() == 0) { continue }
+            let first = n
+            let last: u64 = 0
+            for j in 0..n { if s.reader.find.hits[j].message == i { first = std.num.min<u64>(first, j); last = j + 1 } }
+            if stamp != 0 && first < last {
+                let at = s.reader.find.at
+                if at >= first && at < last && at - first > RF_MARKS_MAX / 2 { first = at - RF_MARKS_MAX / 2 }
+                last = std.num.min<u64>(last, first + RF_MARKS_MAX)
+                let m = page.host_measure(sh, s.faces)
+                for j in first..last {
+                    let h = s.reader.find.hits[j]
+                    if h.whole { continue }
+                    if j == at { from = rects.len() }
+                    p.made.page.rects(m, h.start, h.end, mut rects)
+                    if j == at { to = rects.len() }
+                }
+            }
+        } else { continue }
+        let held: Option<MailPage> = .None
+        std.mem.swap(mut held, mut s.reader.messages[i].page)
+        let .Some(p) = move held else { continue }
+        p.found_dark = mp_on_dark(p.made.page, rects)
+        p.found = move rects
+        p.found_at = from
+        p.found_end = to
+        p.found_stamp = stamp
+        s.reader.messages[i].page = .Some(move p)
+        changed = true
+    }
+    changed
+}
+
+/// The byte of message `index`'s text the window point `(x, y)` means, in a page: a caret between two of
+/// the characters its nearest block shows.
+fn page_hit(s: Shell, w: ui.slab.Window<Act>, sh: ui.WindowShell, m: Metrics, index: u64, x: f32, y: f32) -> Option<u32> needs { ui.WindowHost } {
+    let o = rs_origin(s, w, m, index, 0)?
+    let .Some(p) = s.reader.messages[index].page else { return .None }
+    if !p.laid || p.made.page.frags.len() == 0 { return .None }
+    let ly = std.num.min<f32>(y - o.y, mp_height(s.reader.messages[index], p) - 1.0)
+    let at = p.made.page.byte_at(page.host_measure(sh, s.faces), x - o.x, ly)
+    let (lo, hi) = page_shown(s.reader.messages[index])
+    .Some(if at < lo { lo } else if at > hi { hi } else { at })
+}
+
+/// The bytes of its text a message shows: from its first block to its last.
+fn page_shown(msg: Message) -> (u32, u32) {
+    let n = msg.doc.blocks.len()
+    if n == 0 { return (0, 0) }
+    (msg.doc.blocks[0].start, msg.doc.blocks[n - 1].end)
+}
+
+/// The selection's marks over the bytes `from..to` of message `index`'s page.
+fn page_rects(s: Shell, sh: ui.WindowShell, index: u64, from: u32, to: u32, mut rects: Vec<RsRect>) needs { ui.WindowHost } {
+    let .Some(p) = s.reader.messages[index].page else { return }
+    let out: Vec<page.Rect> = []
+    p.made.page.rects(page.host_measure(sh, s.faces), from, to, mut out)
+    let dark = mp_on_dark(p.made.page, out)
+    for i in 0..out.len() {
+        if rects.len() >= RS_RECTS_MAX { return }
+        let r = out[i]
+        rects.push(RsRect { part: 0, x: r.x, y: r.y, w: r.w, h: r.h, from, to, dark: dark[i] })
+    }
+}
+
+/// Of each of `rects` (`page.Page.rects`, so in reading order), whether its words stand on something dark: a white
+/// card on a dark ground has marks of its own colour, not the ground's. Over a picture the words tell by theirs.
+fn mp_on_dark(p: page.Page, rects: Vec<page.Rect>) -> Vec<bool> {
+    let out: Vec<bool> = []
+    let at: u64 = 0
+    for r in rects {
+        let i = at
+        while i < p.frags.len() {
+            let f = p.frags[i]
+            let y = r.y + r.h / 2.0
+            if f.y <= y && y < f.y + f.h && f.x < r.x + r.w && r.x < f.x + f.w { break }
+            i += 1
+        }
+        if i >= p.frags.len() {
+            out.push(false)
+            continue
+        }
+        at = i
+        let k = p.looks[p.frags[i].look.to_u64()]
+        out.push(if k.over != 0 { paper.luma(k.ink) >= 0.4 } else { paper.luma(k.ground) < 0.4 })
+    }
+    out
+}

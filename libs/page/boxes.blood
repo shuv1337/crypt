@@ -1,0 +1,881 @@
+/// Elements to boxes: which box each element makes, the boxes made up around stray content, white
+/// space as it will be seen, and the message's text in the order it is read.
+///
+/// A block container holds either blocks (`Flow`) or lines (`Lines`), never both: inline content that
+/// stands between blocks is given a `Lines` box of its own, and an inline element with a block in it is
+/// split round the block. A table holds rows and a row holds cells, whatever the sender's `display`
+/// made of them: what is missing is made up, by CSS 2's rule (17.2.1). That rule is what stacks the
+/// columns of responsive mail, whose cells become blocks on a narrow page.
+namespace page
+
+/// What still parts the text before from the text to come.
+@derive(Copy, Eq)
+priv enum BxsGap { None, Tab, Line, Blank }
+
+/// An inline element with a block in it: it is split round the block, and has a box of its own on each stretch
+/// of lines before, between and after.
+@derive(Copy)
+priv struct BxsSplit {
+    node: u32
+    style: u32
+    /// The one on the lines being filled, `NONE` when there is none yet.
+    box: u32 = NONE
+    begun: bool = false
+}
+
+/// `Box.num` of an inline box: it does not start here, or does not end here, but goes on across a block. It has no
+/// side of its own there.
+pub const SPLIT_BEFORE: u32 = 1
+pub const SPLIT_AFTER: u32 = 2
+
+priv struct BxsState {
+    tree: Tree
+    /// Per node, whether a block stands in it with nothing but inline elements between.
+    blocky: Vec<bool>
+    out: std.bytes.Bytes
+    gap: BxsGap = BxsGap.None
+    /// The last character on the line being built is a space, or the line has none yet: the next space
+    /// is not seen.
+    spaced: bool = true
+    /// Styles of made-up boxes, by the style they take after.
+    plain: Vec<u32>
+    link: u32 = 0
+    /// The inline elements being split; those before `split_from` belong to boxes around this one.
+    split: Vec<BxsSplit> = []
+    split_from: u64 = 0
+    /// The next number of the list being built.
+    count: u32 = 1
+    /// Something in it reads from right to left: bidi.blood has work to do.
+    turned: bool = false
+}
+
+pub fn Display.is_block(d: Display) -> bool {
+    match d {
+        .Block | .ListItem | .Flex | .Table => true
+        _ => d.is_table_part()
+    }
+}
+
+/// Rows, cells, sections, columns and captions: what stands only in a table.
+pub fn Display.is_table_part(d: Display) -> bool {
+    match d {
+        .Caption | .ColumnGroup | .Column | .HeadGroup | .RowGroup | .FootGroup | .Row | .Cell => true
+        _ => false
+    }
+}
+
+priv fn bxs_section(d: Display) -> bool { d is .HeadGroup | .RowGroup | .FootGroup }
+
+priv fn bxs_open(mut t: BxsState, b: Box) -> u32 {
+    let ix = t.tree.boxes.len().to_u32()
+    let at = t.out.len().to_u32()
+    t.tree.boxes.push(Box { at, stop: at, link: t.link, end: ix + 1, ..b })
+    ix
+}
+
+priv fn bxs_shut(mut t: BxsState, ix: u32) {
+    let i = ix.to_u64()
+    t.tree.boxes[i].end = t.tree.boxes.len().to_u32()
+    t.tree.boxes[i].stop = t.out.len().to_u32()
+    // Text that starts with what parts it from the text before starts after that.
+    let at = t.tree.boxes[i].at
+    let first = if i + 1 < t.tree.boxes.len() { t.tree.boxes[i + 1].at } else { at }
+    if first > at { t.tree.boxes[i].at = first }
+}
+
+/// The style of a box made up inside one of style `of`: inherited values, everything else initial.
+priv fn bxs_plain(mut t: BxsState, of: u32) -> u32 {
+    let i = of.to_u64()
+    if i < t.plain.len() && t.plain[i] != NONE { return t.plain[i] }
+    let s = handed_down(t.tree.styles[i])
+    let clear = Pen {}
+    s.border = Border { top: clear, right: clear, bottom: clear, left: clear }
+    s.display = .Block
+    let at = t.tree.styles.len().to_u32()
+    t.tree.styles.push(s)
+    if i < t.plain.len() { t.plain[i] = at }
+    at
+}
+
+priv fn bxs_rank(g: BxsGap) -> u8 {
+    match g {
+        .None => 0
+        .Tab => 1
+        .Line => 2
+        .Blank => 3
+    }
+}
+
+/// The text to come is parted from the text before by at least `gap`.
+priv fn bxs_part(mut t: BxsState, gap: BxsGap) {
+    if bxs_rank(gap) > bxs_rank(t.gap) { t.gap = gap }
+}
+
+/// Writes what parts the text to come from the text before, once there is text on both sides.
+priv fn bxs_break(mut t: BxsState) {
+    if t.out.len() > 0 {
+        match t.gap {
+            .None => ()
+            .Tab => t.out.push_byte('\t')
+            .Line => t.out.push_byte('\n')
+            .Blank => t.out.push_str("\n\n")
+        }
+    }
+    t.gap = .None
+}
+
+// ---- Text ----
+
+/// What a character is to a line that may end beside it: the classes of Unicode's rules (UAX 14) that make a
+/// difference in mail.
+@derive(Copy, Eq)
+priv enum BxsClass {
+    /// Letters, digits and signs that count as one.
+    Plain
+    /// "$", "£" and "%", "°" stay with the letters and digits beside them.
+    Prefix
+    Suffix
+    /// Brackets that open: Latin, and CJK ones, which a line may start with even after a letter.
+    Open
+    WideOpen
+    /// Brackets that close, with the full stops of CJK; ")" and "]" also hold on to a letter after them.
+    Close
+    Paren
+    /// "!" and "?"; "," "." ":" ";"; "/".
+    Loud
+    Point
+    Slash
+    /// Quotes, and the characters that are there to hold two others together.
+    Quote
+    Glue
+    Dash
+    Hyphen
+    LongDash
+    Dots
+    /// CJK characters and emoji, each a word of its own.
+    Wide
+    /// A place to break and nothing else.
+    Zero
+}
+
+priv fn bxs_class(c: u32) -> BxsClass {
+    if c < 0x80 {
+        return match c.to_u8() {
+            '$' | '+' | '\\' => .Prefix
+            '%' => .Suffix
+            '(' | '[' | '{' => .Open
+            ')' | ']' => .Paren
+            '}' => .Close
+            '!' | '?' => .Loud
+            ',' | '.' | ':' | ';' => .Point
+            '/' => .Slash
+            '"' | '\'' => .Quote
+            '-' => .Hyphen
+            '|' => .Dash
+            _ => .Plain
+        }
+    }
+    match c {
+        0xa0 | 0x2007 | 0x200d | 0x2011 | 0x202f | 0x2060 => .Glue
+        0xab | 0xbb | 0x2018..=0x201f | 0x2039 | 0x203a => .Quote
+        0xa3..=0xa5 | 0xb1 | 0x20a0..=0x20cf | 0x2116 | 0x2212 | 0x2213 => .Prefix
+        0xffe1 | 0xffe5 | 0xffe6 | 0xff04 => .Prefix
+        0xa2 | 0xb0 | 0x2030..=0x2037 | 0x2057 | 0x2103 | 0x2109 | 0xff05 | 0xffe0 => .Suffix
+        0x200b | 0x2028 | 0x2029 => .Zero
+        0xad | 0x2000..=0x200a | 0x2010 | 0x2012 | 0x2013 | 0x2027 | 0x203c | 0x203d | 0x2046..=0x2049 => .Dash
+        0x2014 => .LongDash
+        0x2024..=0x2026 => .Dots
+        // The older symbols that are emoji; stars, ticks and arrows are like letters.
+        0x231a | 0x231b | 0x23f0..=0x23f3 | 0x2600..=0x2603 | 0x2614 | 0x2615 | 0x2618 | 0x261a..=0x261f | 0x2639..=0x263b | 0x2668 | 0x267f => .Wide
+        0x26bd..=0x26c8 | 0x26d3 | 0x26d4 | 0x26ea | 0x26f1..=0x2704 | 0x2708..=0x270d | 0x2764 => .Wide
+        0x3008 | 0x300a | 0x300c | 0x300e | 0x3010 | 0x3014 | 0x3016 | 0x3018 | 0x301a | 0x301d | 0xff08 | 0xff3b | 0xff5b | 0xff5f | 0xff62 => .WideOpen
+        0x3000..=0x3002 | 0x3005 | 0x3009 | 0x300b | 0x300d | 0x300f | 0x3011 | 0x3015 | 0x3017 | 0x3019 | 0x301b | 0x301c | 0x301e | 0x301f => .Close
+        0x303b | 0x303c | 0x309b..=0x309e | 0x30a0 | 0x30fb | 0x30fd | 0x30fe => .Close
+        0xff01 | 0xff09 | 0xff0c | 0xff0e | 0xff1a | 0xff1b | 0xff1f | 0xff3d | 0xff5d | 0xff60 | 0xff61 | 0xff63..=0xff65 | 0xff9e | 0xff9f => .Close
+        // Skin tones stay with the hand before them.
+        0x1f3fb..=0x1f3ff => .Close
+        0x2e80..=0x9fff | 0xac00..=0xd7a3 | 0xf900..=0xfaff | 0xff00..=0xffef | 0x1f000..=0x1fbff | 0x20000..=0x3fffd => .Wide
+        _ => .Plain
+    }
+}
+
+/// Whether a line may end between characters of these classes.
+priv fn bxs_pair(x: BxsClass, y: BxsClass) -> bool {
+    if x is .Zero { return true }
+    if x is .Open | .WideOpen | .Quote | .Glue { return false }
+    match y {
+        .Close | .Paren | .Loud | .Point | .Slash | .Quote | .Dash | .Hyphen | .Dots | .Zero => false
+        .Glue => x is .Dash | .Hyphen
+        .Plain => !(x is .Plain | .Prefix | .Suffix | .Paren | .Point)
+        .Prefix | .Open => !(x is .Plain)
+        .Suffix => !(x is .Plain | .Wide)
+        .Wide => !(x is .Prefix)
+        .LongDash => !(x is .LongDash)
+        .WideOpen => true
+    }
+}
+
+/// Whether the lines of text in this style end where they are full.
+pub fn wraps(s: Style) -> bool { !(s.space is .NoWrap | .Pre) }
+
+/// Whether the character that ends at `at` keeps what follows it on its line.
+pub fn holds_next(s: str, at: u64) -> bool {
+    let (c, _) = paper.char_at(s, std.text.char_start_before(s, at))
+    c != ' ' && (bxs_class(c) is .Open | .WideOpen | .Quote | .Glue)
+}
+
+/// Chrome's own rule between two ASCII characters: after a hyphen or a question mark, and before an opening
+/// bracket that follows punctuation. `from` is where the text starts.
+priv fn bxs_ascii(s: str, from: u64, at: u64) -> bool {
+    let b = s.byte(at - 1)
+    let n = s.byte(at)
+    match b {
+        '-' => match n {
+            '!' | '$' | ')' | ',' | '.' | '/' | ':' | ';' | '?' | ']' | '}' => false
+            // A minus sign, unless it joins two halves of one number ("AB12-3456").
+            '0'..='9' => at - 1 > from && (paper.is_alpha(s.byte(at - 2)) || paper.is_digit(s.byte(at - 2)))
+            _ => true
+        }
+        '?' => match n {
+            '!' | '"' | '\'' | ')' | ',' | '.' | '/' | ':' | ';' | '?' | ']' | '}' => false
+            _ => true
+        }
+        '!' | '"' | '#' | '%' | '&' | ')' | '*' | '+' | ',' | '.' | ':' | ';' | '=' | '>' | '\\' | ']' | '|' | '}' | '~' => match n {
+            '(' | '<' | '[' | '{' => true
+            _ => false
+        }
+        _ => false
+    }
+}
+
+/// Characters as wide as they are high, and the punctuation set with them.
+priv fn bxs_square(c: u32) -> bool { c >= 0x2e80 || (bxs_class(c) is .Wide) }
+
+/// The class of a character under `word-break: break-all`.
+priv fn bxs_loose(c: u32) -> BxsClass {
+    let x = bxs_class(c)
+    if (x is .Plain) || c == 0x2b || c == 0x2d || c == 0x7c { .Wide } else { x }
+}
+
+/// Whether a number stands before `at` with nothing but the signs that end one between: "9.", "9)/".
+priv fn bxs_counts(s: str, at: u64) -> bool {
+    let i = at
+    while i > 0 {
+        let k = std.text.char_start_before(s, i)
+        let x = bxs_class(paper.char_at(s, k).0)
+        if !(x is .Point | .Slash | .Paren | .Close) { return paper.is_digit(s.byte(k)) }
+        i = k
+    }
+    false
+}
+
+/// Whether a line may end between the characters before and after `at`, which are not spaces.
+priv fn bxs_may_break(s: str, from: u64, at: u64, breaks: Breaks) -> bool {
+    if breaks is .BreakAll {
+        // Letters and digits are then like CJK characters; punctuation still holds on to them.
+        let d = paper.char_at(s, at).0
+        return !(d >= 0xfe00 && d <= 0xfe0f) && bxs_pair(bxs_loose(paper.char_at(s, std.text.char_start_before(s, at)).0), bxs_loose(d))
+    }
+    if s.byte(at - 1) < 128 && s.byte(at) < 128 { return bxs_ascii(s, from, at) }
+    let (d, _) = paper.char_at(s, at)
+    // What only changes the look of the character before it is one with that.
+    if d >= 0xfe00 && d <= 0xfe0f { return false }
+    let before = std.text.char_start_before(s, at)
+    let (c, _) = paper.char_at(s, before)
+    if c >= 0xfe00 && c <= 0xfe0f && before > from { c = paper.char_at(s, std.text.char_start_before(s, before)).0 }
+    let x = bxs_class(c)
+    let y = bxs_class(d)
+    // Between CJK characters a quote is a bracket: it opens before the one after it, or closes after the one before.
+    if (y is .Quote) && bxs_square(c) && (d == 0x201c || d == 0x2018 || d == 0xab || d == 0x2039) {
+        let e = at + paper.char_len(s.byte(at))
+        return e < s.len() && bxs_square(paper.char_at(s, e).0) && bxs_pair(x, .Wide)
+    }
+    if (x is .Quote) && bxs_square(d) && (c == 0x201d || c == 0x2019 || c == 0xbb || c == 0x203a) {
+        return before > 0 && bxs_square(paper.char_at(s, std.text.char_start_before(s, before)).0) && bxs_pair(.Close, y)
+    }
+    // "9/€9": the sign belongs to the number before it. Chrome does not look so far for Latin-1 alone.
+    if (y is .Prefix | .Suffix) && (c > 0xff || d > 0xff) && (x is .Point | .Slash | .Paren | .Close) && bxs_counts(s, at) { return false }
+    if breaks is .KeepAll && (x is .Plain | .Wide) && (y is .Plain | .Wide) { return false }
+    // A flag is two characters.
+    bxs_pair(x, y) && !(c >= 0x1f1e6 && c <= 0x1f1ff && d >= 0x1f1e6 && d <= 0x1f1ff)
+}
+
+priv fn bxs_piece(mut t: BxsState, at: u64, len: u64, flags: u8) {
+    if t.tree.pieces.len() >= MAX_PIECES {
+        t.tree.truncated = true
+        return
+    }
+    t.tree.pieces.push(Piece { at: at.to_u32(), len: len.to_u32(), flags })
+}
+
+priv fn bxs_ends_word(b: u8) -> bool { b == ' ' || b == '\n' || b == '\t' }
+
+/// Cuts the characters `out[from..]` of a text box into pieces.
+priv fn bxs_pieces(mut t: BxsState, from: u64, s: Style) {
+    let text = t.out.to_str_range(from, t.out.len()) ?? ""
+    let wraps = wraps(s)
+    let kept = s.space is .Pre | .PreWrap
+    let can: u8 = if !wraps { 0 } else if (s.wrap is .Anywhere) || (s.breaks is .BreakWord) { PIECE_CUT | PIECE_SOFT } else if s.wrap is .BreakWord { PIECE_CUT } else { 0 }
+    let narrow = no_narrow_space(s.family)
+    let i: u64 = 0
+    while i < text.len() {
+        let a = i
+        if kept && (text.byte(i) == ' ' || text.byte(i) == '\t') {
+            // Each tab is a piece alone: how wide it is depends on where it stands.
+            if text.byte(i) == '\t' { i += 1 } else { while i < text.len() && text.byte(i) == ' ' { i += 1 } }
+            bxs_piece(mut t, from + a, i - a, PIECE_HANG | (if wraps { PIECE_END } else { 0 }))
+            continue
+        }
+        while i < text.len() && !bxs_ends_word(text.byte(i)) {
+            if narrow && text.byte(i) == 0xe2 && i + 3 <= text.len() && text[i..i + 3] == "\u{202f}" {
+                // A space its font does not have is only room, between two pieces.
+                if i > a { bxs_piece(mut t, from + a, i - a, can) }
+                bxs_piece(mut t, from + i, 3, 0)
+                i += 3
+                a = i
+                continue
+            }
+            let n = paper.char_len(text.byte(i))
+            i = std.num.min<u64>(i + n, text.len())
+            if wraps && i < text.len() && !bxs_ends_word(text.byte(i)) && bxs_may_break(text, a, i, s.breaks) {
+                bxs_piece(mut t, from + a, i - a, can | PIECE_END)
+                a = i
+            }
+        }
+        if i < text.len() && text.byte(i) == '\n' {
+            bxs_piece(mut t, from + a, i - a, PIECE_HARD)
+            i += 1
+        } else if i < text.len() && !kept {
+            bxs_piece(mut t, from + a, i - a, can | (if wraps { PIECE_END } else { 0 }))
+            i += 1
+        } else { bxs_piece(mut t, from + a, i - a, can) }
+    }
+}
+
+priv fn bxs_upper(c: u32) -> u32 { std.text.upper_char(std.text.Char(c)) }
+
+priv fn bxs_lower(c: u32) -> u32 { std.text.lower_char(std.text.Char(c)) }
+
+/// Appends a text node to the lines box or inline box `parent`: collapsed or kept, in its case.
+priv fn bxs_text(mut t: BxsState, src: Source, i: u64, style: u32, parent: u32) {
+    let s = t.tree.styles[style.to_u64()]
+    let raw = src.dom.words(src.dom.nodes[i].text)
+    let kept = s.space is .Pre | .PreWrap
+    let lines = kept || (s.space is .PreLine)
+    // Nothing is made of a stretch of spaces that is not seen.
+    let any = false
+    let blank = true
+    for k in 0..raw.len() {
+        let b = raw.byte(k)
+        if !paper.is_space(b) || kept || (lines && b == '\n') { blank = false }
+        if !blank || !t.spaced {
+            any = true
+            break
+        }
+    }
+    if !any { return }
+    // A lone space after a box with lines of its own (one inline block and the next) stands on this line all the same, and
+    // makes none of its own in the text.
+    if t.gap != BxsGap.None && !(blank && raw.trim_view().len() == 0) { bxs_break(mut t) }
+    if s.rtl { t.turned = true }
+    let ix = bxs_open(mut t, Box { kind: .Text, stand: .Inline, node: i.to_u32(), style, parent })
+    let from = t.out.len()
+    let word = false
+    let k: u64 = 0
+    while k < raw.len() {
+        let b = raw.byte(k)
+        if paper.is_space(b) {
+            word = false
+            if lines && b == '\n' {
+                if !kept && t.out.len() > from && t.out.byte(t.out.len() - 1) == ' ' { t.out.truncate(t.out.len() - 1) }
+                t.out.push_byte('\n')
+                t.spaced = true
+            } else if kept { t.out.push_byte(if b == '\n' || b == '\t' { b } else { ' ' }) }
+            else if !t.spaced {
+                t.out.push_byte(' ')
+                t.spaced = true
+            }
+            k += 1
+            continue
+        }
+        let (c, n) = paper.char_at(raw, k)
+        k += n
+        // A joiner after a plain letter or digit joins nothing (shops put one in every number, so that phones
+        // make no link of it), and some faces show a digit's width of nothing for it.
+        if c == 0x200d && t.out.len() > from && t.out.byte(t.out.len() - 1) < 128 { continue }
+        t.spaced = false
+        if !t.turned && runs_left(c) { t.turned = true }
+        let d = match s.case {
+            .None => c
+            .Upper => bxs_upper(c)
+            .Lower => bxs_lower(c)
+            .Title => if word { c } else { bxs_upper(c) }
+        }
+        word = true
+        let _ = t.out.push_scalar(d)
+    }
+    let first = t.tree.pieces.len()
+    bxs_pieces(mut t, from, s)
+    let b = ix.to_u64()
+    t.tree.boxes[b].at = from.to_u32()
+    t.tree.boxes[b].stop = t.out.len().to_u32()
+    t.tree.boxes[b].pieces = Slice { at: first.to_u32(), n: (t.tree.pieces.len() - first).to_u32() }
+}
+
+// ---- Boxes ----
+
+priv fn bxs_float(s: Style) -> Option<Stand> { if s.float is .Left { .Some(.Left) } else if s.float is .Right { .Some(.Right) } else { .None } }
+
+/// Whether an inline element makes a difference as a box: it draws, takes room, is raised, runs the other way, keeps
+/// what is in it on one line, or its type asks for another line than its parent's (even when all its text is smaller
+/// again further in).
+priv fn bxs_seen(s: Style, up: Style) -> bool {
+    s.fill != 0 || s.back != 0 || pens(s) != Quad {} || s.pad != Sides {} || s.margin != Sides {} || !(s.valign is .Baseline)
+        || s.rtl != up.rtl || s.opacity < 1.0 || wraps(s) != wraps(up) || s.size != up.size || s.line != up.line || s.family != up.family || s.weight != up.weight || s.italic != up.italic
+}
+
+/// The box of element `i`, whatever stands in it, under `parent`.
+priv fn bxs_element(mut t: BxsState, src: Source, st: Styles, i: u64, parent: u32, stand: Stand) {
+    if t.tree.boxes.len() >= MAX_BOXES {
+        t.tree.truncated = true
+        return
+    }
+    let n = src.dom.nodes[i]
+    let style = st.of[i]
+    let s = t.tree.styles[style.to_u64()]
+    if src.dom.quote == i.to_u32() { t.tree.quote = t.tree.boxes.len().to_u32() }
+    let was_link = t.link
+    if (n.tag is .A) && n.to != 0 { t.link = n.to }
+    let was_spaced = t.spaced
+    if n.tag is .Img {
+        if t.gap != BxsGap.None && (stand is .Inline) { bxs_break(mut t) }
+        let _ = bxs_open(mut t, Box { kind: .Picture, stand, node: i.to_u32(), style, parent, image: n.to })
+        t.spaced = false
+        t.link = was_link
+        return
+    }
+    let was_split = t.split_from
+    t.split_from = t.split.len()
+    let flows = !(stand is .Inline)
+    if flows { bxs_part(mut t, if (n.tag is .P) || n.tag.is_heading() || (n.tag is .Ul | .Ol | .Blockquote | .Pre) { .Blank } else { .Line }) }
+    t.spaced = true
+    match s.display {
+        .Table | .InlineTable => bxs_table(mut t, src, st, i, style, parent, stand)
+        .Flex | .InlineFlex => {
+            let ix = bxs_open(mut t, Box { kind: .Flex, stand, node: i.to_u32(), style, parent })
+            bxs_items(mut t, src, st, i, ix)
+            bxs_shut(mut t, ix)
+        }
+        _ => {
+            let number: u32 = if s.display is .ListItem { bxs_number(mut t, src, n) } else { 0 }
+            let was = t.count
+            if n.tag is .Ol | .Ul { t.count = if src.dom.attr(n, .Start) is .Some(v) { bxs_u32(whole(src.dom.words(v)) ?? 1) } else { 1 } }
+            let ix = bxs_open(mut t, Box { kind: if t.blocky[i] { .Flow } else { .Lines }, stand, node: i.to_u32(), style, parent, num: number })
+            if t.blocky[i] { bxs_flow(mut t, src, st, i, ix) } else { bxs_lines(mut t, src, st, i, ix) }
+            bxs_shut(mut t, ix)
+            if s.dots && s.clip && !t.blocky[i] {
+                // The three dots its lines may end in, for measure.blood to measure.
+                t.tree.boxes[ix.to_u64()].pieces = Slice { at: t.tree.pieces.len().to_u32(), n: 1 }
+                bxs_piece(mut t, t.out.len(), 0, 0)
+            } else if (s.display is .ListItem) && s.bullet_inside && !(s.bullet is .None) && !s.rtl {
+                // Its marker's, where it stands on the first line instead of beside it. With a block there it stays beside.
+                let k = ix.to_u64() + 1
+                if !t.blocky[i] || (k < t.tree.boxes.len() && (t.tree.boxes[k].kind is .Lines) && t.tree.boxes[k].node == NONE) {
+                    t.tree.boxes[ix.to_u64()].pieces = Slice { at: t.tree.pieces.len().to_u32(), n: 1 }
+                    bxs_piece(mut t, t.out.len(), 0, 0)
+                }
+            }
+            if n.tag is .Ol | .Ul { t.count = was }
+        }
+    }
+    if flows { bxs_part(mut t, if (n.tag is .P) || n.tag.is_heading() || (n.tag is .Ul | .Ol | .Blockquote | .Pre) { .Blank } else { .Line }) }
+    t.spaced = if stand is .Inline { false } else { was_spaced }
+    t.link = was_link
+    t.split_from = was_split
+}
+
+priv fn bxs_u32(v: i32) -> u32 { if v < 0 { 0 } else { v.to_u32() } }
+
+priv fn bxs_number(mut t: BxsState, src: Source, n: Node) -> u32 {
+    if src.dom.attr(n, .Value) is .Some(v) { t.count = bxs_u32(whole(src.dom.words(v)) ?? 1) }
+    let k = t.count
+    t.count += 1
+    k
+}
+
+/// The children of element `i` on the lines of `parent`: text, inline boxes and atoms, in order.
+priv fn bxs_lines(mut t: BxsState, src: Source, st: Styles, i: u64, parent: u32) {
+    let c = i + 1
+    let stop = src.dom.nodes[i].end.to_u64()
+    while c < stop {
+        bxs_inline(mut t, src, st, c, parent)
+        c = src.dom.nodes[c].end.to_u64()
+    }
+}
+
+priv fn bxs_inline(mut t: BxsState, src: Source, st: Styles, c: u64, parent: u32) {
+    if t.tree.boxes.len() >= MAX_BOXES {
+        t.tree.truncated = true
+        return
+    }
+    let n = src.dom.nodes[c]
+    let style = st.of[c]
+    if n.tag is .Text {
+        bxs_text(mut t, src, c, style, parent)
+        return
+    }
+    let s = t.tree.styles[style.to_u64()]
+    if s.display is .None { return }
+    if n.tag is .Br {
+        if t.gap != BxsGap.None { bxs_break(mut t) }
+        let _ = bxs_open(mut t, Box { kind: .Break, stand: .Inline, node: c.to_u32(), style, parent })
+        t.gap = .Line
+        t.spaced = true
+        return
+    }
+    if n.tag is .Wbr {
+        // A place to break inside a word: the piece before it may end a line.
+        let k = t.tree.pieces.len()
+        if k > 0 { t.tree.pieces[k - 1].flags = t.tree.pieces[k - 1].flags | PIECE_END }
+        return
+    }
+    if bxs_float(s) is .Some(side) {
+        let gap = t.gap
+        let spaced = t.spaced
+        bxs_element(mut t, src, st, c, parent, side)
+        t.spaced = spaced
+        if t.gap == BxsGap.Line { t.gap = gap }
+        return
+    }
+    if !(s.display is .Inline) || (n.tag is .Img) {
+        bxs_element(mut t, src, st, c, parent, .Inline)
+        return
+    }
+    let was = t.link
+    if (n.tag is .A) && n.to != 0 { t.link = n.to }
+    if bxs_seen(s, t.tree.styles[t.tree.boxes[parent.to_u64()].style.to_u64()]) {
+        let ix = bxs_open(mut t, Box { kind: .Inline, stand: .Inline, node: c.to_u32(), style, parent })
+        bxs_lines(mut t, src, st, c, ix)
+        bxs_shut(mut t, ix)
+    } else { bxs_lines(mut t, src, st, c, parent) }
+    t.link = was
+}
+
+/// The children of element `i` in the flow box `parent`: blocks as they are, and each stretch of inline
+/// content between them in a `Lines` box made up for it. `open` is that box while it is being filled.
+priv fn bxs_flow(mut t: BxsState, src: Source, st: Styles, i: u64, parent: u32) {
+    let open: u32 = NONE
+    bxs_flow_in(mut t, src, st, i, parent, mut open)
+    bxs_flow_shut(mut t, mut open)
+}
+
+priv fn bxs_flow_shut(mut t: BxsState, mut open: u32) {
+    if open == NONE { return }
+    let i = t.split.len()
+    while i > t.split_from {
+        i -= 1
+        let b = t.split[i].box
+        if b == NONE { continue }
+        t.tree.boxes[b.to_u64()].num = t.tree.boxes[b.to_u64()].num | SPLIT_AFTER
+        bxs_shut(mut t, b)
+        t.split[i].box = NONE
+    }
+    let k = open.to_u64()
+    if bxs_bare(t.tree, k + 1) { t.tree.boxes.truncate(k) } else { bxs_shut(mut t, open) }
+    bxs_part(mut t, .Line)
+    open = NONE
+}
+
+/// Whether the boxes from `k` on are nothing but inline boxes with no side of their own there.
+priv fn bxs_bare(t: Tree, k: u64) -> bool {
+    for i in k..t.boxes.len() {
+        let x = t.boxes[i]
+        if !(x.kind is .Inline) || ((x.num & SPLIT_BEFORE) == 0 && bxs_sided(t.style(i), true)) || ((x.num & SPLIT_AFTER) == 0 && bxs_sided(t.style(i), false)) { return false }
+    }
+    true
+}
+
+/// Whether an inline box has a margin, border or padding on the side it starts at, or the one it ends at.
+priv fn bxs_sided(s: Style, start: bool) -> bool {
+    if start != s.rtl { s.pad.left != Len {} || s.margin.left != Len {} || s.border.left.w > 0.0 }
+    else { s.pad.right != Len {} || s.margin.right != Len {} || s.border.right.w > 0.0 }
+}
+
+/// The box that inline content in the flow box `parent` goes into: `open`, made when there is none, or in it the box
+/// of the innermost element that is being split.
+priv fn bxs_onto(mut t: BxsState, parent: u32, mut open: u32) -> u32 {
+    if open == NONE {
+        let style = bxs_plain(mut t, t.tree.boxes[parent.to_u64()].style)
+        bxs_part(mut t, .Line)
+        t.spaced = true
+        open = bxs_open(mut t, Box { kind: .Lines, style, parent })
+    }
+    let at = open
+    for i in t.split_from..t.split.len() {
+        let q = t.split[i]
+        if q.box == NONE {
+            if t.tree.boxes.len() >= MAX_BOXES {
+                t.tree.truncated = true
+                return at
+            }
+            q.box = bxs_open(mut t, Box { kind: .Inline, stand: .Inline, node: q.node, style: q.style, parent: at, num: if q.begun { SPLIT_BEFORE } else { 0 } })
+            q.begun = true
+            t.split[i] = q
+        }
+        at = q.box
+    }
+    at
+}
+
+priv fn bxs_flow_in(mut t: BxsState, src: Source, st: Styles, i: u64, parent: u32, mut open: u32) {
+    let c = i + 1
+    let stop = src.dom.nodes[i].end.to_u64()
+    while c < stop { c = bxs_flow_one(mut t, src, st, c, stop, parent, mut open) }
+}
+
+/// Node `c`, of siblings that end at `stop`, in the flow box `parent`. Returns the node to go on with.
+priv fn bxs_flow_one(mut t: BxsState, src: Source, st: Styles, c: u64, stop: u64, parent: u32, mut open: u32) -> u64 {
+    let n = src.dom.nodes[c]
+    let s = t.tree.styles[st.of[c].to_u64()]
+    let text = n.tag is .Text
+    if !text && (s.display is .None) { () }
+    else if !text && (s.float is .None) && s.display.is_table_part() {
+        // Cells and rows with no table: one is made up round all that stand together.
+        bxs_flow_shut(mut t, mut open)
+        return bxs_made_table(mut t, src, st, c, stop, parent)
+    }
+    else if !text && (s.float is .None) && s.display.is_block() {
+        bxs_flow_shut(mut t, mut open)
+        bxs_element(mut t, src, st, c, parent, .Block)
+    }
+    else if !text && (s.display is .Inline) && t.blocky[c] {
+        // An inline element with a block in it: its text goes on the lines round the block, and so do the sides of
+        // its box, on a line of their own when nothing else stands there.
+        let was = t.link
+        if (n.tag is .A) && n.to != 0 { t.link = n.to }
+        let at = t.split.len()
+        let around = if at > t.split_from { t.split[at - 1].style } else { t.tree.boxes[parent.to_u64()].style }
+        let seen = bxs_seen(s, t.tree.styles[around.to_u64()])
+        if seen {
+            t.split.push(BxsSplit { node: c.to_u32(), style: st.of[c] })
+            if open != NONE || bxs_sided(s, true) { let _ = bxs_onto(mut t, parent, mut open) }
+        }
+        bxs_flow_in(mut t, src, st, c, parent, mut open)
+        if seen {
+            if bxs_sided(s, false) { let _ = bxs_onto(mut t, parent, mut open) }
+            if t.split[at].box != NONE { bxs_shut(mut t, t.split[at].box) }
+            t.split.truncate(at)
+        }
+        t.link = was
+    }
+    else if !text && open == NONE && bxs_float(s) is .Some(side) { bxs_element(mut t, src, st, c, parent, side) }
+    // Spaces make no line: floats on both sides of them stand side by side.
+    else if text && open == NONE && (s.space is .Normal | .NoWrap) && src.dom.words(n.text).trim_view().len() == 0 { () }
+    else {
+        let at = bxs_onto(mut t, parent, mut open)
+        bxs_inline(mut t, src, st, c, at)
+    }
+    n.end.to_u64()
+}
+
+/// Flex items: each child element is a block, each stretch of text between them a made-up one.
+priv fn bxs_items(mut t: BxsState, src: Source, st: Styles, i: u64, parent: u32) {
+    let c = i + 1
+    let stop = src.dom.nodes[i].end.to_u64()
+    while c < stop {
+        let n = src.dom.nodes[c]
+        let s = t.tree.styles[st.of[c].to_u64()]
+        if n.tag is .Text {
+            let style = bxs_plain(mut t, t.tree.boxes[parent.to_u64()].style)
+            t.spaced = true
+            let k = t.tree.boxes.len()
+            let ix = bxs_open(mut t, Box { kind: .Lines, stand: .Part, style, parent })
+            bxs_text(mut t, src, c, style, ix)
+            if t.tree.boxes.len() == k + 1 { t.tree.boxes.truncate(k) } else { bxs_shut(mut t, ix) }
+        } else if !(s.display is .None) { bxs_element(mut t, src, st, c, parent, .Part) }
+        c = n.end.to_u64()
+    }
+}
+
+// ---- Tables ----
+
+priv fn bxs_table(mut t: BxsState, src: Source, st: Styles, i: u64, style: u32, parent: u32, stand: Stand) {
+    let ix = bxs_open(mut t, Box { kind: .Table, stand, node: i.to_u32(), style, parent })
+    let row: u32 = NONE
+    bxs_rows(mut t, src, st, i + 1, src.dom.nodes[i].end.to_u64(), ix, 0, mut row)
+    bxs_row_shut(mut t, mut row)
+    bxs_shut(mut t, ix)
+}
+
+/// A table made up round the parts of tables that start at `c`, before `stop`; the node after them.
+priv fn bxs_made_table(mut t: BxsState, src: Source, st: Styles, c: u64, stop: u64, parent: u32) -> u64 {
+    let e = c
+    while e < stop {
+        let n = src.dom.nodes[e]
+        let blank = (n.tag is .Text) && src.dom.words(n.text).trim_view().len() == 0
+        if !blank && ((n.tag is .Text) || !t.tree.styles[st.of[e].to_u64()].display.is_table_part()) { break }
+        e = n.end.to_u64()
+    }
+    let style = bxs_plain(mut t, t.tree.boxes[parent.to_u64()].style)
+    let ix = bxs_open(mut t, Box { kind: .Table, style, parent })
+    let row: u32 = NONE
+    let was_split = t.split_from
+    t.split_from = t.split.len()
+    bxs_rows(mut t, src, st, c, e, ix, 0, mut row)
+    bxs_row_shut(mut t, mut row)
+    t.split_from = was_split
+    bxs_shut(mut t, ix)
+    e
+}
+
+priv fn bxs_row_shut(mut t: BxsState, mut row: u32) {
+    if row == NONE { return }
+    bxs_shut(mut t, row)
+    bxs_part(mut t, .Line)
+    row = NONE
+}
+
+/// The first of the siblings `from..stop` that is displayed as `d`, `stop` when none is.
+priv fn bxs_first(src: Source, st: Styles, from: u64, stop: u64, d: Display) -> u64 {
+    let c = from
+    while c < stop && ((src.dom.nodes[c].tag is .Text) || st.list[st.of[c].to_u64()].display != d) { c = src.dom.nodes[c].end.to_u64() }
+    c
+}
+
+/// The rows of section `c` of table `table`.
+priv fn bxs_group(mut t: BxsState, src: Source, st: Styles, c: u64, table: u32, mut row: u32) {
+    bxs_row_shut(mut t, mut row)
+    bxs_rows(mut t, src, st, c + 1, src.dom.nodes[c].end.to_u64(), table, c.to_u32() + 1, mut row)
+    bxs_row_shut(mut t, mut row)
+}
+
+/// The nodes `from..stop` as rows of table `table`; `row` is a made-up row while cells go into it. `within` is 1 + the
+/// section they stand in, 0 for the table itself: only there do sections and captions stand, and elsewhere they are
+/// put in a cell like anything else.
+///
+/// The first header section goes over all rows and the first footer section under them, wherever they are written:
+/// that is how mail turns two stacked columns round on a phone.
+priv fn bxs_rows(mut t: BxsState, src: Source, st: Styles, from: u64, stop: u64, table: u32, within: u32, mut row: u32) {
+    let head = if within == 0 { bxs_first(src, st, from, stop, .HeadGroup) } else { stop }
+    let foot = if within == 0 { bxs_first(src, st, from, stop, .FootGroup) } else { stop }
+    if head < stop { bxs_group(mut t, src, st, head, table, mut row) }
+    let c = from
+    while c < stop {
+        let n = src.dom.nodes[c]
+        let s = t.tree.styles[st.of[c].to_u64()]
+        let text = n.tag is .Text
+        if text && src.dom.words(n.text).trim_view().len() == 0 { () }
+        else if !text && (s.display is .None | .Column | .ColumnGroup) { () }
+        else if !text && within == 0 && bxs_section(s.display) {
+            if c == head || c == foot { bxs_row_shut(mut t, mut row) } else { bxs_group(mut t, src, st, c, table, mut row) }
+        }
+        else if !text && (s.display is .Row) {
+            bxs_row_shut(mut t, mut row)
+            let r = bxs_open(mut t, Box { kind: .Row, stand: .Part, node: c.to_u32(), style: st.of[c], parent: table, num: within })
+            bxs_cells(mut t, src, st, c + 1, n.end.to_u64(), r)
+            bxs_shut(mut t, r)
+            bxs_part(mut t, .Line)
+        }
+        else if !text && within == 0 && (s.display is .Caption) {
+            bxs_row_shut(mut t, mut row)
+            bxs_element(mut t, src, st, c, table, .Part)
+        }
+        else {
+            // Cells and anything else that has no row.
+            let e = c
+            while e < stop {
+                let m = src.dom.nodes[e]
+                let d = t.tree.styles[st.of[e].to_u64()].display
+                if !(m.tag is .Text) && ((d is .Row) || (within == 0 && (bxs_section(d) || (d is .Caption)))) { break }
+                e = m.end.to_u64()
+            }
+            if row == NONE {
+                let style = bxs_plain(mut t, t.tree.boxes[table.to_u64()].style)
+                row = bxs_open(mut t, Box { kind: .Row, stand: .Part, style, parent: table, num: within })
+            }
+            bxs_cells(mut t, src, st, c, e, row)
+            c = e
+            continue
+        }
+        c = n.end.to_u64()
+    }
+    if foot < stop { bxs_group(mut t, src, st, foot, table, mut row) }
+}
+
+/// The nodes `from..stop` as cells of `row`: each cell as it is, and each stretch of anything else in one
+/// made-up cell.
+priv fn bxs_cells(mut t: BxsState, src: Source, st: Styles, from: u64, stop: u64, row: u32) {
+    let c = from
+    while c < stop {
+        let n = src.dom.nodes[c]
+        let d = t.tree.styles[st.of[c].to_u64()].display
+        let text = n.tag is .Text
+        if (text && src.dom.words(n.text).trim_view().len() == 0) || (!text && (d is .None)) {
+            c = n.end.to_u64()
+            continue
+        }
+        if !text && (d is .Cell) {
+            bxs_element(mut t, src, st, c, row, .Part)
+            t.gap = .Tab
+            c = n.end.to_u64()
+            continue
+        }
+        let style = bxs_plain(mut t, t.tree.boxes[row.to_u64()].style)
+        t.spaced = true
+        let ix = bxs_open(mut t, Box { kind: .Flow, stand: .Part, style, parent: row })
+        let open: u32 = NONE
+        // Up to the next real cell: a table made up in this one takes the parts of tables it finds, and that is none.
+        let e = bxs_first(src, st, c, stop, .Cell)
+        while c < e { c = bxs_flow_one(mut t, src, st, c, e, ix, mut open) }
+        bxs_flow_shut(mut t, mut open)
+        bxs_shut(mut t, ix)
+        t.gap = .Tab
+    }
+}
+
+/// Whether list item `b` has its marker on its first line.
+pub fn holds_marker(t: Tree, b: u64) -> bool { (t.style(b).display is .ListItem) && t.style(b).bullet_inside && t.boxes[b].pieces.n > 0 }
+
+/// The room on the first line of lines box `b` that the marker of the list item it is, or starts, takes.
+pub fn marker_room(t: Tree, b: u64) -> f32 {
+    let x = t.boxes[b]
+    let k = if x.node == NONE && x.parent != NONE && x.parent.to_u64() + 1 == b { x.parent.to_u64() } else { b }
+    if holds_marker(t, k) { t.pieces[t.boxes[k].pieces.at.to_u64()].w } else { 0.0 }
+}
+
+/// Builds the boxes of a message under one cascade: `Tree.boxes`, the text in reading order and its
+/// pieces, without a width on anything; measure.blood takes those, and table.blood lays the grids.
+///
+/// The text is what copying the whole message gives. A picture is not in it, a list's markers are not,
+/// a line that only wraps is one line, and what is not displayed is nowhere.
+pub fn build_boxes(src: Source, st: Styles) -> Tree {
+    let nodes = src.dom.nodes.len()
+    let blocky = std.Vec.filled<bool>(nodes, false)
+    let i = nodes
+    while i > 1 {
+        i -= 1
+        let n = src.dom.nodes[i]
+        if n.tag is .Text { continue }
+        let s = st.list[st.of[i].to_u64()]
+        if s.display is .None { continue }
+        let up = n.parent.to_u64()
+        if (s.float is .None) && (s.display.is_block() || ((s.display is .Inline) && blocky[i])) { blocky[up] = true }
+    }
+    let natural: Vec<Area> = []
+    for m in src.images { natural.push(if m.src.len() == 0 { NEVER } else { Area { w: m.px_w.to_f32(), h: m.px_h.to_f32() } }) }
+    let plain = std.Vec.filled<u32>(st.list.len(), NONE)
+    let tree = Tree { natural, truncated: src.dom.truncated || src.rules.truncated }
+    for s in st.list { tree.styles.push(s) }
+    for b in st.backs { tree.backs.push(b) }
+    let t = BxsState { tree, blocky, plain, out: std.bytes.Bytes.with_capacity(src.dom.text.len() / 4) }
+    // The page: Gmail's own wrapper, which holds in the margins of what stands in it.
+    let plain0 = bxs_plain(mut t, st.of[0])
+    let page = bxs_open(mut t, Box { kind: .Flow, style: plain0 })
+    if !(st.list[st.of[0].to_u64()].display is .None) { bxs_element(mut t, src, st, 0, page, .Block) }
+    bxs_shut(mut t, page)
+    t.tree.text = t.out.to_str() ?? ""
+    let turned = t.turned
+    let BxsState { tree: made, .. } = move t
+    if turned { for b in 0..made.boxes.len() { if made.boxes[b].kind is .Lines { run_levels(mut made, src, b) } } }
+    made
+}

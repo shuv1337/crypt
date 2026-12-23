@@ -11,6 +11,8 @@ pub struct Photos {
     capture: bool = false
     can_download: bool = false
     warm: Vec<PhotoPlan> = []
+    /// Sizes to be kept for the next time, of the parts of messages read since.
+    notes: Vec<PhotoNote> = []
     busy: bool = false
     route: str = "Unknown"
     checked: u64 = 0
@@ -79,6 +81,7 @@ fn photo_answer(mut s: Shell, ask: PhotoAsk, tag: str, data: std.json.Value) -> 
             m.images_allowed = false
             m.image_bytes = 0
             if m.images == PhotoChoice.Show && ((ask is .Auto { on } && !on) || ask is .Remove { .. }) { m.images = .Ask }
+            if (ask is .Auto { on } && on) || ask is .Add { .. } { page_free(mut m, s.clock.now_ms + PAGE_ASKED_MS) }
             m.doc_rev += 1
         }
         red_refresh(mut s)
@@ -150,7 +153,10 @@ fn photo_step(mut s: Shell, step: PhotoStep) {
             s.photos.generation += 1
             // A new explicit opening may use the cache again. Ordinary
             // retry and redraw never reset the per-opening byte limit.
-            if show { s.reader.messages[i].image_bytes = 0 }
+            if show {
+                s.reader.messages[i].image_bytes = 0
+                page_free(mut s.reader.messages[i], s.clock.now_ms + PAGE_ASKED_MS)
+            }
             s.reader.messages[i].images = if show { .Show } else { .Hide }
             s.reader.messages[i].doc_rev += 1
         }
@@ -197,4 +203,5 @@ fn photo_retry(mut s: Shell, epoch: u64, message: str) {
         }
     }
     s.reader.messages[at].doc_rev += 1
+    page_free(mut s.reader.messages[at], s.clock.now_ms + PAGE_ASKED_MS)
 }

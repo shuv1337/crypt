@@ -1,0 +1,142 @@
+/// Pictures: how large one is set. What the sender states always holds, so a picture that arrives late
+/// fills the room kept for it and nothing moves; what is not stated comes from the picture's own size
+/// when that is known, and from a fixed rule when it is not.
+namespace page
+
+/// The size of a picture with neither side stated that is not known yet: the rule the reader has always
+/// had, `paper.picture_box`'s.
+priv const PIC_W: f32 = 320.0
+priv const PIC_H: f32 = 180.0
+/// One that states a width alone is taken to be half as tall, but no flatter than this: a small one is an icon.
+priv const PIC_ICON: f32 = 64.0
+
+/// The size in `Tree.natural` of a picture that will never come, because the message gives it no address: a side it states
+/// holds, and the other is nothing, as in a browser. No room is kept for it.
+pub const NEVER: Area = Area { w: -1.0, h: -1.0 }
+
+/// The least a tight picture asks for (`Style.tight`). A smaller one is a mark beside a word, and keeps its size.
+priv const PIC_LEAST: f32 = 64.0
+
+/// The width and height of a picture box's content, for stated sides `w` and `h` (below 0: not stated) and
+/// its own size `own`. One stated side alone keeps the picture's shape.
+priv fn pic_shape(own: Area, w: f32, h: f32) -> Area {
+    let known = own.w > 0.0 && own.h > 0.0
+    if w >= 0.0 && h >= 0.0 { return Area { w, h } }
+    if own.w < 0.0 { return Area { w: greater(0.0, w), h: greater(0.0, h) } }
+    if w >= 0.0 { return Area { w, h: if known { w * own.h / own.w } else { greater(w * 0.5, lesser(w, PIC_ICON)) } } }
+    if h >= 0.0 { return Area { w: if known { h * own.w / own.h } else { h * 2.0 }, h } }
+    if known { own } else { Area { w: PIC_W, h: PIC_H } }
+}
+
+/// The same once the height is held to `min-height` and `max-height`: a picture that states no width keeps its shape.
+priv fn pic_held(s: Style, own: Area, base: f32, down: f32, w: f32, h: f32) -> Area {
+    let a = pic_shape(own, w, h)
+    let tall = greater(0.0, held_height(s, base, down, a.h + down) - down)
+    if w < 0.0 && tall != a.h { pic_shape(own, -1.0, tall) } else { a }
+}
+
+priv fn pic_own(t: Tree, b: u64) -> Area {
+    let i = t.boxes[b].image
+    if i == 0 || (i - 1).to_u64() >= t.natural.len() { Area {} } else { t.natural[(i - 1).to_u64()] }
+}
+
+/// What a picture asks for: its width as it would be set in all the room there is. A percentage width or
+/// maximum makes its least 0, which is why `max-width: 100%` pictures shrink inside tables.
+pub fn picture_bounds(t: Tree, b: u64) -> Bounds {
+    let s = t.style(b)
+    let inset = insets(s, 0.0, .None)
+    let w = if s.w.is_part() { -1.0 } else { stated_width(s, 0.0, inset.across()) }
+    let h = stated_height(s, -1.0, inset.down())
+    let a = pic_held(s, pic_own(t, b), -1.0, inset.down(), if w < 0.0 { w } else { w - inset.across() }, if h < 0.0 { h } else { h - inset.down() })
+    let max = a.w
+    if !s.max_w.is_auto() && !s.max_w.is_part() { max = lesser(max, s.max_w.of(0.0)) }
+    Bounds { min: if s.w.is_part() || s.max_w.is_part() { 0.0 } else if s.tight { lesser(max, PIC_LEAST) } else { max }, max }
+}
+
+/// Sets the size of picture `b` in `room`.
+pub fn lay_picture(mut l: Layout, t: Tree, b: u64, room: Room) {
+    let s = t.style(b)
+    let inset = insets(s, room.w, room.pens)
+    let w = stated_width(s, room.w, inset.across())
+    let h = stated_height(s, room.h, inset.down())
+    if room.set_w >= 0.0 { w = room.set_w }
+    let own = pic_own(t, b)
+    let a = pic_held(s, own, room.h, inset.down(), if w < 0.0 { w } else { w - inset.across() }, if h < 0.0 { h } else { h - inset.down() })
+    let held = held_width(s, room.w, inset.across(), a.w + inset.across())
+    if h < 0.0 && held != a.w + inset.across() { a = pic_shape(own, held - inset.across(), -1.0) }
+    let tall = held_height(s, room.h, inset.down(), a.h + inset.down())
+    // A tight one keeps to its room, and its shape, also when it states a height for a width it does not get.
+    if s.tight && room.set_w < 0.0 {
+        let most = greater(inset.across(), room.w - margins(s, room.w).across())
+        let was = if h < 0.0 { held } else { a.w + inset.across() }
+        held = lesser(held, most)
+        if held < was && a.w > 0.0 { tall = inset.down() + greater(0.0, tall - inset.down()) * (held - inset.across()) / (was - inset.across()) }
+    }
+    l.geo[b].w = held
+    l.geo[b].h = tall
+    l.geo[b].inset = inset
+}
+
+/// How a JPEG's camera was held: its EXIF orientation, 1 (upright) to 8. From 5 up it lies on its side, and its
+/// width and height are to be swapped wherever a host says how large it is. Decoders leave the pixels as they are stored;
+/// `stand_up` turns them. 1 for anything that is not a JPEG that says so.
+pub fn picture_turn(raw: [u8]) -> u8 {
+    if raw.len < 4 || raw[0] != 255 || raw[1] != 216 { return 1 }
+    let i: u64 = 2
+    while i + 4 <= raw.len && raw[i] == 255 {
+        let mark = raw[i + 1]
+        let end = i + 2 + pic_word(raw, i + 2, true)
+        // The picture itself starts: what describes it comes before.
+        if mark == 218 || end <= i + 2 || end > raw.len { return 1 }
+        if mark == 225 && end >= i + 18 && std.bytes.eq(raw[i + 4..i + 10], b"Exif\0\0") { return pic_exif(raw[i + 10..end]) }
+        i = end
+    }
+    1
+}
+
+priv fn pic_word(raw: [u8], i: u64, big: bool) -> u64 {
+    if i + 2 > raw.len { return 0 }
+    if big { raw[i].to_u64() * 256 + raw[i + 1].to_u64() } else { raw[i + 1].to_u64() * 256 + raw[i].to_u64() }
+}
+
+/// The orientation in the first directory of a TIFF header, 1 when it has none.
+priv fn pic_exif(t: [u8]) -> u8 {
+    let big = t[0] == 'M'
+    let high = pic_word(t, if big { 4 } else { 6 }, big)
+    let at = pic_word(t, if big { 6 } else { 4 }, big)
+    if high != 0 { return 1 }
+    for k in 0..pic_word(t, at, big) {
+        let e = at + 2 + k * 12
+        if e + 12 > t.len { return 1 }
+        if pic_word(t, e, big) != 274 { continue }
+        let v = pic_word(t, e + 8, big)
+        return if v >= 1 && v <= 8 { v.to_u8() } else { 1 }
+    }
+    1
+}
+
+/// The RGBA pixels of a picture stored `w` by `h`, turned upright; `turn` is what `picture_turn` said. From 5 up the result
+/// is `h` wide and `w` tall.
+pub fn stand_up(pixels: [u8], w: u64, h: u64, turn: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if w == 0 || h == 0 || pixels.len < w * h * 4 { return out }
+    out.reserve(w * h * 4)
+    let side = turn >= 5
+    for y in 0..if side { w } else { h } {
+        for x in 0..if side { h } else { w } {
+            let (a, b) = match turn {
+                2 => (w - 1 - x, y)
+                3 => (w - 1 - x, h - 1 - y)
+                4 => (x, h - 1 - y)
+                5 => (y, x)
+                6 => (y, h - 1 - x)
+                7 => (w - 1 - y, h - 1 - x)
+                8 => (w - 1 - y, x)
+                _ => (x, y)
+            }
+            let i = (b * w + a) * 4
+            for k in 0..4u64 { out.push(pixels[i + k]) }
+        }
+    }
+    out
+}

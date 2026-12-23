@@ -248,6 +248,8 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
     }
     let active = ActivePull.None
     defer active_pull_flush_close(mut db, move active)
+    let parked = ParkedPulls.none()
+    defer parked_pulls_close(move parked)
     loop {
         if !(active is .None) && rx.len() == 0 && !rx.is_closed() {
             let step_now = wall_ms()
@@ -257,6 +259,7 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
                 svc_rev = post.revision(mut db)?
                 if host != 0 && !emit_mail(tx, host, .Notice { frame: "{\"type\":\"refresh_required\"}" }) { break }
             }
+            if step.parked { active_pull_park(mut active, mut parked) }
             if step.done {
                 let end_path = post.path_state(mut db)?
                 due = autosync_next_wake(mut db, logins, sched, next_mail(mut db, mut age)?)?
@@ -265,8 +268,9 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
             continue
         }
         let work = try { rx.recv()? } catch { std.sync.ChannelClosed {} => break }
-        if active_pull_conflicts(active, work) {
+        if active_pull_conflicts(active, parked, work) {
             active_pull_flush_and_drop(mut db, mut active)
+            active_pull_unpark(mut parked)
             svc_rev = post.revision(mut db)?
         }
         let _ = idle_drain(idle_ev, mut sched, wall_ms())
@@ -280,7 +284,7 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
                 let checked = if demo { "{\"ok\":\"Idle\",\"next\":0}" }
                 else {
                     sched.enabled = true
-                    autosync_turn_json(autosync_tick_interactive(mut db, mut logins, mut sched, profile_dir, wall_ms(), mut active, rx)?)
+                    autosync_turn_json(autosync_tick_interactive(mut db, mut logins, mut sched, profile_dir, wall_ms(), mut active, mut parked, rx)?)
                 }
                 let _ = idle_drain(idle_ev, mut sched, wall_ms())
                 let end_path = post.path_state(mut db)?
@@ -332,10 +336,10 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
                     else if prepared is .Some(v) { v.clone() }
                     else if compat is .Some(v) { v.clone() }
                     else {
-                        let first = connected_request(mut db, mut logins, json) ?? local_request(mut db, json)
+                        let first = autosync_request(mut db, mut logins, sched, json)? ?? local_request(mut db, json)
                         if !demo && online_now && profile_dir != "" && kc_is_auth_error(first) &&
                             kc_command_is_read(json) && kc_refresh_any_oauth(mut db, profile_dir, mut logins) {
-                            connected_request(mut db, mut logins, json) ?? first.clone()
+                            autosync_request(mut db, mut logins, sched, json)? ?? first.clone()
                         } else { first }
                     }
                 if answer == "{\"ok\":\"Configured\"}" && (json.contains("\"SetForeground\":true") || json.contains("\"NetworkChanged\"")) {

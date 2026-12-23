@@ -1,0 +1,343 @@
+/// Which way text runs: Unicode's bidirectional rules (UAX 9) for the lines of one box. What reads from right
+/// to left comes out as levels on the pieces of its text, odd for right to left; inline.blood turns each line
+/// by them once it knows what stands on it. Mail with nothing of the kind never gets here.
+///
+/// Left out: the marks that embed or override (U+202A to U+202E), which count for nothing here.
+/// TODO(bidi): brackets alone in a piece are not mirrored: the toolkit draws a piece as it would alone.
+namespace page
+
+/// What a character does to the direction of the text round it.
+@derive(Copy, Eq)
+priv enum BdiKind {
+    Left
+    Right
+    /// A letter of Arabic: right to left, and digits after it are Arabic numbers.
+    Arabic
+    Number
+    ArabicNumber
+    /// "+" and "-"; "$" and "%"; "." and ":", each part of a number it touches in its own way.
+    Sign
+    Unit
+    Between
+    /// Goes with the character before it: accents, joiners.
+    Mark
+    /// Takes the direction round it: spaces, punctuation, a picture.
+    Neutral
+    /// The edges of an inline box with a direction of its own (`dir`), and the end of a paragraph.
+    Enter
+    Leave
+    Stop
+}
+
+/// One character, or what stands between two.
+@derive(Copy)
+priv struct BdiUnit {
+    kind: BdiKind
+    /// In `Tree.text`; `len` is 0 when it is no character.
+    at: u32
+    len: u32 = 0
+    /// `Enter`: 1 when the text in it runs from right to left. Then, for all, the level it comes to.
+    level: u8 = 0
+    /// The character, when it is a bracket.
+    c: u32 = 0
+}
+
+/// A piece's level sits above its flags. The last bit says that the space after it is on a lower level than it,
+/// as between two numbers in Hebrew text.
+priv const BDI_SHIFT: u8 = 5
+priv const BDI_LOWER: u8 = 128
+
+/// How deep the direction of a piece is nested: even runs from left to right, odd from right to left.
+pub fn Piece.level(p: Piece) -> u8 { (p.flags >> BDI_SHIFT) & 3 }
+
+/// `Piece.level` as it stands in the flags: what a part cut from `p` has to be given.
+pub fn Piece.turn(p: Piece) -> u8 { p.flags & (3 << BDI_SHIFT) }
+
+/// The level of the space between piece `p` and what comes after it, on level `next`.
+pub fn Piece.level_after(p: Piece, next: u8) -> u8 {
+    let own = p.level()
+    if (p.flags & BDI_LOWER) == 0 { own } else { std.num.min<u8>(own - 1, next) }
+}
+
+priv fn bdi_kind(c: u32) -> BdiKind {
+    if c < 0x80 {
+        return match c.to_u8() {
+            '0'..='9' => .Number
+            'A'..='Z' | 'a'..='z' => .Left
+            '+' | '-' => .Sign
+            '#' | '$' | '%' => .Unit
+            ',' | '.' | '/' | ':' => .Between
+            _ => .Neutral
+        }
+    }
+    match c {
+        0xa0 | 0x202f | 0x2044 | 0x060c => .Between
+        0xa2..=0xa5 | 0xb0 | 0xb1 | 0x066a | 0x2030..=0x2034 | 0x20a0..=0x20cf => .Unit
+        0xb2 | 0xb3 | 0xb9 | 0x06f0..=0x06f9 => .Number
+        0xaa | 0xb5 | 0xba => .Left
+        0xad | 0x0300..=0x036f | 0x200b..=0x200d | 0x202a..=0x202e | 0x2060..=0x206f | 0xfe00..=0xfe0f | 0xfeff => .Mark
+        0x0591..=0x05bd | 0x05bf | 0x05c1 | 0x05c2 | 0x05c4 | 0x05c5 | 0x05c7 | 0xfb1e => .Mark
+        0x0610..=0x061a | 0x064b..=0x065f | 0x0670 | 0x06d6..=0x06dc | 0x06df..=0x06e4 | 0x06e7 | 0x06e8 | 0x06ea..=0x06ed => .Mark
+        0x80..=0xbf | 0xd7 | 0xf7 | 0x0606 | 0x0607 | 0x060e | 0x060f | 0x06de | 0x06e9 => .Neutral
+        0x0600..=0x0605 | 0x0660..=0x0669 | 0x066b | 0x066c | 0x06dd => .ArabicNumber
+        0x200f | 0x0590..=0x05ff | 0x07c0..=0x085f | 0xfb1d..=0xfb4f | 0x10800..=0x10fff | 0x1e800..=0x1efff => .Right
+        0x0608..=0x07bf | 0x0860..=0x08ff | 0xfb50..=0xfdff | 0xfe70..=0xfefe => .Arabic
+        0x2000..=0x200a | 0x2010..=0x205f | 0x2190..=0x2bff | 0x2e00..=0x2e7f | 0x3000..=0x3020 | 0x3030 => .Neutral
+        0xff01..=0xff0f | 0xff1a..=0xff20 | 0x1f000..=0x1fbff => .Neutral
+        _ => .Left
+    }
+}
+
+/// Whether `c` reads from right to left, so that the lines it stands on have to be looked at here.
+pub fn runs_left(c: u32) -> bool { c >= 0x590 && (bdi_kind(c) is .Right | .Arabic | .ArabicNumber) }
+
+/// Which way the first letter of `s` that has a direction runs: true from right to left. `None` when it has none.
+pub fn first_way(s: str) -> Option<bool> {
+    let i: u64 = 0
+    while i < s.len() {
+        let (c, n) = paper.char_at(s, i)
+        match bdi_kind(c) {
+            .Left => return .Some(false)
+            .Right | .Arabic => return .Some(true)
+            _ => ()
+        }
+        i += n
+    }
+    .None
+}
+
+/// The bracket that closes `c`, 0 when it opens none.
+priv fn bdi_mate(c: u32) -> u32 {
+    match c {
+        0x28 => 0x29
+        0x5b => 0x5d
+        0x7b => 0x7d
+        _ => 0
+    }
+}
+
+priv fn bdi_stop(mut u: Vec<BdiUnit>, t: Tree, open: Vec<u64>, at: u32) {
+    // A direction that is open goes on in the next paragraph.
+    for _k in open { u.push(BdiUnit { kind: .Leave, at }) }
+    u.push(BdiUnit { kind: .Stop, at })
+    for k in open { u.push(BdiUnit { kind: .Enter, at, level: if t.style(k).rtl { 1 } else { 0 } }) }
+}
+
+/// Gives the text on the lines of box `b` its levels: `Piece.level`, on pieces cut where it changes, and the
+/// same for what else stands there, whose level is that of a piece of no length made for it.
+pub fn run_levels(mut t: Tree, src: Source, b: u64) {
+    let base: u8 = if t.style(b).rtl { 1 } else { 0 }
+    let u: Vec<BdiUnit> = []
+    let texts: Vec<u64> = []
+    // The boxes that are one thing on the line, and which unit each is.
+    let atoms: Vec<u64> = []
+    let marks: Vec<u64> = []
+    let open: Vec<u64> = []
+    let any = base == 1
+    let at: u32 = t.boxes[b].at
+    let c = b + 1
+    let stop = t.boxes[b].end.to_u64()
+    while c <= stop {
+        while open.len() > 0 && t.boxes[open[open.len() - 1]].end.to_u64() <= c {
+            u.push(BdiUnit { kind: .Leave, at })
+            open.truncate(open.len() - 1)
+        }
+        if c == stop { break }
+        let x = t.boxes[c]
+        match x.kind {
+            .Text => {
+                texts.push(c)
+                at = x.at
+                while at < x.stop {
+                    let (ch, n) = paper.char_at(t.text, at.to_u64())
+                    if ch == 10 { bdi_stop(mut u, t, open, at) }
+                    else {
+                        if runs_left(ch) { any = true }
+                        u.push(BdiUnit { kind: bdi_kind(ch), at, len: n.to_u32(), c: if ch < 0x80 { ch } else { 0 } })
+                    }
+                    at += n.to_u32()
+                }
+                c += 1
+            }
+            .Break => {
+                bdi_stop(mut u, t, open, at)
+                c += 1
+            }
+            .Inline => {
+                let own = t.style(c).rtl
+                if own != t.style(x.parent.to_u64()).rtl && x.node != NONE && (src.dom.attr(src.dom.nodes[x.node.to_u64()], .Dir) is .Some(_)) {
+                    if own { any = true }
+                    u.push(BdiUnit { kind: .Enter, at, level: if own { 1 } else { 0 } })
+                    open.push(c)
+                }
+                c += 1
+            }
+            _ => {
+                if !(x.stand is .Left | .Right) {
+                    atoms.push(c)
+                    marks.push(u.len())
+                    u.push(BdiUnit { kind: .Neutral, at })
+                }
+                c = x.end.to_u64()
+            }
+        }
+    }
+    if !any { return }
+    let i: u64 = 0
+    while i < u.len() { i = bdi_run(mut u, i, base) + 1 }
+    for k in 0..atoms.len() {
+        let flags = bdi_flags(u[marks[k]].level)
+        let own = t.boxes[atoms[k]].pieces
+        if own.n > 0 { t.pieces[own.at.to_u64()].flags = flags }
+        else {
+            t.boxes[atoms[k]].pieces = Slice { at: t.pieces.len().to_u32(), n: 1 }
+            t.pieces.push(Piece { at, len: 0, flags })
+        }
+    }
+    let k: u64 = 0
+    for c in texts { bdi_cut(mut t, u, mut k, c, base) }
+}
+
+priv fn bdi_flags(level: u8) -> u8 {
+    // No more than two bits: what is nested deeper keeps its direction.
+    let v = if level > 3 { 2 + (level & 1) } else { level }
+    v << BDI_SHIFT
+}
+
+/// Cuts the pieces of text box `c` where their level changes. `k` is how far in `u` the boxes before it came.
+priv fn bdi_cut(mut t: Tree, u: Vec<BdiUnit>, mut k: u64, c: u64, base: u8) {
+    let old = t.boxes[c].pieces
+    let first = t.pieces.len()
+    for i in old.at.to_u64()..(old.at + old.n).to_u64() {
+        let p = t.pieces[i]
+        let stop = p.at + p.len
+        while k < u.len() && (u[k].len == 0 || u[k].at < p.at) { k += 1 }
+        let from = p.at
+        let level = if k < u.len() && u[k].at == p.at { u[k].level } else { base }
+        while k < u.len() && u[k].at < stop {
+            if u[k].len > 0 && u[k].level != level {
+                if t.pieces.len() < MAX_PIECES { t.pieces.push(Piece { at: from, len: u[k].at - from, flags: (p.flags & (PIECE_CUT | PIECE_SOFT)) | bdi_flags(level) }) }
+                from = u[k].at
+                level = u[k].level
+            }
+            k += 1
+        }
+        let lower = p.len > 0 && k < u.len() && u[k].at == stop && u[k].level < level
+        if t.pieces.len() < MAX_PIECES { t.pieces.push(Piece { at: from, len: stop - from, flags: p.flags | bdi_flags(level) | (if lower { BDI_LOWER } else { 0 }) }) }
+        else { t.truncated = true }
+    }
+    t.boxes[c].pieces = Slice { at: first.to_u32(), n: (t.pieces.len() - first).to_u32() }
+}
+
+/// Levels for the units from `from` to the one that ends this direction or its paragraph, whose index is
+/// returned. What has a direction of its own inside is one neutral thing here. As deep as boxes are nested.
+priv fn bdi_run(mut u: Vec<BdiUnit>, from: u64, level: u8) -> u64 {
+    let own: Vec<u64> = []
+    let i = from
+    while i < u.len() && !(u[i].kind is .Leave | .Stop) {
+        own.push(i)
+        if u[i].kind is .Enter {
+            let inner = if (u[i].level & 1) == (level & 1) { level + 2 } else { level + 1 }
+            u[i].kind = .Neutral
+            i = bdi_run(mut u, i + 1, if inner > 100 { inner - 2 } else { inner })
+            if i < u.len() && (u[i].kind is .Leave) {
+                u[i].level = level
+                i += 1
+            }
+        } else { i += 1 }
+    }
+    bdi_rules(mut u, own, level)
+    i
+}
+
+/// The rules themselves, for the units `own` of `u` on `level`. Every step is one pass.
+priv fn bdi_rules(mut u: Vec<BdiUnit>, own: Vec<u64>, level: u8) {
+    let n = own.len()
+    let base: BdiKind = if (level & 1) == 1 { .Right } else { .Left }
+    // Marks go with what is before them; digits after Arabic letters are Arabic (W1 to W3).
+    let strong = base
+    let before = base
+    for i in own {
+        if u[i].kind is .Mark { u[i].kind = before }
+        else if (u[i].kind is .Number) && (strong is .Arabic) { u[i].kind = .ArabicNumber }
+        else if u[i].kind is .Left | .Right | .Arabic { strong = u[i].kind }
+        if u[i].kind is .Arabic { u[i].kind = .Right }
+        before = u[i].kind
+    }
+    // One separator between two numbers is part of them; units beside one too (W4, W5).
+    for k in 1..n {
+        if k + 1 >= n { break }
+        let x = u[own[k - 1]].kind
+        if !(x is .Number | .ArabicNumber) || x != u[own[k + 1]].kind { continue }
+        if (u[own[k]].kind is .Between) || ((u[own[k]].kind is .Sign) && (x is .Number)) { u[own[k]].kind = x }
+    }
+    let k: u64 = 0
+    while k < n {
+        if !(u[own[k]].kind is .Unit) {
+            k += 1
+            continue
+        }
+        let e = k
+        while e < n && (u[own[e]].kind is .Unit) { e += 1 }
+        let number = (k > 0 && (u[own[k - 1]].kind is .Number)) || (e < n && (u[own[e]].kind is .Number))
+        for j in k..e { u[own[j]].kind = if number { .Number } else { .Neutral } }
+        k = e
+    }
+    // Digits after Latin letters are as those (W6, W7). Then brackets, both ways round as what is in them (N0).
+    strong = base
+    let lefts: u32 = 0
+    let rights: u32 = 0
+    let open: Vec<BdiOpen> = []
+    for i in own {
+        if u[i].kind is .Sign | .Between { u[i].kind = .Neutral }
+        if (u[i].kind is .Number) && (strong is .Left) { u[i].kind = .Left }
+        if u[i].kind is .Left | .Right { strong = u[i].kind }
+        if u[i].kind is .Left { lefts += 1 } else if u[i].kind is .Right | .Number | .ArabicNumber { rights += 1 }
+        let mate = bdi_mate(u[i].c)
+        if mate != 0 {
+            if open.len() < 63 { open.push(BdiOpen { mate, unit: i, strong: if rights + lefts == 0 { base } else { strong }, lefts, rights }) }
+            continue
+        }
+        if !(u[i].c == 0x29 || u[i].c == 0x5d || u[i].c == 0x7d) { continue }
+        let j = open.len()
+        while j > 0 && open[j - 1].mate != u[i].c { j -= 1 }
+        if j == 0 { continue }
+        let q = open[j - 1]
+        open.truncate(j - 1)
+        let l = lefts > q.lefts
+        let r = rights > q.rights
+        if !l && !r { continue }
+        let same = if base is .Left { l } else { r }
+        let other: BdiKind = if base is .Left { .Right } else { .Left }
+        let to = if !same && q.strong == other { other } else { base }
+        u[q.unit].kind = to
+        u[i].kind = to
+    }
+    // What is neutral goes with both sides when they agree, else with the level (N1, N2); then the levels.
+    before = base
+    k = 0
+    while k < n {
+        if !(u[own[k]].kind is .Neutral) {
+            before = if u[own[k]].kind is .Left { .Left } else { .Right }
+            k += 1
+            continue
+        }
+        let e = k
+        while e < n && (u[own[e]].kind is .Neutral) { e += 1 }
+        let after = base
+        if e < n { after = if u[own[e]].kind is .Left { .Left } else { .Right } }
+        for j in k..e { u[own[j]].kind = if before == after { before } else { base } }
+        k = e
+    }
+    for i in own {
+        u[i].level = match u[i].kind {
+            .Left => level + (level & 1)
+            .Right => level + 1 - (level & 1)
+            _ => level + 2 - (level & 1)
+        }
+    }
+}
+
+/// A bracket that is open: what closes it, and the strong characters counted before it.
+@derive(Copy)
+priv struct BdiOpen { mate: u32, unit: u64, strong: BdiKind, lefts: u32, rights: u32 }

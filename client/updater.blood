@@ -9,7 +9,7 @@
 /// - Never auto-replaces an unsigned/unbundled dev build.
 namespace crypt
 
-pub const APP_VERSION_DEFAULT: str = "0.2.7"
+pub const APP_VERSION_DEFAULT: str = "0.3.1"
 pub const APP_BUILD_DEFAULT: u64 = 0
 
 const UP_ORIGIN_STABLE: str = "https://anoma.ly"
@@ -32,7 +32,7 @@ pub enum UpdateStatus {
 pub struct AppInfo {
     bundled: bool = false
     signed: bool = false
-    version: str = "0.2.7"
+    version: str = "0.3.1"
     build: u64 = 0
     arch: str = "arm64"
     bundle_id: str = "ly.anoma.inbox"

@@ -25,12 +25,14 @@ pub fn ui_classic_draw(s: Shell, mut v: ui.slab.View<Act>) {
     let body = v.row("body", .Fill, .Fill, 0.0)
     v.spacer("lead", .Fixed(m.tray.x), .Fill)
     let tray = v.stack("tray", .Fixed(m.tray.w), .Fixed(m.tray.h))
-    v.style(ui.slab.Style { fill_color: .Some(k.tray), radius: 0.0, clip_children: true })
-    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, m.tray.w, 1.0), fill: k.hair })
+    let tk = tone_tray(s, m, k)
+    v.style(ui.slab.Style { fill_color: .Some(tk.tray), radius: 0.0, clip_children: true })
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, m.tray.w, 1.0), fill: tk.hair })
     if m.nav > 0.0 {
-        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 1.0, m.tray.h), fill: k.hair })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 1.0, m.tray.h), fill: tk.hair })
     }
     pane_tray_body(s, k, m, mut v)
+    tone_edge(s, m, k, mut v)
     v.end(move tray)
     v.end(move body)
     v.end(move frame)

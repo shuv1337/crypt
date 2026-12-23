@@ -1,0 +1,564 @@
+/// Where things are on a page: what a press, a selection, a find, a copy, a fold and a printer ask. All of
+/// it reads the `Page` alone. Only carets inside a word need a measure, and take the host's.
+///
+/// Bytes are of `Page.text` and run in reading order; places run in both directions, and Hebrew or Arabic runs
+/// against the bytes. So a stretch of text is cut into turns, each in one direction, laid out as the toolkit draws
+/// them, and every question about a place inside it is asked of a turn.
+namespace page
+
+// ---- Bays (display.blood fills `Page.bays`) ----
+
+/// The height box `b` has as a bay, `None` when it is none. Things that stand side by side are bays as tall as the
+/// tallest of them: under a short column its own last line is still meant, not the long column's beside it.
+pub fn bay_height(t: Tree, l: Layout, b: u64) -> Option<f32> {
+    let x = t.boxes[b]
+    let g = l.geo[b]
+    if b == 0 || is_cell(t, b) { return .Some(g.h) }
+    if (x.stand is .Block) || (x.kind is .Inline | .Text | .Break | .Picture | .Row) { return .None }
+    let up = t.boxes[x.parent.to_u64()]
+    if (x.stand is .Part) && !(up.kind is .Flex) { return .None }
+    let h = g.h
+    let c = x.parent.to_u64() + 1
+    // Few stand side by side; the bound is for a page made of floats.
+    let left: u64 = 64
+    while c < up.end.to_u64() && left > 0 {
+        let k = l.geo[c]
+        if (t.boxes[c].stand is .Left | .Right) == (x.stand is .Left | .Right) && !(t.boxes[c].kind is .Inline | .Text | .Break) && k.y < g.y + g.h && g.y < k.y + k.h { h = greater(h, k.y + k.h - g.y) }
+        c = t.boxes[c].end.to_u64()
+        left -= 1
+    }
+    .Some(h)
+}
+
+/// How far a point is outside a rectangle, across and down.
+priv fn qry_off(r: Rect, x: f32, y: f32) -> (f32, f32) {
+    (greater(0.0, greater(r.x - x, x - r.x - r.w)), greater(0.0, greater(r.y - y, y - r.y - r.h)))
+}
+
+priv fn qry_in(r: Rect, x: f32, y: f32) -> bool { x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h }
+
+/// Whether a point is inside clip `k` and those around it.
+priv fn qry_unclipped(p: Page, k: u32, x: f32, y: f32) -> bool {
+    let i = k
+    while i != 0 {
+        if !qry_in(p.clips[(i - 1).to_u64()].at, x, y) { return false }
+        i = p.clips[(i - 1).to_u64()].under
+    }
+    true
+}
+
+// ---- What a point means ----
+
+/// The block a point means: from the page inward, the bay it is in or else the nearest one with text, and in the last of
+/// them the nearest block. A block right in a bay and the bays inside it are held against each other by how far
+/// they are. `None` when the page has no text.
+pub fn Page.block_near(p: Page, x: f32, y: f32) -> Option<u32> {
+    if p.blocks.len() == 0 { return .None }
+    let live = std.Vec.filled<bool>(p.bays.len(), false)
+    for b in p.blocks {
+        let k = b.bay.to_u64()
+        while !live[k] {
+            live[k] = true
+            k = p.bays[k].up.to_u64()
+        }
+    }
+    let bay: u32 = 0
+    loop {
+        let block: Option<u32> = .None
+        let inner: Option<u32> = .None
+        let least = MAX_PX * 4.0
+        for i in 0..p.blocks.len() {
+            if p.blocks[i].bay != bay { continue }
+            let (dx, dy) = qry_off(p.blocks[i].at, x, y)
+            if dx + dy < least {
+                least = dx + dy
+                block = .Some(i.to_u32())
+            }
+        }
+        // Bays stand after the one around them. One the point is in wins over a block it is also in: it lies in that block.
+        for i in bay.to_u64() + 1..p.bays.len() {
+            if p.bays[i].up != bay || !live[i] { continue }
+            let (dx, dy) = qry_off(p.bays[i].at, x, y)
+            if dx + dy < least || (dx + dy == 0.0 && inner is .None) {
+                least = dx + dy
+                inner = .Some(i.to_u32())
+            }
+        }
+        let .Some(k) = inner else { return block }
+        bay = k
+    }
+}
+
+/// The text a point means: what is drawn right there, else the nearest line of its block, then the nearest stretch on it.
+pub fn Page.frag_near(p: Page, x: f32, y: f32) -> Option<u32> {
+    let best: Option<u32> = .None
+    let near_y = MAX_PX * 4.0
+    let near_x = MAX_PX * 4.0
+    // Tight lines overlap: the one whose middle is nearest.
+    for i in 0..p.frags.len() {
+        let f = p.frags[i]
+        if !qry_in(Rect { x: f.x, y: f.y, w: f.w, h: f.h }, x, y) { continue }
+        let off = std.f32.abs(y - f.y - f.h / 2.0)
+        if off < near_y {
+            near_y = off
+            best = .Some(i.to_u32())
+        }
+    }
+    if best is .Some(_) { return best }
+    let .Some(b) = p.block_near(x, y) else { return .None }
+    let s = p.blocks[b.to_u64()].frags
+    let i = s.at.to_u64()
+    let stop = (s.at + s.n).to_u64()
+    while i < stop {
+        let line = p.frags[i].line
+        let top = p.frags[i].y
+        let low = top + p.frags[i].h
+        let far = MAX_PX * 4.0
+        let pick = i
+        while i < stop && p.frags[i].line == line {
+            let f = p.frags[i]
+            top = lesser(top, f.y)
+            low = greater(low, f.y + f.h)
+            let dx = greater(0.0, greater(f.x - x, x - f.x - f.w))
+            if dx < far {
+                far = dx
+                pick = i
+            }
+            i += 1
+        }
+        let off = std.f32.abs(y - (top + low) / 2.0)
+        if off < near_y || (off == near_y && far < near_x) {
+            near_y = off
+            near_x = far
+            best = .Some(pick.to_u32())
+        }
+    }
+    best
+}
+
+// ---- Inside a stretch ----
+
+/// A page's measure as the toolkit's caret map asks for it.
+priv struct QrySpan<M: Measure> { m: view M, slot: u8, px: f32, letter: f32 }
+
+impl<M: Measure> ui.SpanWidth for QrySpan<M> {
+    fn width(s: Self, text: Vec<u8>, lo: u64, hi: u64) -> f32 {
+        let part = text.view_of()[lo..hi]
+        let n: u64 = 0
+        for i in 0..part.len { if (part[i] & 192) != 128 { n += 1 } }
+        let more = s.letter * n.to_f32()
+        let before = qry_joins(text, lo)
+        let after = qry_joins(text, hi)
+        if !before && !after { return Measure.width<M>(s.m, part, s.slot, s.px) + more }
+        // An Arabic letter is as wide as its place in the word makes it: a joiner stands for the letters left out.
+        let whole = std.bytes.Bytes.with_capacity(part.len + 6)
+        if before { whole.push_str("\u{200d}") }
+        whole.push_bytes(part)
+        if after { whole.push_str("\u{200d}") }
+        Measure.width<M>(s.m, whole.view_of(), s.slot, s.px) + more
+    }
+}
+
+/// Whether byte `at` stands between two letters of a word that are written joined.
+priv fn qry_joins(text: Vec<u8>, at: u64) -> bool {
+    if at < 2 || at >= text.len() { return false }
+    let i = at - 1
+    while i > 0 && (text[i] & 192) == 128 { i -= 1 }
+    // The first bytes of Arabic, Syriac and their supplements.
+    text[i] >= 0xd8 && text[i] <= 0xdd && text[at] >= 0xd8 && text[at] <= 0xdd
+}
+
+/// Characters `from..to` of a stretch, by their number: they stand together, one after another in one direction.
+@derive(Copy)
+priv struct QryTurn { from: u64, to: u64, x: f32, w: f32, back: bool }
+
+/// The places between the characters of one stretch, from its left edge: `at[i]` is a byte, `xs[i]` where it stands when
+/// it is inside its turn. At the edge of a turn the turn says where.
+priv struct QryStops {
+    at: Vec<u32> = []
+    xs: Vec<f32> = []
+    turns: Vec<QryTurn> = []
+}
+
+/// The class of character `i` in UAX 9, as the toolkit numbers them: letters 0 (forward), 1 and 2 (back, 2 Arabic),
+/// digits 3 and 4, 6 the signs that go with a digit ("$", "%").
+priv fn qry_class(text: str, s: QryStops, i: u64) -> u8 {
+    let (c, _) = paper.char_at(text, s.at[i].to_u64())
+    ui.bidi_class(c)
+}
+
+/// Which way character `i` of `n` runs by itself: 1 forward, 2 back, 0 with its neighbours.
+priv fn qry_way(text: str, s: QryStops, i: u64, n: u64) -> u8 {
+    match qry_class(text, s, i) {
+        0 | 3 | 4 => 1
+        1 | 2 => 2
+        6 => {
+            // It goes with the digits it touches, except after Arabic, whose digits take no signs.
+            let a = i
+            while a > 0 && qry_class(text, s, a) == 6 { a -= 1 }
+            let b = i
+            while b + 1 < n && qry_class(text, s, b) == 6 { b += 1 }
+            if qry_class(text, s, a) != 3 && qry_class(text, s, b) != 3 { return 0 }
+            while a > 0 && qry_class(text, s, a) > 2 { a -= 1 }
+            if qry_class(text, s, a) == 2 { 0 } else { 1 }
+        }
+        _ => 0
+    }
+}
+
+priv fn qry_stops<M: Measure>(p: Page, m: M, f: Frag) -> QryStops {
+    let s = QryStops {}
+    let k = p.looks[f.look.to_u64()]
+    let a = f.start.to_u64()
+    let e = f.end.to_u64()
+    let bytes: Vec<u64> = [0]
+    let mixed = false
+    let i = a
+    while i < e {
+        let (c, _) = paper.char_at(p.text, i)
+        if c >= 0x590 {
+            let kind = ui.bidi_class(c)
+            if kind == 1 || kind == 2 || kind == 4 { mixed = true }
+        }
+        s.at.push(i.to_u32())
+        i = std.num.min<u64>(std.text.next_grapheme(p.text, i), e)
+        bytes.push(i - a)
+    }
+    s.at.push(f.end)
+    let text = p.text[a..e].to_bytes()
+    let span = QrySpan<M> { m, slot: k.slot, px: k.size, letter: k.letter }
+    let n = bytes.len() - 1
+    if n == 0 || ui.bidi_offsets(span, text, bytes, mut s.xs) != n + 1 {
+        // Nothing here has a width: all of it is one step.
+        s.xs = std.Vec.filled<f32>(n + 1, 0.0)
+        s.xs[n] = f.w
+        s.turns.push(QryTurn { from: 0, to: n, x: 0.0, w: f.w, back: false })
+        return s
+    }
+    if !mixed {
+        s.turns.push(QryTurn { from: 0, to: n, x: 0.0, w: s.xs[n], back: false })
+        return s
+    }
+    // A caret between two turns has two places and the map gives one, so each turn is measured from inside itself.
+    let from: u64 = 0
+    while from < n {
+        let back = qry_back(p.text, s, from, n)
+        let to = from + 1
+        while to < n && qry_back(p.text, s, to, n) == back {
+            // Digits among Hebrew run forward like the Latin after them, but do not stand beside it.
+            if to > from + 1 && std.f32.abs(std.f32.abs(s.xs[to] - s.xs[to - 1]) - ui.SpanWidth.width(span, text, bytes[to - 1], bytes[to])) > 1.0 { break }
+            to += 1
+        }
+        let w = ui.SpanWidth.width(span, text, bytes[from], bytes[to])
+        let x = if to > from + 1 {
+            let first = ui.SpanWidth.width(span, text, bytes[from], bytes[from + 1])
+            if back { s.xs[from + 1] + first - w } else { s.xs[from + 1] - first }
+        } else if std.f32.abs(std.f32.abs(s.xs[to] - s.xs[from]) - w) < 1.0 { lesser(s.xs[from], s.xs[to]) }
+            // One character against the way of the text round it starts where that text ends.
+            else if back { s.xs[from] } else { s.xs[from] - w }
+        s.turns.push(QryTurn { from, to, x, w, back })
+        from = to
+    }
+    s
+}
+
+/// Whether character `i` runs back. One with no way of its own never stands at the edge of a turn against its
+/// surroundings, so the map has its two sides right.
+priv fn qry_back(text: str, s: QryStops, i: u64, n: u64) -> bool {
+    match qry_way(text, s, i, n) {
+        1 => false
+        2 => true
+        _ => s.xs[i + 1] < s.xs[i]
+    }
+}
+
+/// Where stop `i` of turn `k` is.
+priv fn qry_edge(s: QryStops, k: QryTurn, i: u64) -> f32 {
+    if i <= k.from { return if k.back { k.x + k.w } else { k.x } }
+    if i >= k.to { return if k.back { k.x } else { k.x + k.w } }
+    between(k.x, s.xs[i], k.x + k.w)
+}
+
+/// The byte a point selects from or to: the nearest gap between two characters of the stretch it means.
+pub fn Page.byte_at<M: Measure>(p: Page, m: M, x: f32, y: f32) -> u32 {
+    let .Some(i) = p.frag_near(x, y) else { return 0 }
+    let f = p.frags[i.to_u64()]
+    let s = qry_stops(p, m, f)
+    let off = x - f.x
+    let best = f.start
+    let least = MAX_PX * 4.0
+    let turn = MAX_PX * 4.0
+    for k in s.turns {
+        // The turn first: where two meet, each has a caret of its own there.
+        let away = greater(0.0, greater(k.x - off, off - k.x - k.w))
+        if away >= turn { continue }
+        turn = away
+        least = MAX_PX * 4.0
+        for j in k.from..k.to + 1 {
+            let d = std.f32.abs(qry_edge(s, k, j) - off)
+            if d < least {
+                least = d
+                best = s.at[j]
+            }
+        }
+    }
+    best
+}
+
+/// Where a caret in front of byte `at` stands: no width, as tall as its line's text. Between two stretches it stands at
+/// the end of the first when `at` is still in it, else at the start of the next.
+pub fn Page.caret<M: Measure>(p: Page, m: M, at: u32) -> Option<Rect> {
+    if p.frags.len() == 0 { return .None }
+    let i = p.frag_from(at)
+    if i == p.frags.len() || (p.frags[i].start > at && i > 0 && p.frags[i - 1].end == at) { i -= 1 }
+    let f = p.frags[i]
+    let s = qry_stops(p, m, f)
+    let x: f32 = 0.0
+    for k in s.turns {
+        if s.at[k.from] > at && k.from > 0 { break }
+        let j = k.from
+        while j < k.to && s.at[j] < at { j += 1 }
+        x = qry_edge(s, k, j)
+    }
+    .Some(Rect { x: f.x + x, y: f.y, w: 0.0, h: f.h })
+}
+
+/// The first stretch that ends after byte `at`; their number when none does.
+pub fn Page.frag_from(p: Page, at: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = p.frags.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if p.frags[mid].end <= at { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// The rectangles the bytes `from..to` cover, line by line in reading order: a selection's wash, a find's marks. What
+/// touches on one line is one rectangle; text of both directions may need several.
+pub fn Page.rects<M: Measure>(p: Page, m: M, from: u32, to: u32, mut out: Vec<Rect>) {
+    let line = NONE
+    let i = p.frag_from(from)
+    while i < p.frags.len() && p.frags[i].start < to {
+        let f = p.frags[i]
+        i += 1
+        if from <= f.start && to >= f.end {
+            qry_join(mut out, Rect { x: f.x, y: f.y, w: f.w, h: f.h }, f.line == line)
+            line = f.line
+            continue
+        }
+        let s = qry_stops(p, m, f)
+        for k in s.turns {
+            // Its characters that are at least partly in the range.
+            let a = k.from
+            while a < k.to && s.at[a + 1] <= from { a += 1 }
+            let b = k.to
+            while b > a && s.at[b - 1] >= to { b -= 1 }
+            if b <= a { continue }
+            let u = qry_edge(s, k, a)
+            let v = qry_edge(s, k, b)
+            let x = greater(0.0, lesser(u, v))
+            let w = lesser(f.w, greater(u, v)) - x
+            if !(w > 0.0) { continue }
+            qry_join(mut out, Rect { x: f.x + x, y: f.y, w, h: f.h }, f.line == line)
+            line = f.line
+        }
+    }
+}
+
+/// Adds `r` to `out`, as one with the last rectangle when both are on one line and no more than a space apart.
+priv fn qry_join(mut out: Vec<Rect>, r: Rect, same: bool) {
+    let n = out.len()
+    if same && n > 0 {
+        let o = out[n - 1]
+        if r.x - o.x - o.w < o.h * 0.6 && o.x - r.x - r.w < o.h * 0.6 {
+            let x = lesser(o.x, r.x)
+            let y = lesser(o.y, r.y)
+            out[n - 1] = Rect { x, y, w: greater(o.x + o.w, r.x + r.w) - x, h: greater(o.y + o.h, r.y + r.h) - y }
+            return
+        }
+    }
+    out.push(r)
+}
+
+// ---- Words ----
+
+/// The stretches of the text that are drawn without a break, in order: a find keeps only what lies in one of them.
+/// A line that wraps does not end one; a new block does, and so does text left out because nobody sees it.
+pub fn Page.drawn(p: Page) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let block = NONE
+    for f in p.frags {
+        let n = out.len()
+        let joins = n > 0 && f.block == block
+        if joins { for i in out[n - 1].stop()..f.start.to_u64() { if p.text.byte(i) != ' ' { joins = false } } }
+        if joins { out[n - 1].len = f.end - out[n - 1].at } else { out.push(Span { at: f.start, len: f.end - f.start }) }
+        block = f.block
+    }
+    out
+}
+
+/// Whether blocks `a` and `b`, which follow each other, are each all the text of a cell, in one row: what a person copies
+/// as columns, not as paragraphs. `count` is how many blocks each bay has, those in the bays inside it too.
+priv fn qry_row(p: Page, count: Vec<u32>, a: u32, b: u32) -> bool {
+    let x = p.blocks[a.to_u64()].bay.to_u64()
+    let y = p.blocks[b.to_u64()].bay.to_u64()
+    if x == y { return false }
+    // Outward until both are in the same bay: the one further on in the list is never around the other.
+    while p.bays[x].up != p.bays[y].up {
+        if x > y { x = p.bays[x].up.to_u64() } else { y = p.bays[y].up.to_u64() }
+        if x == y { return false }
+    }
+    let r = p.bays[x]
+    let s = p.bays[y]
+    r.cell && s.cell && count[x] == 1 && count[y] == 1 && r.at.y < s.at.y + s.at.h && s.at.y < r.at.y + r.at.h
+}
+
+/// What copying `from..to` gives: the text that is seen in it, in reading order. A line that wraps stays one line, blocks
+/// are lines, paragraphs have an empty line between them, and cells of a row that each hold one line of words have a tab.
+/// Pictures, bullets and the characters that only shape lines are not copied.
+pub fn Page.copy_text(p: Page, from: u32, to: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    let count = std.Vec.filled<u32>(p.bays.len(), 0)
+    for b in p.blocks { count[b.bay.to_u64()] = count[b.bay.to_u64()] + 1 }
+    let k = p.bays.len()
+    while k > 1 {
+        k -= 1
+        let up = p.bays[k].up.to_u64()
+        count[up] = count[up] + count[k]
+    }
+    let last = NONE
+    let block: u32 = 0
+    let i = p.frag_from(from)
+    while i < p.frags.len() && p.frags[i].start < to {
+        let f = p.frags[i]
+        i += 1
+        let a = std.text.floor_char_boundary(p.text, std.num.max<u64>(f.start.to_u64(), from.to_u64()))
+        let b = std.text.floor_char_boundary(p.text, std.num.min<u64>(f.end.to_u64(), to.to_u64()))
+        if a >= b { continue }
+        if last != NONE && last < f.start {
+            // Only what parts two stretches: text left out between them stays out.
+            let gap = p.text[last.to_u64()..f.start.to_u64()]
+            let parted = gap.contains("\n") || gap.contains("\t")
+            if parted && qry_row(p, count, block, f.block) { out.push_byte('\t') }
+            else if gap.contains("\n\n") { out.push_str("\n\n") }
+            else if parted { out.push_byte('\n') }
+            else if gap.contains(" ") || gap.contains("\u{202f}") { out.push_byte(' ') }
+        }
+        let j = a
+        while j < b {
+            let (c, n) = paper.char_at(p.text, j)
+            if c != 0x200b && c != 0x2060 && c != 0xad && c != 0xfeff { out.push_str_range(p.text, j, n) }
+            j += n
+        }
+        last = f.end
+        block = f.block
+    }
+    out.to_str() ?? ""
+}
+
+/// All the text that is seen, as copying the whole page gives it: what the glance, the code strip and
+/// search by hand read.
+pub fn Page.readable(p: Page) -> str { p.copy_text(0, NONE) }
+
+// ---- Links and pictures ----
+
+/// The link under a point, by its index: on its words and the spaces between them, on a picture or a box inside it.
+pub fn Page.link_at(p: Page, x: f32, y: f32) -> Option<u32> {
+    for i in 0..p.frags.len() {
+        let f = p.frags[i]
+        if f.link == 0 || y < f.y || y >= f.y + f.h { continue }
+        let right = f.x + f.w
+        let left = f.x
+        if i + 1 < p.frags.len() {
+            let g = p.frags[i + 1]
+            if g.link == f.link && g.line == f.line {
+                right = greater(right, g.x)
+                left = lesser(left, g.x + g.w)
+            }
+        }
+        if x >= left && x < right && qry_unclipped(p, f.clip, x, y) { return .Some(f.link - 1) }
+    }
+    let i = p.marks.len()
+    while i > 0 {
+        i -= 1
+        let m = p.marks[i]
+        if m.link != 0 && qry_in(m.at, x, y) && qry_unclipped(p, m.clip, x, y) { return .Some(m.link - 1) }
+    }
+    .None
+}
+
+/// The picture under a point, by its index in `Page.images`; the topmost one.
+pub fn Page.image_at(p: Page, x: f32, y: f32) -> Option<u32> {
+    let i = p.marks.len()
+    while i > 0 {
+        i -= 1
+        let m = p.marks[i]
+        if (m.kind is .Picture) && qry_in(m.at, x, y) && qry_unclipped(p, m.clip, x, y) { return .Some(m.of) }
+    }
+    .None
+}
+
+// ---- Folding and printing ----
+
+/// The top of the line that byte `at` stands on: what is scrolled to for a find or a link.
+pub fn Page.y_of(p: Page, at: u32) -> f32 {
+    let i = p.frag_from(at)
+    if i == p.frags.len() || (p.frags[i].start > at && i > 0) { if i > 0 { i -= 1 } }
+    if i < p.frags.len() { p.frags[i].y } else { 0.0 }
+}
+
+/// The page's blocks as a `paper` document with no more in it than text and blocks: what the client's rule for
+/// quoted history (`quote_cut`) and a printer that sets its own lines read. The block at a place in it is the
+/// same one here.
+pub fn Page.outline(p: Page) -> paper.Document {
+    let doc = paper.Document.new()
+    doc.text = p.text.clone()
+    doc.truncated = p.truncated
+    for b in p.blocks {
+        doc.blocks.push(paper.Block { kind: b.kind, start: b.start, end: b.end, quote: b.quote, indent: b.indent, marker: b.marker, gap: b.gap })
+    }
+    doc
+}
+
+/// Whether nothing that comes before byte `start` reaches under `y`, and nothing after it above.
+priv fn qry_parts(p: Page, y: f32, start: u32) -> bool {
+    for f in p.frags { if if f.start < start { f.y + f.h > y + 1.0 && f.y > y - f.h / 2.0 } else { f.y + f.h / 2.0 < y } { return false } }
+    for m in p.marks {
+        // A ground that runs on under the fold is only shorter; a picture would be cut in half.
+        if (m.kind is .Picture) && m.at.y + 1.0 < y && m.at.y + m.at.h > y + 1.0 { return false }
+    }
+    true
+}
+
+/// Folds the page at block `at` of `blocks`: the height that is left above it, or below 0 when something reaches
+/// across that line, and the message then reads whole.
+pub fn Page.cut_at(p: Page, at: u64) -> f32 {
+    if at >= p.blocks.len() { return p.h }
+    let y = p.blocks[at].at.y
+    if qry_parts(p, y, p.blocks[at].start) { y } else { -1.0 }
+}
+
+/// The height above the quoted history the message was found to end in (`quote_node`), or below 0 when it has none or
+/// something reaches across that line. `fold_at` is its first byte.
+pub fn Page.fold(p: Page) -> f32 { if p.fold_y > 0.0 && qry_parts(p, p.fold_y, p.fold_at) { p.fold_y } else { -1.0 } }
+
+/// Where a sheet of paper that starts at `top` and has room for `room` ends: the lowest place there that cuts no line
+/// of text and no picture, all of the room when something taller than it stands there.
+pub fn Page.sheet_end(p: Page, top: f32, room: f32) -> f32 {
+    let end = top + room
+    if end >= p.h { return p.h }
+    // Lines side by side may each push it up a little.
+    for _ in 0..32u64 {
+        let was = end
+        for f in p.frags {
+            // Font boxes of tight lines overlap, their letters do not.
+            let y = f.y + f.h * 0.15
+            if y < end && f.y + f.h * 0.85 > end { end = y }
+        }
+        for m in p.marks { if (m.kind is .Picture) && m.at.y < end && m.at.y + m.at.h > end && m.at.h <= room { end = m.at.y } }
+        if end <= top { return top + room }
+        if end == was { break }
+    }
+    end
+}

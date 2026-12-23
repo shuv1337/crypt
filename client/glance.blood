@@ -11,8 +11,8 @@
 /// written), and a name is cleaned and capped. Rare and right beats often: where a rule isn't
 /// sure there is no fact.
 ///
-/// A fact belongs to one message. It is read from that message's own document (what the
-/// reader shows of it, `Message.doc.text`), its HTML and its sender, and kept in
+/// A fact belongs to one message. It is read from the words that message shows (mail_page.blood
+/// `msg_words`), its HTML and its sender, and kept in
 /// `Message.glance` with a stamp of what it was read from: read once (`glance_sync`, before a
 /// frame), and moved with the message when the conversation is read again (`glance_keep`).
 /// The conversation's subject counts as one message's words only: the first message's, and a
@@ -535,9 +535,9 @@ fn glance_read(title: str, owns: bool, m: Message) -> Glance {
     if gl_code_subject(subject_low) { return g }
     let from = gl_cut(m.from_address, 320)
     let mine: str = if owns { subject.clone() } else { "" }
-    // The message's own words: what its document shows, as far as the text it quotes.
-    let own = gl_own_end(m.doc.text)
-    let words = m.doc.text[0..own].clone()
+    // The message's own words: what it shows, as far as the text it quotes.
+    let shown = msg_words(m)
+    let words = shown[0..gl_own_end(shown)].clone()
     if m.html.len() > 0 {
         let ld = gld_read(m.html)
         if ld.flight is .Some(f) {

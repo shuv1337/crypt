@@ -1,0 +1,12 @@
+/// The developer's probe of `page`. Nothing depends on it, so it is in no app.
+Package {
+    name: "page_probe"
+    entry: "page_probe.main"
+    ffi: .Some { value: Ffi {} }
+    deps: [
+        Dep { name: "page", allow_ffi: true }
+        Dep { name: "paper", allow_ffi: true }
+        Dep { name: "ui", allow_ffi: true }
+        Dep { name: "image", allow_ffi: true }
+    ]
+}

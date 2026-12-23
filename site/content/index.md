@@ -4,7 +4,7 @@
 
 Mac, Windows, Linux and browser. Zero built-in AI. Ready for OpenCode.
 
-## What's new in 0.2.7
+## What's new in 0.3.0
 
 - Effortless switching: add Gmail, Outlook, iCloud, Fastmail or any other email. There is no Crypt account to create and there are no permission switches to set first.
 - Open Crypt in any browser: a small web server is built in and runs on your own computer.

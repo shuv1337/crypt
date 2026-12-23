@@ -5,7 +5,8 @@ namespace paper
 // 0 is transparent and real colours carry COLOR_SET. A miss must not erase a previous value.
 priv const css_miss: u32 = 1
 
-priv fn css_named(s: str) -> u32 {
+/// The colour a CSS name stands for, 0 for `transparent` and 1 for a word that is no colour's name.
+pub fn css_named(s: str) -> u32 {
     match s {
         "aliceblue" => rgb(240, 248, 255)
         "antiquewhite" => rgb(250, 235, 215)

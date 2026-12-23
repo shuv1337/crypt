@@ -147,6 +147,9 @@ test "signature image renders in Crypt paper reader without being hidden or fold
         open: true, state: TextState.Here, original: true, size: 1024,
     }
     rich_set(mut msg)
+    // A page's pictures are known once it is laid out.
+    let widths = page.Widths.new()
+    assert page_lay(mut msg, page.Pane { w: 720.0, pal: paper.palette(false) }, page.Faces {}, mut widths, page.TableMeasure {})
     assert msg.rich
     assert !msg.quote.found
     assert pic_wants(msg.doc).len() == 1
@@ -380,5 +383,54 @@ test "pump dispatches Work.CheckIncoming when idle and due without setting waiti
         let _ = std.sync.Channel.into_vec(move cmds)
         let _ = std.sync.Channel.into_vec(move ro_cmds)
         let _ = std.sync.Channel.into_vec(move evs)
+    }
+}
+
+// Gmail's answer about one stored message, to every request.
+priv layer GmailSameMessage: provider.MailWire {
+    fn open(host: str, port: u16, timeout_ms: u64) -> u64 fails { provider.WireFault } { 1 }
+    fn open_smtp_starttls(host: str, port: u16, timeout_ms: u64) -> u64 fails { provider.WireFault } { fail .Invalid }
+    fn write(conn: u64, bytes: [u8], timeout_ms: u64) fails { provider.WireFault } {}
+    fn read(conn: u64, max: u64, timeout_ms: u64) -> Vec<u8> fails { provider.WireFault } {
+        let body = "{\"id\":\"m1\",\"threadId\":\"t1\",\"labelIds\":[\"INBOX\"],\"internalDate\":\"1700000000000\"}"
+        std.text.to_bytes("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n${body}")
+    }
+    fn close(conn: u64) {}
+}
+
+test "a first sync paused for another account goes on from the messages it stored" {
+    provide { std.sys.Host, sqlite.SqliteSys, GmailSameMessage } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        // IMAP: naming the mailbox keeps the stored messages known; no checkpoint starts over.
+        assert imap_resume(post.SyncProgress { validity: 7, resetting: true }) == "7:0:0"
+
+        // Gmail: a page listed again gets past more stored messages than one turn fetches.
+        let gmail = SignIn {
+            kind: "gmail", account: "g", address: "g@example.invalid", username: "g", secret: "token",
+            smtp_oauth: false, smtp_secret: "", smtp_username: "", oauth: false,
+            host: "gmail.googleapis.com", port: 443, smtp_host: "", smtp_port: 0,
+            send: false, write: false, folder: "INBOX",
+        }
+        let raw = std.text.to_bytes("From: a@example.invalid\r\nSubject: One\r\n\r\nBody\r\n")
+        let result = Transfer {}
+        prepare_pull(mut db, gmail)?
+        let page = post.SyncBatch { account: "g", reset: true, end: .More { cursor: "list:5:" } }
+        page.items.push(received("m1", 0, "t1", raw, 0, true, false, []))
+        pull_items(mut db, page, mut result)?
+        let changes: Vec<provider.Change> = []
+        for _ in 0..AUTOSYNC_PULL_ITEMS + 1 { changes.push(.Touched { key: "m1" }) }
+        let active = ActivePull.Gmail {
+            account: "g", login: gmail, link: provider.gmail_open(provider.GMAIL_API, autosync_wire_limits())?,
+            batch: post.SyncBatch { account: "g" }, size: 0, changes, idx: 0, revisit: [], ridx: 0,
+            end: .Complete { checkpoint: "5" }, result, fetched: 0, has_more: false,
+        }
+        defer active_pull_close(move active)
+        let sched = AutoSync {}
+        let rx = std.sync.Channel.new<Work>(1)
+        defer { let _ = std.sync.Channel.into_vec(move rx) }
+        while !active_pull_step(mut db, mut active, mut sched, wall_ms(), rx, true)?.done {}
+        assert post.sync_progress(mut db, "g", "")?.checkpoint == "5"
     }
 }

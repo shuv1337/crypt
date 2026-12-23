@@ -7,8 +7,8 @@ CDPATH='' cd -- "$(dirname "$0")/.."
 APP_NAME=${CRYPT_APP_NAME:-Crypt}
 BUNDLE_ID=${CRYPT_BUNDLE_ID:-ly.anoma.inbox}
 EXEC_NAME=${CRYPT_EXEC_NAME:-inbox}
-VERSION=${CRYPT_VERSION:-0.2.7}
-BUILD=${CRYPT_BUILD:-2700}
+VERSION=${CRYPT_VERSION:-0.3.1}
+BUILD=${CRYPT_BUILD:-3000}
 
 if [ -n "${CRYPT_BIN:-}" ]; then
     bin=$CRYPT_BIN

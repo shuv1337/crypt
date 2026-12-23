@@ -1,0 +1,8 @@
+namespace motion_probe
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.BlockingTasks, ui.WindowHost, crypt.NativeDesktop, crypt.NativeKeychain, crypt.NativeBg, crypt.MailWake,
+              sqlite.SqliteSys, provider.NativeMail, provider.NativeMailWire } {
+        crypt.motion_main()
+    }
+}

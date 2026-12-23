@@ -117,7 +117,7 @@ fn pace_index(mut sched: AutoSync, account: str) -> u64 {
     idx
 }
 
-priv fn pace_find(sched: AutoSync, account: str) -> Option<AccountPace> {
+fn pace_find(sched: AutoSync, account: str) -> Option<AccountPace> {
     for i in 0..sched.paces.len() {
         if sched.paces[i].account == account {
             let p = sched.paces[i]
@@ -198,6 +198,38 @@ pub fn autosync_note_command(mut sched: AutoSync, command: str) {
         _ => ""
     }
     autosync_reset_backoff(mut sched, account)
+}
+
+/// Whether `login`'s mailbox has never been listed to its end.
+priv fn first_sync_open(mut db: sqlite.Db, login: SignIn) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    !post.has_row(mut db, "SELECT 1 FROM streams WHERE account=?1 AND place=?2 AND checkpoint<>'' AND resetting=0",
+        [.Text(login.account.clone()), .Text(login_place(login))])?
+}
+
+/// `connected_request`, except that a manual `CheckNow` leaves a first sync to the scheduler, which was just told to
+/// try at once: done here it would take the whole mailbox in one go, and nothing else would be answered meanwhile.
+fn autosync_request(mut db: sqlite.Db, mut logins: Vec<SignIn>, sched: AutoSync, command: str) -> Option<str>
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time } fails { sqlite.SqliteError } {
+    let scan = std.json.Cursor.new(command)
+    let check = if (scan.next_field() ?? .None) is .Some(f) { f.key_eq("CheckNow") } else { false }
+    if !check || !sched.enabled { return connected_request(mut db, mut logins, command) }
+    let path = post.path_state(mut db)?
+    if path.path == "Offline" || path.limited() { return connected_request(mut db, mut logins, command) }
+    let target = match field(json_value(command), "CheckNow") {
+        .Str { value } => value.clone()
+        _ => ""
+    }
+    let ready: Vec<SignIn> = []
+    let left = false
+    for login in logins {
+        if (target == "" || login.account == target) && first_sync_open(mut db, login)? {
+            post.sign_in_again(mut db, login.account)?
+            left = true
+        } else { ready.push(login.clone()) }
+    }
+    if !left { return connected_request(mut db, mut logins, command) }
+    if target != "" || ready.len() == 0 { return .Some("{\"ok\":\"Configured\"}") }
+    connected_request(mut db, mut ready, command)
 }
 
 /// Bring any healthy, un-backed-off account due for a preemptible background poll once it has
@@ -320,6 +352,8 @@ pub fn autosync_load_sessions(mut db: sqlite.Db, mut logins: Vec<SignIn>, profil
         if post.has_row(mut db, "SELECT 1 FROM inbox_trouble WHERE account=?1 AND kind='Keychain'", [.Text(acct.clone())])? {
             post.sync_outcome(mut db, acct, "", now)?
         }
+        // A saved sign-in that was refused gets one more try each time Crypt starts.
+        post.sign_in_again(mut db, acct)?
     }
     for i in 0..blocked.len() {
         let acct = blocked[i].clone()
@@ -465,7 +499,7 @@ priv fn autosync_send_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched:
         if !post.transfer_rights(mut db, account)?.queue { continue }
         if !has_due_outbox(mut db, account, now_ms)? { continue }
         if !kc_refresh_if_needed(mut db, mut logins[i], profile_dir, now_ms) {
-            post.sync_outcome(mut db, account, "SignIn", now_ms)?
+            post.sign_in_refused(mut db, account, now_ms)?
             record_send_failure(mut sched, account, now_ms)
             return (true, false)
         }
@@ -488,7 +522,7 @@ priv fn autosync_send_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched:
             sqlite.SqliteError { kind, extended, offset, message } =>
                 fail sqlite.SqliteError { kind, extended, offset, message: message.clone() }
             provider.ProviderError.Authorization => {
-                post.sync_outcome(mut db, account, "SignIn", now_ms)?
+                post.sign_in_refused(mut db, account, now_ms)?
                 false
             }
             _ => false
@@ -515,7 +549,7 @@ priv fn autosync_flush_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched
         let drafts_due = if limited { false } else { post.draft_jobs_due(mut db, account, now_ms)? }
         if ripe == 0 && !drafts_due { continue }
         if !kc_refresh_if_needed(mut db, mut logins[i], profile_dir, now_ms) {
-            post.sync_outcome(mut db, account, "SignIn", now_ms)?
+            post.sign_in_refused(mut db, account, now_ms)?
             record_flush_failure(mut sched, account, now_ms)
             return (true, false)
         }
@@ -544,7 +578,7 @@ priv fn autosync_flush_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched
             sqlite.SqliteError { kind, extended, offset, message } =>
                 fail sqlite.SqliteError { kind, extended, offset, message: message.clone() }
             provider.ProviderError.Authorization => {
-                post.sync_outcome(mut db, account, "SignIn", now_ms)?
+                post.sign_in_refused(mut db, account, now_ms)?
                 false
             }
             _ => false
@@ -590,7 +624,7 @@ pub fn autosync_pick_pull(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched:
             let pre_idx = pace_index(mut sched, account)
             sched.paces[pre_idx].nudged = false
             if !kc_refresh_if_needed(mut db, mut logins[i], profile_dir, now_ms) {
-                post.sync_outcome(mut db, account, "SignIn", now_ms)?
+                post.sign_in_refused(mut db, account, now_ms)?
                 let idx = pace_index(mut sched, account)
                 sched.paces[idx].failures += 1
                 sched.paces[idx].next_sync_ms = now_ms + autosync_backoff_ms(sched.paces[idx].failures)
@@ -726,7 +760,8 @@ pub fn autosync_tick(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: Auto
 /// Like `autosync_tick`, but opens a preemptible `ActivePull` instead of fetching all bodies
 /// synchronously so the desktop worker can interleave UI and service commands between messages.
 pub fn autosync_tick_interactive(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoSync,
-                                 profile_dir: str, now_ms: u64, mut active: ActivePull, rx: std.sync.Channel<Work>) -> AutoTurn
+                                 profile_dir: str, now_ms: u64, mut active: ActivePull, mut parked: ParkedPulls,
+                                 rx: std.sync.Channel<Work>) -> AutoTurn
     needs { NativeKeychain, sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
     fails { sqlite.SqliteError } {
     if !sched.enabled || logins.len() == 0 || rx.is_closed() {
@@ -746,7 +781,7 @@ pub fn autosync_tick_interactive(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut
     if f_try { attempted = true }
     if f_chg { changed = true }
     if !limited && active is .None {
-        let (p_try, p_chg) = active_pull_begin(mut db, mut logins, mut sched, profile_dir, now_ms, mut active, rx)?
+        let (p_try, p_chg) = active_pull_begin(mut db, mut logins, mut sched, profile_dir, now_ms, mut active, mut parked, rx)?
         if p_try { attempted = true }
         if p_chg { changed = true }
     }

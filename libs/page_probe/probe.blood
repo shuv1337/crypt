@@ -1,0 +1,768 @@
+/// `page-probe`: lays out mail with `page` and writes what came of it, as a picture and as the same JSON the
+/// Chrome reference writes, so that the two can be compared word by word. A developer's tool: its own
+/// package and its own entry, named by nothing the app is built from.
+///
+///     page-probe one MAIL.html PICTURES.json WIDTH light|dark OUT.json [OUT.png]
+///     page-probe batch LIST OUT [--widths 720,420] [--schemes light,dark] [--png] [--shown]
+///     page-probe boxes MAIL.html PICTURES.json WIDTH light|dark OUT.txt
+///     page-probe check LIST
+///     page-probe faces SENTENCE OUT.tsv
+///
+/// `LIST` has one message a line, `ID<tab>FOLDER`, the folder holding `mail.html` and `pictures.json`. Each
+/// page goes to `OUT/ID/WIDTH-SCHEME.json` (and `.png`), the names the reference uses. `--shown` lays the
+/// message out as the reader would (fitted, judged, in the app's colours) instead of as Chrome does, for
+/// looking at; its JSON is not to be scored.
+///
+/// It opens no window, reads only the files it is told of, and never contacts anything. Standard error
+/// gets the id of each message as it starts, so a run that dies says where, and the times at the end.
+namespace page_probe
+
+/// The tallest page a picture is made of, as in the reference.
+priv const MAX_H: f32 = 8000.0
+
+/// The picture files of one message: address, file, and size in pixels.
+priv struct Files {
+    src: Vec<str> = []
+    file: Vec<str> = []
+    w: Vec<u32> = []
+    h: Vec<u32> = []
+}
+
+/// Nanoseconds spent per stage: reading, cascade to measured boxes, layout to page.
+priv struct Times {
+    read: Vec<u64> = []
+    plan: Vec<u64> = []
+    set: Vec<u64> = []
+    all: Vec<u64> = []
+}
+
+priv struct Kit {
+    sh: ui.WindowShell
+    faces: page.Faces
+    widths: page.Widths
+    times: Times = Times {}
+}
+
+@derive(Copy)
+priv struct Ask { w: u64, dark: bool, shown: bool }
+
+priv fn say(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(s) }
+
+priv fn number(c: std.json.Cursor, key: str) -> u32 {
+    try { c.field(key)?.as_u64()?.to_u32() } catch { std.json.Bad { .. } => 0 }
+}
+
+priv fn read_files(path: str) -> Files needs { std.sys.Fs, std.sys.Stdio } {
+    let out = Files {}
+    let raw = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return out }
+    try { parse_files(raw, mut out)? } catch { std.json.Bad { .. } => say("bad pictures.json") }
+    // The sizes there are the files' own: a photo taken on its side shows with them swapped.
+    let dir = folder(path)
+    for i in 0..out.file.len() {
+        if !out.file[i].ends_with(".jpg") { continue }
+        let jpeg = try { std.sys.Fs.read("${dir}/${out.file[i]}")? } catch { std.sys.IoError { .. } => continue }
+        if page.picture_turn(jpeg.view_of()) < 5 { continue }
+        let w = out.w[i]
+        out.w[i] = out.h[i]
+        out.h[i] = w
+    }
+    out
+}
+
+priv fn parse_files(raw: [u8], mut out: Files) fails { std.json.Bad } {
+    let it = std.json.Cursor.new(raw)
+    while it.next_field()? is .Some(f) {
+        out.src.push(f.key_str()?)
+        out.file.push(f.value.field("file")?.as_str()?)
+        out.w.push(number(f.value, "w"))
+        out.h.push(number(f.value, "h"))
+    }
+}
+
+/// The file of picture `src`: the one written for that address, or for a `data:` address, of which a `Source`
+/// keeps only the kind, the first of that kind.
+priv fn file_of(f: Files, src: str) -> Option<u64> {
+    if src.len() == 0 { return .None }
+    let data = src.starts_with("data:")
+    for i in 0..f.src.len() { if f.src[i].trim() == src || (data && f.src[i].trim().starts_with(src)) { return .Some(i) } }
+    .None
+}
+
+// ---- JSON, in the reference tool's shape ----
+
+priv fn put(mut o: std.bytes.Bytes, s: str) { o.push_str(s) }
+
+/// Rounded to hundredths, as the reference rounds.
+priv fn num(mut o: std.bytes.Bytes, v: f32) {
+    let x = std.f32.round(std.f32.abs(v) * 100.0)
+    let n = x.to_u64()
+    if v < 0.0 && n > 0 { o.push_byte('-') }
+    o.push_u64(n / 100)
+    let r = n % 100
+    if r > 0 {
+        o.push_byte('.')
+        o.push_byte('0' + (r / 10).to_u8())
+        if r % 10 > 0 { o.push_byte('0' + (r % 10).to_u8()) }
+    }
+}
+
+priv fn hex(mut o: std.bytes.Bytes, c: u32) {
+    o.push_str("\"#")
+    o.push_hex((c & 16777215).to_u64(), 6, .Lower)
+    o.push_byte('"')
+}
+
+priv fn flag(mut o: std.bytes.Bytes, v: bool) { o.push_str(if v { "true" } else { "false" }) }
+
+/// A style of the reference: a look, and whether it is a link's.
+@derive(Copy, Eq, Hash)
+priv struct Kind { look: u32, link: bool }
+
+/// Whether the characters `s[a..b]` are ones nobody sees (joiners, marks of direction).
+priv fn ghost(s: str, a: u64, b: u64) -> bool {
+    let i = a
+    while i < b {
+        let (c, n) = paper.char_at(s, i)
+        if !paper.unseen(c) && !(c >= 0xfe00 && c <= 0xfe0f) { return false }
+        i += n
+    }
+    true
+}
+
+/// How long the space at `i` is, 0 when there is none: what `\s` means to the reference.
+priv fn space_at(s: str, i: u64) -> u64 {
+    if paper.is_space(s.byte(i)) { return 1 }
+    if s.byte(i) != 194 && (s.byte(i) < 225 || s.byte(i) > 227) { return 0 }
+    let (c, n) = paper.char_at(s, i)
+    if c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000 { n } else { 0 }
+}
+
+/// Every word of the page with its rectangle: a frag cut at its spaces, each word's place told by the
+/// widths layout was made with.
+priv fn put_words<M: page.Measure>(mut o: std.bytes.Bytes, p: page.Page, kinds: std.Map<Kind, u32>, m: M, mut known: page.Widths) {
+    let first = true
+    for q in 0..p.frags.len() {
+        let f = p.frags[q]
+        let k = p.looks[f.look.to_u64()]
+        let style = kinds.lookup(Kind { look: f.look, link: f.link != 0 }) ?? 0
+        let stop = f.end.to_u64()
+        let i = f.start.to_u64()
+        let x = f.x
+        let from = i
+        while i <= stop {
+            let gap: u64 = if i < stop { space_at(p.text, i) } else { 1 }
+            if gap == 0 {
+                i += paper.char_len(p.text.byte(i))
+                continue
+            }
+            if i > from {
+                let w = known.of(m, p.text[from..i], k.slot, k.size) + k.letter * std.text.char_count(p.text[from..i]).to_f32()
+                // Kerned with what follows it at once, a word ends where that starts, as Chrome counts it.
+                if i == stop && q + 1 < p.frags.len() && p.frags[q + 1].line == f.line && p.frags[q + 1].x > x { w = page.lesser(w, p.frags[q + 1].x - x) }
+                if !ghost(p.text, from, i) {
+                    if !first { o.push_byte(',') }
+                    first = false
+                    o.push_byte('[')
+                    std.json.push_str(mut o, p.text[from..i])
+                    o.push_byte(',')
+                    num(mut o, x)
+                    o.push_byte(',')
+                    num(mut o, f.y)
+                    o.push_byte(',')
+                    num(mut o, w)
+                    o.push_byte(',')
+                    num(mut o, f.h)
+                    o.push_byte(',')
+                    o.push_u64(style.to_u64())
+                    o.push_byte(']')
+                }
+                x += w
+            }
+            if i < stop {
+                let narrow = page.no_narrow_space(k.family) && p.text[i..i + gap] == "\u{202f}"
+                x += k.letter + if narrow { known.of(m, " ", k.slot, k.size) / 2.0 } else { page.space_width(mut known, m, p.text, i, i + gap, f.start.to_u64(), stop, k.slot, k.size) }
+            }
+            i += gap
+            from = i
+        }
+    }
+}
+
+/// What stands round each picture of `t` in its box, by its element: the reference tells a picture's place by its box, and a
+/// mark is only the picture.
+priv fn edges(src: page.Source, t: page.Tree) -> Vec<page.Quad> {
+    let out = std.Vec.filled<page.Quad>(src.dom.nodes.len(), page.Quad {})
+    for b in 0..t.boxes.len() { if (t.boxes[b].kind is .Picture) && t.boxes[b].node != page.NONE { out[t.boxes[b].node.to_u64()] = page.insets(t.style(b), 0.0, .None) } }
+    out
+}
+
+priv fn json<M: page.Measure>(id: str, ask: Ask, src: page.Source, p: page.Page, round: Vec<page.Quad>, files: Files, m: M, mut known: page.Widths) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.with_capacity(65536)
+    let q = src.rules.filtered
+    put(mut o, "{\"id\":")
+    std.json.push_str(mut o, id)
+    put(mut o, ",\"width\":${ask.w},\"scheme\":\"${if ask.dark { "dark" } else { "light" }}\",\"page\":{\"w\":${ask.w},\"h\":")
+    num(mut o, p.h)
+    put(mut o, ",\"scroll_w\":")
+    num(mut o, std.f32.round(p.reach))
+    put(mut o, ",\"scroll_h\":")
+    num(mut o, std.f32.round(page.greater(p.h, 900.0)))
+    put(mut o, ",\"canvas\":")
+    hex(mut o, p.sheet.paper)
+    put(mut o, ",\"png_h\":${png_h(p)},\"doctype\":")
+    flag(mut o, src.dom.doctype)
+    put(mut o, "},\"style_blocks\":{\"blocks\":${q.blocks},\"kept\":${q.kept},\"dropped_body\":${q.dropped_body},\"dropped_size\":${q.dropped_size},\"dropped_error\":${q.dropped_error},\"bytes\":${q.bytes},\"dark_rules\":${q.dark_rules},\"dark_declared\":")
+    flag(mut o, src.rules.dark_declared)
+    // Styles are looks, told apart by whether a link wears them; fonts are the stacks they name.
+    let kinds = std.Map.new<Kind, u32>()
+    let list: Vec<Kind> = []
+    for f in p.frags {
+        let k = Kind { look: f.look, link: f.link != 0 }
+        if kinds.contains(k) { continue }
+        kinds.insert(k, list.len().to_u32())
+        list.push(k)
+    }
+    let stacks: Vec<u32> = []
+    put(mut o, "},\"fonts\":[")
+    for k in list {
+        let s = p.looks[k.look.to_u64()]
+        let key = s.stack.to_u32() * 256 + s.family.to_u32()
+        if stacks.contains(key) { continue }
+        if stacks.len() > 0 { o.push_byte(',') }
+        stacks.push(key)
+        put(mut o, "{\"stack\":")
+        std.json.push_str(mut o, if s.stack == 0 { "Arial, Helvetica, sans-serif" } else { src.rules.stacks[s.stack.to_u64()] })
+        put(mut o, ",\"used\":")
+        std.json.push_str(mut o, page.FAMILY_NAMES[page.family_of(s.family).to_u64()])
+        o.push_byte('}')
+    }
+    put(mut o, "],\"styles\":[")
+    for i in 0..list.len() {
+        let s = p.looks[list[i].look.to_u64()]
+        let font = stacks.index_of(s.stack.to_u32() * 256 + s.family.to_u32()) ?? 0
+        if i > 0 { o.push_byte(',') }
+        put(mut o, "{\"font\":$font,\"size\":")
+        num(mut o, s.size)
+        put(mut o, ",\"weight\":${s.weight},\"italic\":")
+        flag(mut o, s.italic)
+        put(mut o, ",\"color\":")
+        hex(mut o, s.ink)
+        put(mut o, ",\"bg\":")
+        hex(mut o, s.ground)
+        put(mut o, ",\"over\":\"${if s.over == 1 { "picture" } else if s.over == 2 { "gradient" } else { "" }}\",\"link\":")
+        flag(mut o, list[i].link)
+        put(mut o, ",\"underline\":")
+        flag(mut o, (s.deco & page.DECO_UNDER) != 0)
+        put(mut o, ",\"strike\":")
+        flag(mut o, (s.deco & page.DECO_STRIKE) != 0)
+        o.push_byte('}')
+    }
+    put(mut o, "],\"word_fields\":[\"text\",\"x\",\"y\",\"w\",\"h\",\"style\"],\"words\":[")
+    put_words(mut o, p, kinds, m, mut known)
+    put(mut o, "],\"pictures\":[")
+    let any = false
+    // In the order of the document, as the reference has them.
+    let order: Vec<u64> = []
+    for i in 0..p.marks.len() { if (p.marks[i].kind is .Picture | .Backdrop) && p.marks[i].at.w >= 1.0 && p.marks[i].at.h >= 1.0 { order.push((p.marks[i].node.to_u64() << 32) | i) } }
+    order.sort_u64()
+    for at in order {
+        let k = p.marks[at & 0xffffffff]
+        let back = k.kind is .Backdrop
+        if !back && k.node.to_u64() < round.len() {
+            let e = round[k.node.to_u64()]
+            k.at = page.Rect { x: k.at.x - e.left, y: k.at.y - e.top, w: k.at.w + e.across(), h: k.at.h + e.down() }
+        }
+        if any { o.push_byte(',') }
+        any = true
+        put(mut o, "{\"kind\":\"${if back { "background" } else { "img" }}\",\"file\":")
+        if file_of(files, p.images[k.of.to_u64()].src) is .Some(i) { std.json.push_str(mut o, files.file[i]) } else { put(mut o, "null") }
+        put(mut o, ",\"loaded\":")
+        flag(mut o, p.images[k.of.to_u64()].px_w > 0)
+        put(mut o, ",\"x\":")
+        num(mut o, k.at.x)
+        put(mut o, ",\"y\":")
+        num(mut o, k.at.y)
+        put(mut o, ",\"w\":")
+        num(mut o, k.at.w)
+        put(mut o, ",\"h\":")
+        num(mut o, k.at.h)
+        put(mut o, ",\"link\":")
+        flag(mut o, k.link != 0)
+        o.push_byte('}')
+    }
+    put(mut o, "],\"specks\":${p.specks}")
+    if ask.shown {
+        put(mut o, ",\"tone\":\"${match p.sheet.tone { .Adaptive => "adaptive", .SenderDark => "sender-dark", .LightOnly => "light-only" }}\"")
+    }
+    put(mut o, "}\n")
+    o
+}
+
+// ---- The picture ----
+
+priv struct Sheet { page: page.Page }
+
+impl ui.slab.App<u64> for Sheet {
+    fn draw(s: Sheet, mut v: ui.slab.View<u64>) {
+        let root = v.stack("root", .Fill, .Fill)
+        v.style(ui.slab.Style { fill_color: .Some(page.tint(s.page.sheet.paper, 1.0)) })
+        page.draw(mut v, s.page, page.Band { top: 0.0, bottom: MAX_H }, page.NoPress {})
+        v.end(move root)
+    }
+
+    fn on(mut s: Sheet, _msg: u64) -> ui.Cmd<u64> { ui.Cmd.none<u64>() }
+}
+
+priv fn png_h(p: page.Page) -> u64 {
+    let h = std.f32.ceil(p.h)
+    if h < 1.0 { 1 } else if h > MAX_H { MAX_H.to_u64() } else { h.to_u64() }
+}
+
+/// Decodes and uploads the pictures the page shows, most 200 of them; the ids are to be given back.
+priv fn load(mut k: Kit, dir: str, files: Files, mut p: page.Page) -> Vec<ui.ImageId> needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio } {
+    let out: Vec<ui.ImageId> = []
+    let done: Vec<u32> = std.Vec.filled<u32>(files.file.len(), 0)
+    let inks = std.Map.new<u32, u32>()
+    for j in 0..p.marks.len() {
+        let m = p.marks[j]
+        if m.at.y > MAX_H || out.len() >= 200 { continue }
+        // What lies over a picture is a picture too: one pixel of its colour, or a small one of its gradient.
+        if (m.kind is .Fill) && m.lifted && inks.lookup(m.ink) is .Some(id) {
+            p.marks[j].tex = id
+            continue
+        }
+        if p.swatch(j, p.sheet.paper) is .Some(s) {
+            let id = k.sh.upload_image(s.rgba.view_of(), s.w.to_u64(), s.h.to_u64())
+            if id.is_none() { continue }
+            out.push(id)
+            if m.kind is .Fill { inks.insert(m.ink, id.raw) }
+            // Of a picture that is only what covers its corners, or stands in for it.
+            if m.kind is .Picture | .Backdrop { p.marks[j].veil = id.raw } else {
+                p.marks[j].tex = id.raw
+                continue
+            }
+        }
+        if !(m.kind is .Picture | .Backdrop) { continue }
+        let i = m.of.to_u64()
+        let cut = p.wants_cut(j)
+        if p.images[i].tracker || (p.images[i].tex != 0 && !cut) { continue }
+        let .Some(f) = file_of(files, p.images[i].src) else { continue }
+        if done[f] == 0 || cut {
+            let path = "${dir}/${files.file[f]}"
+            let raw = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => continue }
+            let img = try { image.decode(raw.view_of(), image.Caps.default())? } catch { err => {
+                say("cannot decode a picture: ${std.text.show(err)}")
+                continue
+            } }
+            let turn = page.picture_turn(raw.view_of())
+            if turn > 1 { img = image.Image { w: if turn >= 5 { img.h } else { img.w }, h: if turn >= 5 { img.w } else { img.h }, pixels: page.stand_up(img.pixels.view_of(), img.w.to_u64(), img.h.to_u64(), turn) } }
+            if p.cut(j, img.pixels.view_of(), img.w, img.h) is .Some(s) {
+                let id = k.sh.upload_image(s.rgba.view_of(), s.w.to_u64(), s.h.to_u64())
+                if id.is_none() { continue }
+                out.push(id)
+                p.marks[j].tex = id.raw
+                continue
+            }
+            let id = k.sh.upload_image(img.pixels.view_of(), img.w.to_u64(), img.h.to_u64())
+            if id.is_none() { continue }
+            out.push(id)
+            done[f] = id.raw
+        }
+        p.images[i].tex = done[f]
+    }
+    out
+}
+
+priv fn shoot(mut k: Kit, move p: page.Page, w: u64, path: str) -> bool needs { ui.WindowHost } {
+    let h = png_h(p)
+    let nodes = 64 + page.nodes_of(p, page.Band { top: 0.0, bottom: MAX_H })
+    k.sh.set_logical_size(w.to_u32(), if h < 10 { 10 } else { h.to_u32() })
+    let win = ui.slab.Window.open<u64>(nodes, w.to_f32(), h.to_f32())
+    win.prefer(.Instant)
+    let app = Sheet { page: move p }
+    let kind = win.step_host(app, mut k.sh)
+    let _ = k.sh.flush_offscreen(win.slab.v.decl.bytes.view_of(), kind, false)
+    k.sh.screenshot(path)
+}
+
+// ---- Boxes ----
+
+priv fn tag_name(t: page.Tag) -> str {
+    match t {
+        .Text => "#text"
+        .Html => "html"
+        .Body => "body"
+        .Div => "div"
+        .P => "p"
+        .Span => "span"
+        .A => "a"
+        .Img => "img"
+        .Br => "br"
+        .Wbr => "wbr"
+        .Hr => "hr"
+        .Table => "table"
+        .Caption => "caption"
+        .Colgroup => "colgroup"
+        .Col => "col"
+        .Thead => "thead"
+        .Tbody => "tbody"
+        .Tfoot => "tfoot"
+        .Tr => "tr"
+        .Td => "td"
+        .Th => "th"
+        .Ul => "ul"
+        .Ol => "ol"
+        .Li => "li"
+        .H1 => "h1"
+        .H2 => "h2"
+        .H3 => "h3"
+        .H4 => "h4"
+        .H5 => "h5"
+        .H6 => "h6"
+        .Pre => "pre"
+        .Blockquote => "blockquote"
+        .Center => "center"
+        .Font => "font"
+        .Other => "other"
+    }
+}
+
+/// Every element of the message in document order, one a line: its tag, then for one with a box of its own
+/// the box's kind and rectangle. No text, no address, no class: what tools/diff.mjs lays beside Chrome's.
+priv fn boxes(mut k: Kit) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let w = std.num.parse_u64(arg(3)) ?? 0
+    let .Some(html) = read_mail("", arg(1)) else { return usage() }
+    if w == 0 { return usage() }
+    let files = read_files(arg(2))
+    let src = page.read(html)
+    page.load_faces(mut k.sh, mut k.faces, page.families_of(src.rules.stacks))
+    size_pictures(mut src, files)
+    let view = chrome_view(src, w.to_f32(), arg(4) == "dark")
+    let t = page.plan(src, view, k.faces, mut k.widths, page.host_measure(k.sh, k.faces))
+    let l = page.lay_out(t, view.w)
+    let at: Vec<page.Rect> = []
+    let of: Vec<u32> = std.Vec.filled<u32>(src.dom.nodes.len(), page.NONE)
+    for b in 0..t.boxes.len() {
+        let x = t.boxes[b]
+        let g = l.geo[b]
+        let up = if x.parent == page.NONE { page.Rect {} } else { at[x.parent.to_u64()] }
+        let drop = if x.parent == page.NONE { 0.0 } else { l.geo[x.parent.to_u64()].drop }
+        at.push(page.Rect { x: up.x + g.x, y: up.y + drop + g.y, w: g.w, h: g.h })
+        if x.node != page.NONE && !(x.kind is .Text | .Inline | .Break) { of[x.node.to_u64()] = b.to_u32() }
+    }
+    let o = std.bytes.Bytes.with_capacity(65536)
+    for i in 0..src.dom.nodes.len() {
+        let n = src.dom.nodes[i]
+        if n.tag is .Text { continue }
+        put(mut o, tag_name(n.tag))
+        if of[i] != page.NONE {
+            let b = of[i].to_u64()
+            put(mut o, match t.boxes[b].kind { .Flow => " flow", .Lines => " lines", .Table => " table", .Row => " row", .Flex => " flex", .Picture => " picture", _ => " inline" })
+            for v in [at[b].x, at[b].y, at[b].w, at[b].h, t.bounds[b].min, t.bounds[b].max] {
+                o.push_byte(' ')
+                num(mut o, v)
+            }
+        }
+        o.push_byte('\n')
+    }
+    try { std.sys.Fs.write_atomic(arg(5), o.view_of())? } catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+// ---- Faces ----
+
+/// The width of one made-up sentence in every family, weight and slant that is here, at a few sizes, with the line box:
+/// what tools/faces.mjs lays beside Chrome's.
+priv fn type_sheet(mut k: Kit) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env } {
+    page.load_faces(mut k.sh, mut k.faces, (1u64 << page.FAMILIES) - 1)
+    let m = page.host_measure(k.sh, k.faces)
+    let o = std.bytes.Bytes.new()
+    for f in 0..page.FAMILIES {
+        if !k.faces.has(f.to_u16()) { continue }
+        for weight in [300u16, 400u16, 450u16, 500u16, 600u16, 700u16, 900u16] {
+            for italic in [false, true] {
+                for px in [10.0f32, 12.0f32, 14.0f32, 16.0f32, 24.0f32, 40.0f32] {
+                    let slot = page.face_slot(k.faces, f.to_u16(), weight, italic)
+                    let q = page.Measure.metrics(m, slot, px)
+                    put(mut o, "${page.FAMILY_NAMES[f]}\t$weight\t${if italic { "italic" } else { "normal" }}\t")
+                    num(mut o, px)
+                    for v in [page.Measure.width(m, arg(1), slot, px), q.ascent, q.descent, q.normal, q.x_height] {
+                        o.push_byte('\t')
+                        num(mut o, v)
+                    }
+                    o.push_byte('\n')
+                }
+            }
+        }
+    }
+    try { std.sys.Fs.write_atomic(arg(2), o.view_of())? } catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+// ---- Promises ----
+
+/// What is wrong with a page by what `page.Page` promises its readers; "" when nothing is.
+priv fn broken<M: page.Measure>(p: page.Page, m: M) -> str {
+    let n = p.text.len()
+    let last: u64 = 0
+    for i in 0..p.frags.len() {
+        let f = p.frags[i]
+        let a = f.start.to_u64()
+        let b = f.end.to_u64()
+        if a >= b || b > n || !p.text.is_char_boundary(a) || !p.text.is_char_boundary(b) { return "frag $i: range" }
+        if a < last { return "frag $i: out of order" }
+        last = b
+        if f.look.to_u64() >= p.looks.len() || f.link.to_u64() > p.links.len() || f.clip.to_u64() > p.clips.len() || f.block.to_u64() >= p.blocks.len() { return "frag $i: index" }
+        if !std.f32.is_finite(f.x) || !std.f32.is_finite(f.y) || !(f.w > 0.0) || !(f.h > 0.0) || f.base < f.y || f.base > f.y + f.h + 0.1 { return "frag $i: place" }
+        let k = p.looks[f.look.to_u64()]
+        if k.size < 2.99 || page.alpha(k.ink) != 255 || page.alpha(k.ground) != 255 { return "frag $i: look" }
+    }
+    last = 0
+    for i in 0..p.blocks.len() {
+        let b = p.blocks[i]
+        if b.start.to_u64() < last || b.end < b.start || b.frags.n == 0 || (b.frags.at + b.frags.n).to_u64() > p.frags.len() { return "block $i: range" }
+        if p.frags[b.frags.at.to_u64()].start != b.start { return "block $i: frags" }
+        last = b.end.to_u64()
+    }
+    for i in 0..p.marks.len() {
+        let q = p.marks[i]
+        if !std.f32.is_finite(q.at.x) || !std.f32.is_finite(q.at.y) || !(q.at.w > 0.0) || !(q.at.h > 0.0) { return "mark $i: place" }
+        let most = match q.kind { .Fill => 1, .Frame => p.frames.len(), .Blend => p.blends.len(), .Picture | .Backdrop => p.images.len(), .Bullet => 4294967296 }
+        if q.of.to_u64() >= most && !(q.kind is .Fill) { return "mark $i: index" }
+        if (q.kind is .Picture | .Backdrop) && (!p.images[q.of.to_u64()].keeps_box() || !p.images[q.of.to_u64()].shown) { return "mark $i: a picture that must not show" }
+    }
+    for i in 0..p.clips.len() { if p.clips[i].under.to_u64() > i { return "clip $i: order" } }
+    for i in 0..p.links.len() { if p.links[i].start > p.links[i].end || p.links[i].end.to_u64() > n { return "link $i: range" } }
+    // A press on the middle of a stretch means a byte of it, and its rectangle holds that point.
+    let i: u64 = 0
+    while i < p.frags.len() {
+        let f = p.frags[i]
+        let x = f.x + f.w / 2.0
+        let y = f.y + f.h / 2.0
+        let at = p.byte_at(m, x, y)
+        let near = p.frag_near(x, y) ?? page.NONE
+        if near == i.to_u32() && (at < f.start || at > f.end) { return "frag $i: byte_at" }
+        let r: Vec<page.Rect> = []
+        p.rects(m, f.start, f.end, mut r)
+        if r.len() == 0 || r[0].x > x || r[0].x + r[0].w < x - 0.5 { return "frag $i: rects" }
+        i += 1 + p.frags.len() / 32
+    }
+    if p.copy_text(0, page.NONE).len() == 0 && p.frags.len() > 0 { return "copy" }
+    ""
+}
+
+/// Checks the promises for every message of a list, as Chrome lays it out and as the reader shows it.
+priv fn check(mut k: Kit) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let list = try { std.sys.Fs.read_text(arg(1))? } catch { std.sys.IoError { .. } => return usage(), std.Malformed { .. } => return usage() }
+    let bad: u64 = 0
+    let done: u64 = 0
+    let tones: [u64; 3] = [0; 3]
+    for line in list.lines() {
+        let tab = std.text.find_byte_in(line, 0, line.len(), '\t')
+        if tab >= line.len() { continue }
+        let id = line[0..tab].clone()
+        let dir = line[tab + 1..line.len()].clone()
+        say("begin $id")
+        let .Some(html) = read_mail(dir, "mail.html") else { continue }
+        let t0 = std.perf.now_ns()
+        let src = page.read(html)
+        page.load_faces(mut k.sh, mut k.faces, page.families_of(src.rules.stacks))
+        size_pictures(mut src, read_files("$dir/pictures.json"))
+        let m = page.host_measure(k.sh, k.faces)
+        for w in [1280.0f32, 720.0f32, 420.0f32, 60.0f32] {
+            for dark in [false, true] {
+                let view = chrome_view(src, w, dark)
+                let p = page.set(src, page.plan(src, view, k.faces, mut k.widths, m), view)
+                let made = page.make(src, page.Pane { w, dark, pal: paper.palette(dark) }, k.faces, mut k.widths, m)
+                for why in [broken(p, m), broken(made.page, m)] {
+                    if why == "" { continue }
+                    bad += 1
+                    say("$id at ${w.to_u64()} ${if dark { "dark" } else { "light" }}: $why")
+                }
+                if w == 720.0 && dark {
+                    let i: u64 = match made.page.sheet.tone { .Adaptive => 0, .SenderDark => 1, .LightOnly => 2 }
+                    tones[i] = tones[i] + 1
+                }
+            }
+        }
+        let took = (std.perf.now_ns() - t0) / 1000000
+        if took > 500 { say("$id took $took ms, truncated ${src.dom.truncated || src.rules.truncated}") }
+        done += 1
+    }
+    say("checked $done messages at 1280, 720, 420 and 60, light and dark: $bad broken. In a dark app at 720: ${tones[0]} adaptive, ${tones[1]} sender dark, ${tones[2]} light only")
+    if bad > 0 { 1 } else { 0 }
+}
+// ---- Runs ----
+
+priv fn read_mail(dir: str, html: str) -> Option<str> needs { std.sys.Fs } {
+    let path = if dir.len() == 0 { html.clone() } else { "${dir}/${html}" }
+    let raw = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .None }
+    .Some(std.text.from_utf8_lossy(raw.view_of()))
+}
+
+/// Gives the pictures of the message the sizes of their files, as a host that has them does.
+priv fn size_pictures(mut src: page.Source, files: Files) {
+    for i in 0..src.images.len() {
+        if file_of(files, src.images[i].src) is .Some(f) {
+            src.images[i].px_w = files.w[f]
+            src.images[i].px_h = files.h[f]
+        }
+    }
+}
+
+/// The view the reference was made with: the window is the pane, and the page is dark only where the sender says it
+/// can be.
+priv fn chrome_view(src: page.Source, w: f32, dark: bool) -> page.View {
+    let night = dark && src.rules.dark_declared
+    page.View { w, media_w: w, dark, canvas: if night { 0xff121212 } else { 0xffffffff }, ink: if night { 0xffffffff } else { 0xff222222 } }
+}
+
+priv fn run(mut k: Kit, id: str, dir: str, html: str, files: Files, asks: Vec<Ask>, out: Vec<str>, pngs: Vec<str>) -> bool needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio } {
+    let t0 = std.perf.now_ns()
+    let src = page.read(html)
+    let t1 = std.perf.now_ns()
+    k.times.read.push(t1 - t0)
+    let want = page.families_of(src.rules.stacks)
+    if (want & ~k.faces.tried) != 0 {
+        page.load_faces(mut k.sh, mut k.faces, want)
+        k.widths.clear()
+    }
+    size_pictures(mut src, files)
+    let m = page.host_measure(k.sh, k.faces)
+    let good = true
+    for i in 0..asks.len() {
+        let a = asks[i]
+        let w = a.w.to_f32()
+        let t2 = std.perf.now_ns()
+        let round: Vec<page.Quad> = []
+        let p = if a.shown {
+            page.make(src, page.Pane { w, dark: a.dark, pal: paper.palette(a.dark) }, k.faces, mut k.widths, m).page
+        } else {
+            let view = chrome_view(src, w, a.dark)
+            let tree = page.plan(src, view, k.faces, mut k.widths, m)
+            let t3 = std.perf.now_ns()
+            k.times.plan.push(t3 - t2)
+            let made = page.set(src, tree, view)
+            k.times.set.push(std.perf.now_ns() - t3)
+            round = edges(src, tree)
+            made
+        }
+        k.times.all.push(t1 - t0 + std.perf.now_ns() - t2)
+        let text = json(id, a, src, p, round, files, m, mut k.widths)
+        try { std.sys.Fs.write_atomic(out[i], text.view_of())? } catch { std.sys.IoError { .. } => good = false }
+        if pngs.len() > i {
+            let ids = load(mut k, dir, files, mut p)
+            if !shoot(mut k, move p, a.w, pngs[i]) { good = false }
+            for x in ids { k.sh.release_image(x) }
+        }
+    }
+    good
+}
+
+priv fn middle(mut v: Vec<u64>, part: u64) -> str {
+    if v.len() == 0 { return "-" }
+    v.sort_u64()
+    let us = v[(v.len() - 1) * part / 100] / 1000
+    "${us / 1000}.${us / 100 % 10}${us / 10 % 10}"
+}
+
+priv fn report(mut t: Times) needs { std.sys.Stdio } {
+    say("ms per page (median, 90%, worst): read ${middle(mut t.read, 50)} ${middle(mut t.read, 90)} ${middle(mut t.read, 100)} | plan ${middle(mut t.plan, 50)} ${middle(mut t.plan, 90)} ${middle(mut t.plan, 100)} | set ${middle(mut t.set, 50)} ${middle(mut t.set, 90)} ${middle(mut t.set, 100)} | all ${middle(mut t.all, 50)} ${middle(mut t.all, 90)} ${middle(mut t.all, 100)}")
+}
+
+priv fn usage() -> u8 needs { std.sys.Stdio } {
+    say("page-probe one MAIL.html PICTURES.json WIDTH light|dark OUT.json [OUT.png]")
+    say("page-probe batch LIST OUT [--widths 720,420] [--schemes light,dark] [--png] [--shown]")
+    say("page-probe boxes MAIL.html PICTURES.json WIDTH light|dark OUT.txt")
+    say("page-probe check LIST")
+    say("page-probe faces SENTENCE OUT.tsv")
+    2
+}
+
+priv fn arg(i: u64) -> str needs { std.sys.Env } { std.sys.Env.arg(i) ?? "" }
+
+priv fn folder(path: str) -> str {
+    let i = path.len()
+    while i > 0 && path.byte(i - 1) != '/' { i -= 1 }
+    if i == 0 { "." } else { path[0..i - 1].clone() }
+}
+
+priv fn one(mut k: Kit) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let w = std.num.parse_u64(arg(3)) ?? 0
+    if w == 0 || arg(5) == "" { return usage() }
+    let .Some(html) = read_mail("", arg(1)) else {
+        say("cannot read ${arg(1)}")
+        return 1
+    }
+    let pngs: Vec<str> = []
+    if arg(6) != "" { pngs.push(arg(6)) }
+    let ok = run(mut k, "one", folder(arg(2)), html, read_files(arg(2)), [Ask { w, dark: arg(4) == "dark", shown: false }], [arg(5)], pngs)
+    if ok { 0 } else { 1 }
+}
+
+priv fn batch(mut k: Kit) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let widths = "720,420"
+    let schemes = "light,dark"
+    let png = false
+    let shown = false
+    let i: u64 = 3
+    while std.sys.Env.arg(i) is .Some(a) {
+        if a == "--png" { png = true }
+        else if a == "--shown" { shown = true }
+        else if a == "--widths" {
+            i += 1
+            widths = arg(i)
+        } else if a == "--schemes" {
+            i += 1
+            schemes = arg(i)
+        } else { return usage() }
+        i += 1
+    }
+    let asks: Vec<Ask> = []
+    for w in widths.split(",") { for s in schemes.split(",") { asks.push(Ask { w: std.num.parse_u64(w) ?? 720, dark: s == "dark", shown }) } }
+    let list = try { std.sys.Fs.read_text(arg(1))? } catch { std.sys.IoError { .. } => return usage(), std.Malformed { .. } => return usage() }
+    let failed: u64 = 0
+    let done: u64 = 0
+    for line in list.lines() {
+        let tab = std.text.find_byte_in(line, 0, line.len(), '\t')
+        if tab >= line.len() { continue }
+        let id = line[0..tab].clone()
+        let dir = line[tab + 1..line.len()].clone()
+        say("begin $id")
+        let .Some(html) = read_mail(dir, "mail.html") else {
+            failed += 1
+            continue
+        }
+        let to = "${arg(2)}/$id"
+        try { std.sys.Fs.make_dir_all(to)? } catch { std.sys.IoError { .. } => say("cannot make the folder of $id") }
+        let out: Vec<str> = []
+        let pngs: Vec<str> = []
+        for a in asks {
+            let name = "$to/${a.w}-${if a.dark { "dark" } else { "light" }}"
+            out.push("$name.json")
+            if png { pngs.push("$name.png") }
+        }
+        if !run(mut k, id, dir, html, read_files("$dir/pictures.json"), asks, out, pngs) { failed += 1 }
+        done += 1
+    }
+    say("done $done failed $failed")
+    report(mut k.times)
+    if failed > 0 { 1 } else { 0 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let what = arg(0)
+        if what != "one" && what != "batch" && what != "boxes" && what != "check" && what != "faces" { return usage() }
+        let sh = ui.WindowShell.open(720, 900, "page-probe", .Light, .Headless {})
+        if !sh.is_open() {
+            say("no headless window here")
+            return 3
+        }
+        let faces = page.Faces {}
+        page.load_faces(mut sh, mut faces, page.CORE_FAMILIES)
+        let k = Kit { sh: move sh, faces, widths: page.Widths.new() }
+        defer k.sh.close()
+        if what == "one" { one(mut k) } else if what == "boxes" { boxes(mut k) } else if what == "check" { check(mut k) } else if what == "faces" { type_sheet(mut k) } else { batch(mut k) }
+    }
+}

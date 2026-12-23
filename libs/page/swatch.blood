@@ -1,0 +1,292 @@
+/// Small textures for what the toolkit has no way to paint. It draws every fill under every picture, its
+/// gradients run straight down or across, and an image cannot start left of what clips it. So a fill over a
+/// picture, a gradient at an angle and the middle of a wide picture are each drawn as an image, which this
+/// file makes: plain bytes, no `ui` and nothing kept.
+///
+/// The host asks for each mark, uploads what it gets and sets `Mark.tex`, for a picture and a backdrop `Mark.veil`. Most pages
+/// need none and most of the rest one or two of a single pixel, so it keeps those by `Mark.ink`. Until it has, or if it
+/// never does, the mark is drawn as near as the toolkit can.
+namespace page
+
+/// `w` by `h` pixels, red, green, blue and alpha (not multiplied in), in sRGB.
+pub struct Swatch { w: u32, h: u32, rgba: Vec<u8> }
+
+/// The most pixels along one side of a gradient, and of a cut picture.
+priv const SWT_BLEND: f32 = 256.0
+priv const SWT_CUT: f32 = 2048.0
+/// More copies of a tile than this are one image.
+priv const SWT_COPIES: f32 = 64.0
+
+/// Runs straight down or across, so that the toolkit's own gradients can draw it.
+pub fn Blend.is_plain(b: Blend) -> bool { !b.radial && b.angle % 90.0 == 0.0 }
+
+/// The stops of a gradient with every place filled in, as CSS does it: the ends are 0 and 1, none comes
+/// before the one before it, and those with no place share the way between their neighbours.
+pub fn Page.stops_of(p: Page, b: Blend) -> Vec<Stop> {
+    let out: Vec<Stop> = []
+    for i in b.stops.at..b.stops.at + b.stops.n { out.push(p.stops[i.to_u64()]) }
+    let n = out.len()
+    if n == 0 { return out }
+    if out[0].at < 0.0 { out[0].at = 0.0 }
+    if out[n - 1].at < 0.0 { out[n - 1].at = 1.0 }
+    let i: u64 = 1
+    let last: u64 = 0
+    while i < n {
+        if out[i].at >= 0.0 {
+            out[i].at = greater(out[i].at, out[last].at)
+            for k in last + 1..i { out[k].at = out[last].at + (out[i].at - out[last].at) * (k - last).to_f32() / (i - last).to_f32() }
+            last = i
+        }
+        i += 1
+    }
+    out
+}
+
+/// The colour `t` of the way from `a` to `b`, mixed as Chrome mixes: in sRGB, each by its own alpha.
+pub fn blend_ink(a: u32, b: u32, t: f32) -> u32 {
+    if a == b || t <= 0.0 { return a }
+    if t >= 1.0 { return b }
+    let x = alpha(a).to_f32() * (1.0 - t)
+    let y = alpha(b).to_f32() * t
+    if x + y < 0.5 { return 0 }
+    let part = y / (x + y)
+    (((x + y + 0.5).to_u32()) << 24) | (lay_over((b & 0xffffff) | 0xff000000, a | 0xff000000, part) & 0xffffff)
+}
+
+/// How much light a channel's number from 0 to 1 stands for.
+priv fn swt_light(v: f32) -> f32 { if v <= 0.04045 { v / 12.92 } else { std.f32.pow((v + 0.055) / 1.055, 2.4) } }
+
+/// A see-through colour with the alpha it needs here. The toolkit mixes light and Chrome mixes numbers, so that
+/// half black over a photo comes out paler here; with this alpha the two agree over a middling ground.
+pub fn clear_ink(c: u32) -> u32 {
+    let a = alpha(c).to_f32() / 255.0
+    if a <= 0.0 || a >= 1.0 { return c }
+    let own = (((c >> 16) & 255).to_f32() * 0.3 + ((c >> 8) & 255).to_f32() * 0.59 + (c & 255).to_f32() * 0.11) / 255.0
+    // Against a ground on the other side of the middle, or a colour in the middle would have nothing to differ from.
+    let ground: f32 = if own > 0.5 { 0.4 } else { 0.6 }
+    let part = (swt_light(own * a + ground * (1.0 - a)) - swt_light(ground)) / (swt_light(own) - swt_light(ground))
+    ((between(0.0, part, 1.0) * 255.0 + 0.5).to_u32() << 24) | (c & 0xffffff)
+}
+
+/// The colour a gradient has at `t`.
+priv fn swt_at(stops: Vec<Stop>, t: f32) -> u32 {
+    let n = stops.len()
+    let i: u64 = 0
+    while i < n && stops[i].at <= t { i += 1 }
+    if i == 0 { return stops[0].ink }
+    if i == n { return stops[n - 1].ink }
+    let a = stops[i - 1]
+    let b = stops[i]
+    blend_ink(a.ink, b.ink, (t - a.at) / (b.at - a.at))
+}
+
+/// The texture mark `i` wants for itself: one pixel for a colour over a picture, and for one that stands in for a backdrop there,
+/// a small picture of a gradient that lies over one or is no plain run, and what covers the corners of an oval picture. `None`
+/// for every other mark.
+/// `under` is the colour the host lays the page on, seen where it paints none of its own.
+pub fn Page.swatch(p: Page, i: u64, under: u32) -> Option<Swatch> {
+    let m = p.marks[i]
+    if (m.kind is .Fill | .Backdrop) && m.lifted && alpha(m.ink) > 0 {
+        let one: Vec<u8> = []
+        swt_put(mut one, m.ink)
+        return .Some(Swatch { w: 1, h: 1, rgba: move one })
+    }
+    if m.kind is .Picture { return p.veil(i, under) }
+    if !(m.kind is .Blend) { return .None }
+    let b = p.blends[m.of.to_u64()]
+    if (b.is_plain() && !m.lifted) || b.stops.n == 0 { return .None }
+    let stops = p.stops_of(b)
+    let (r, _) = p.hole_of(i)
+    let turn = b.angle * 0.017453292
+    let dx = if b.radial { 0.0 } else { std.f32.sin(turn) }
+    let dy = if b.radial { 0.0 } else { 0.0 - std.f32.cos(turn) }
+    let w = if b.is_plain() && std.f32.abs(dx) < 0.5 { 1.0 } else { swt_side(r.w * 2.0, SWT_BLEND) }
+    let h = if b.is_plain() && std.f32.abs(dy) < 0.5 { 1.0 } else { swt_side(r.h * 2.0, SWT_BLEND) }
+    let long = std.f32.abs(r.w * dx) + std.f32.abs(r.h * dy)
+    let out: Vec<u8> = []
+    out.reserve((w * h).to_u64() * 4)
+    for y in 0..h.to_u64() {
+        for x in 0..w.to_u64() {
+            let u = (x.to_f32() + 0.5) / w - 0.5
+            let v = (y.to_f32() + 0.5) / h - 0.5
+            // Round: from the middle to the farthest corner.
+            let t = if b.radial { std.f32.sqrt(2.0 * (u * u + v * v)) } else { 0.5 + (u * r.w * dx + v * r.h * dy) / greater(long, 0.001) }
+            swt_put(mut out, swt_at(stops, t))
+        }
+    }
+    .Some(Swatch { w: w.to_u32(), h: h.to_u32(), rgba: move out })
+}
+
+/// The most pixels along one side of what covers the corners of a picture.
+priv const SWT_VEIL: f32 = 1024.0
+
+/// How much of the pixel round `(x, y)` lies in the oval that fills `r`.
+priv fn swt_in_oval(r: Rect, x: f32, y: f32) -> f32 {
+    if !(r.w > 0.0) || !(r.h > 0.0) { return 0.0 }
+    let u = (x - r.x) * 2.0 / r.w - 1.0
+    let v = (y - r.y) * 2.0 / r.h - 1.0
+    // By how much this is more than 1 outside, over how fast it grows there: how far the edge is, in pixels of a sharp screen.
+    let far = std.f32.sqrt(u * u + v * v)
+    let rise = std.f32.sqrt(u * u / (r.w * r.w) + v * v / (r.h * r.h)) / greater(far, 0.001)
+    between(0.0, 0.5 + (1.0 - far) / greater(rise, 0.00001), 1.0)
+}
+
+/// What is laid over picture `i` when its corners make an oval of it (`is_oval`), since the toolkit cuts one by round corners only:
+/// all there is outside the oval, in the colours behind the picture, its own border among them. `None` for any other
+/// picture, and where what is behind it is not one colour.
+priv fn Page.veil(p: Page, i: u64, under: u32) -> Option<Swatch> {
+    let m = p.marks[i]
+    if !is_oval(m.at, m.radii) || m.alpha < 1.0 { return .None }
+    let ink = under
+    // The ovals round it, nearest first: its border and its own ground.
+    let round: Vec<Mark> = []
+    let k = i
+    while k > 0 {
+        k -= 1
+        let q = p.marks[k]
+        if (q.kind is .Bullet) || ((q.kind is .Fill) && alpha(q.ink) == 0) { continue }
+        if !(q.at.x < m.at.x + m.at.w && m.at.x < q.at.x + q.at.w && q.at.y < m.at.y + m.at.h && m.at.y < q.at.y + q.at.h) { continue }
+        if (q.kind is .Fill | .Frame) && is_oval(q.at, q.radii) && round.len() < 4 {
+            round.push(q)
+            continue
+        }
+        if q.kind is .Frame { continue }
+        // A round corner takes less than a third of its radius off a side.
+        let off = 0.3 * greater(greater(q.radii.tl, q.radii.tr), greater(q.radii.br, q.radii.bl)) - 0.5
+        let all = q.at.x + off <= m.at.x && q.at.y + off <= m.at.y && q.at.x + q.at.w - off >= m.at.x + m.at.w && q.at.y + q.at.h - off >= m.at.y + m.at.h
+        if !(q.kind is .Fill) || !all || alpha(q.ink) < 255 || q.alpha < 1.0 { return .None }
+        ink = q.ink
+        break
+    }
+    let w = swt_side(m.at.w * 2.0, SWT_VEIL)
+    let h = swt_side(m.at.h * 2.0, SWT_VEIL)
+    let out: Vec<u8> = []
+    out.reserve((w * h).to_u64() * 4)
+    for b in 0..h.to_u64() {
+        let y = m.at.y + (b.to_f32() + 0.5) * m.at.h / h
+        for a in 0..w.to_u64() {
+            let x = m.at.x + (a.to_f32() + 0.5) * m.at.w / w
+            let part = 1.0 - swt_in_oval(m.at, x, y)
+            let c = ink
+            let j = if part > 0.0 { round.len() } else { 0 }
+            while j > 0 {
+                j -= 1
+                let q = round[j]
+                if q.kind is .Fill { c = lay_over(q.ink, c, q.alpha * swt_in_oval(q.at, x, y)) } else {
+                    let e = p.frames[q.of.to_u64()].border
+                    let hole = Rect { x: q.at.x + e.left.w, y: q.at.y + e.top.w, w: q.at.w - e.left.w - e.right.w, h: q.at.h - e.top.w - e.bottom.w }
+                    c = lay_over(e.top.ink, c, q.alpha * swt_in_oval(q.at, x, y) * (1.0 - swt_in_oval(hole, x, y)))
+                }
+            }
+            swt_put(mut out, ((part * 255.0 + 0.5).to_u32() << 24) | (c & 0xffffff))
+        }
+    }
+    .Some(Swatch { w: w.to_u32(), h: h.to_u32(), rgba: move out })
+}
+
+priv fn swt_side(v: f32, most: f32) -> f32 { between(1.0, std.f32.ceil(v), most) }
+
+priv fn swt_put(mut out: Vec<u8>, c: u32) {
+    out.push(((c >> 16) & 255).to_u8())
+    out.push(((c >> 8) & 255).to_u8())
+    out.push((c & 255).to_u8())
+    out.push(alpha(c).to_u8())
+}
+
+/// Where one whole copy of the picture of mark `m` stands, and which ways it repeats: a backdrop's tile, or a
+/// picture as its `Mark.fit` sets it in its box.
+pub fn Page.copy_of(p: Page, m: Mark) -> Tile {
+    if m.kind is .Backdrop { return p.tiles[m.tile.to_u64()] }
+    let w = p.images[m.of.to_u64()].px_w.to_f32()
+    let h = p.images[m.of.to_u64()].px_h.to_f32()
+    if (m.fit is .Fill) || !(w > 0.0) || !(h > 0.0) { return Tile { at: m.at, repeat: .None } }
+    let whole = lesser(m.at.w / w, m.at.h / h)
+    let k = match m.fit {
+        .Cover => greater(m.at.w / w, m.at.h / h)
+        .ScaleDown => lesser(1.0, whole)
+        .None => 1.0
+        _ => whole
+    }
+    let x = m.at.x + m.fit_x.px + (m.at.w - w * k) * m.fit_x.pct / 100.0
+    let y = m.at.y + m.fit_y.px + (m.at.h - h * k) * m.fit_y.pct / 100.0
+    Tile { at: Rect { x, y, w: w * k, h: h * k }, repeat: .None }
+}
+
+/// Where a picture or gradient behind a box shows, and its corners: all of its mark, or the inside of the border
+/// that was drawn just before it.
+pub fn Page.hole_of(p: Page, i: u64) -> (Rect, Radii) {
+    let m = p.marks[i]
+    if i == 0 || !(m.kind is .Backdrop | .Blend) { return (m.at, m.radii) }
+    let f = p.marks[i - 1]
+    if !(f.kind is .Frame) || f.at != m.at || f.clip != m.clip { return (m.at, m.radii) }
+    let b = p.frames[f.of.to_u64()].border
+    let r = Rect { x: m.at.x + b.left.w, y: m.at.y + b.top.w, w: greater(0.0, m.at.w - b.left.w - b.right.w), h: greater(0.0, m.at.h - b.top.w - b.bottom.w) }
+    let q = Radii {
+        tl: greater(0.0, m.radii.tl - greater(b.top.w, b.left.w)), tr: greater(0.0, m.radii.tr - greater(b.top.w, b.right.w))
+        br: greater(0.0, m.radii.br - greater(b.bottom.w, b.right.w)), bl: greater(0.0, m.radii.bl - greater(b.bottom.w, b.left.w))
+    }
+    (r, q)
+}
+
+/// Whether the picture of mark `i` is to be cut for it (`cut`): the toolkit cannot set the copies of it that show,
+/// because one would start left of what clips it, or because they are very many.
+pub fn Page.wants_cut(p: Page, i: u64) -> bool {
+    (p.marks[i].kind is .Picture | .Backdrop) && swt_cut(p.copy_of(p.marks[i]), p.hole_of(i).0)
+}
+
+priv fn swt_cut(t: Tile, r: Rect) -> bool {
+    if !(t.at.w > 0.0) || !(t.at.h > 0.0) || !(r.w > 0.0) || !(r.h > 0.0) { return false }
+    let across = t.repeat is .Both | .X
+    let down = t.repeat is .Both | .Y
+    let first = if across { r.x + swt_wrap(t.at.x - r.x, t.at.w) - t.at.w } else { t.at.x }
+    if first < r.x - 0.5 && first + t.at.w > r.x + 0.5 { return true }
+    (if across { r.w / t.at.w } else { 1.0 }) * (if down { r.h / t.at.h } else { 1.0 }) > SWT_COPIES
+}
+
+/// `v` moved by whole steps of `by` to more than 0 and at most `by`.
+priv fn swt_wrap(v: f32, by: f32) -> f32 { v - (std.f32.ceil(v / by) - 1.0) * by }
+
+/// What shows of the picture of mark `i`, as one image the size of its hole: for one the toolkit cannot place
+/// (`wants_cut`), given the picture's own pixels, `w` by `h` of four bytes. `None` when it can: the host then
+/// uploads the picture itself.
+pub fn Page.cut(p: Page, i: u64, rgba: [u8], w: u32, h: u32) -> Option<Swatch> {
+    let m = p.marks[i]
+    if !(m.kind is .Picture | .Backdrop) || w == 0 || h == 0 || rgba.len < w.to_u64() * h.to_u64() * 4 { return .None }
+    if !p.wants_cut(i) { return .None }
+    let t = p.copy_of(m)
+    let (r, _) = p.hole_of(i)
+    // As sharp as the picture is, and no sharper than the screen.
+    let k = between(0.25, w.to_f32() / t.at.w, 2.0)
+    let across = swt_side(r.w * k, SWT_CUT)
+    let down = swt_side(r.h * k, SWT_CUT)
+    let out: Vec<u8> = []
+    out.reserve((across * down).to_u64() * 4)
+    for y in 0..down.to_u64() {
+        let v = (r.y + (y.to_f32() + 0.5) * r.h / down - t.at.y) / t.at.h
+        if t.repeat is .Both | .Y { v -= std.f32.floor(v) }
+        for x in 0..across.to_u64() {
+            let u = (r.x + (x.to_f32() + 0.5) * r.w / across - t.at.x) / t.at.w
+            if t.repeat is .Both | .X { u -= std.f32.floor(u) }
+            swt_put(mut out, if u < 0.0 || u >= 1.0 || v < 0.0 || v >= 1.0 { 0 } else { swt_pixel(rgba, w.to_u64(), h.to_u64(), u, v) })
+        }
+    }
+    .Some(Swatch { w: across.to_u32(), h: down.to_u32(), rgba: move out })
+}
+
+/// The picture's colour `u` of the way across it and `v` down, between its four nearest pixels.
+priv fn swt_pixel(px: [u8], w: u64, h: u64, u: f32, v: f32) -> u32 {
+    let x = greater(0.0, u * w.to_f32() - 0.5)
+    let y = greater(0.0, v * h.to_f32() - 0.5)
+    let x0 = std.num.min<u64>(x.to_u64(), w - 1)
+    let y0 = std.num.min<u64>(y.to_u64(), h - 1)
+    let x1 = std.num.min<u64>(x0 + 1, w - 1)
+    let y1 = std.num.min<u64>(y0 + 1, h - 1)
+    let a = blend_ink(swt_get(px, y0 * w + x0), swt_get(px, y0 * w + x1), x - x0.to_f32())
+    let b = blend_ink(swt_get(px, y1 * w + x0), swt_get(px, y1 * w + x1), x - x0.to_f32())
+    blend_ink(a, b, y - y0.to_f32())
+}
+
+priv fn swt_get(px: [u8], i: u64) -> u32 {
+    let k = i * 4
+    (px[k + 3].to_u32() << 24) | (px[k].to_u32() << 16) | (px[k + 1].to_u32() << 8) | px[k + 2].to_u32()
+}

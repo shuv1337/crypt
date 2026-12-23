@@ -37,20 +37,21 @@ enum PicturedAnswer {
 /// holds `letter.picture_key` refusal keys for hidden images in the same message, enforced on
 /// `url` and on every redirect hop. An address `picture_admit_for` refuses is never dialed. A
 /// refusal, a request that fails or runs late and an answer that is not a picture all give the
-/// same empty answer.
-pub fn fetch_picture(url: str, remaining: u64, denied: Vec<str>) -> Vec<u8> needs { NativeMail, MailWire, std.sys.Clock } {
+/// same empty answer. `via` gets the keys of the addresses it was redirected to, so that a copy that is
+/// kept can be judged as the fetch was. `vouched` (`picture_allowed_vouched`) holds for the address and for where it leads.
+pub fn fetch_picture(url: str, remaining: u64, denied: Vec<str>, vouched: bool, mut via: Vec<str>) -> Vec<u8> needs { NativeMail, MailWire, std.sys.Clock } {
     let cap: u64 = if remaining < PICTURE_MAX_BYTES { remaining } else { PICTURE_MAX_BYTES }
     if cap == 0 { return [] }
-    let got: Vec<u8> = try { pictured_fetch(url, cap, denied)? } catch { _ => [] }
+    let got: Vec<u8> = try { pictured_fetch(url, cap, denied, vouched, mut via)? } catch { _ => [] }
     got
 }
 
 /// `fetch_picture`, failing where it gives nothing. The first address is admitted before the
 /// clock is read. One deadline then covers every request, and each redirect has to pass
 /// `picture_follow_for` (including `denied`) before another connection is made.
-fn pictured_fetch(url: str, cap: u64, denied: Vec<str>) -> Vec<u8>
+fn pictured_fetch(url: str, cap: u64, denied: Vec<str>, vouched: bool, mut via: Vec<str>) -> Vec<u8>
     needs { NativeMail, MailWire, std.sys.Clock } fails { ProviderError } {
-    let at: PictureTarget = match picture_admit_for(url, denied) {
+    let at: PictureTarget = match picture_admit_for(url, denied, vouched) {
         .Some(first) => first,
         .None => return [],
     }
@@ -61,7 +62,7 @@ fn pictured_fetch(url: str, cap: u64, denied: Vec<str>) -> Vec<u8>
             .Picture(bytes) => return bytes,
             .Moved(location) => {
                 if hop == PICTURED_REDIRECTS { fail .Limit }
-                let next: PictureTarget = match picture_follow_for(at, location, denied) {
+                let next: PictureTarget = match picture_follow_for(at, location, denied, vouched, mut via) {
                     .Some(found) => found,
                     .None => fail .Provider(ProviderFailure.local(.Refused, "pictureRefused")),
                 }
@@ -418,7 +419,7 @@ pub fn https_dav_request(url: str, method: str, basic_user: str, basic_pass: str
         out.push_bytes(target)
         out.push_bytes(b" HTTP/1.1\r\nHost: ")
         out.push_bytes(host_hdr)
-        out.push_bytes(b"\r\nUser-Agent: Crypt/0.2.7\r\nAccept-Encoding: identity\r\nConnection: close\r\n")
+        out.push_bytes(b"\r\nUser-Agent: Crypt/0.3.1\r\nAccept-Encoding: identity\r\nConnection: close\r\n")
         if depth.len() > 0 {
             out.push_bytes(b"Depth: ")
             out.push_bytes(depth)

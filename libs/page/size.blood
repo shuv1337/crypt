@@ -1,0 +1,88 @@
+/// The arithmetic every box shares: what the lengths of a style come to against the room it stands
+/// in. Used by every kind of layout, so that a width means the same in all of them. Pure numbers.
+namespace page
+
+pub fn lesser(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+
+pub fn greater(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+
+/// `px` as Chrome's layout counts it, in whole `HAIR`s: what one line gains or loses by that is seen a hundred lines
+/// further down.
+pub fn unit(px: f32) -> f32 { std.f32.floor(px / HAIR + 0.5) * HAIR }
+
+/// `v` no lower than `lo` and, unless that forbids it, no higher than `hi`: the order CSS gives to
+/// minimum and maximum.
+pub fn between(lo: f32, v: f32, hi: f32) -> f32 { greater(lo, lesser(v, hi)) }
+
+/// Whether `w` goes into `room`, give or take a hair of rounding.
+pub fn fits(w: f32, room: f32) -> bool { w <= room + HAIR }
+
+pub fn Quad.across(q: Quad) -> f32 { q.left + q.right }
+
+pub fn Quad.down(q: Quad) -> f32 { q.top + q.bottom }
+
+/// The four border widths of a style.
+pub fn pens(s: Style) -> Quad {
+    Quad { top: s.border.top.w, right: s.border.right.w, bottom: s.border.bottom.w, left: s.border.left.w }
+}
+
+/// Border and padding on each side of a box whose containing block is `base` wide. Percentages are
+/// of that width on all four sides. `set` is the border to use instead of the style's own
+/// (`Room.pens`). A table with collapsed borders has no padding, whatever it says.
+pub fn insets(s: Style, base: f32, set: Option<Quad>) -> Quad {
+    let b = set ?? pens(s)
+    if s.collapse && (s.display is .Table | .InlineTable) { return b }
+    Quad {
+        top: b.top + greater(0.0, s.pad.top.of(base))
+        right: b.right + greater(0.0, s.pad.right.of(base))
+        bottom: b.bottom + greater(0.0, s.pad.bottom.of(base))
+        left: b.left + greater(0.0, s.pad.left.of(base))
+    }
+}
+
+/// Margins against the containing block's width; `auto` is 0 here, and the caller's to share out.
+pub fn margins(s: Style, base: f32) -> Quad {
+    Quad { top: s.margin.top.of(base), right: s.margin.right.of(base), bottom: s.margin.bottom.of(base), left: s.margin.left.of(base) }
+}
+
+/// The border-box length of a stated one: `inset` is border and padding on that axis.
+priv fn siz_border(s: Style, px: f32, inset: f32) -> f32 {
+    let v = greater(0.0, px)
+    lesser(MAX_PX, if s.border_box { greater(v, inset) } else { v + inset })
+}
+
+/// The border-box width a style states in a containing block `base` wide, below 0 for `auto`.
+/// `inset` is its left and right border and padding.
+pub fn stated_width(s: Style, base: f32, inset: f32) -> f32 {
+    if s.w.is_auto() { -1.0 } else { siz_border(s, s.w.of(base), inset) }
+}
+
+/// A border-box width held between the style's `min-width` and `max-width`.
+pub fn held_width(s: Style, base: f32, inset: f32, w: f32) -> f32 {
+    let lo = siz_border(s, s.min_w.of(base), inset)
+    let hi = if s.max_w.is_auto() { MAX_PX } else { siz_border(s, s.max_w.of(base), inset) }
+    between(lo, w, hi)
+}
+
+/// The border-box height a style states, below 0 for `auto`. `base` is the containing block's
+/// height, below 0 when it is not known beforehand: a percentage is then `auto`.
+pub fn stated_height(s: Style, base: f32, inset: f32) -> f32 {
+    if s.h.is_auto() || (s.h.is_part() && base < 0.0) { return -1.0 }
+    siz_border(s, s.h.of(base), inset)
+}
+
+/// A border-box height held between `min-height` and `max-height`, percentages as in
+/// `stated_height`.
+pub fn held_height(s: Style, base: f32, inset: f32, h: f32) -> f32 {
+    let lo = if s.min_h.is_part() && base < 0.0 { 0.0 } else { siz_border(s, s.min_h.of(base), inset) }
+    let hi = if s.max_h.is_auto() || (s.max_h.is_part() && base < 0.0) { MAX_PX } else { siz_border(s, s.max_h.of(base), inset) }
+    between(lo, h, hi)
+}
+
+/// Whether box `b` keeps the floats and margins inside it to itself, and stands beside floats
+/// outside it instead of under their lines: the root, floats, atoms, cells, captions, flex items,
+/// tables, and anything that clips or sets its blocks in columns.
+pub fn opens_context(t: Tree, b: u64) -> bool {
+    let x = t.boxes[b]
+    b == 0 || !(x.stand is .Block) || (x.kind is .Table | .Flex) || t.style(b).clip || t.style(b).columns > 1
+}

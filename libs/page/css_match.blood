@@ -1,0 +1,294 @@
+/// Which rules an element answers to. Selectors are kept from right to left, so a test starts at the
+/// element and walks outward; an index by the rightmost name keeps most rules from being tested at all.
+namespace page
+
+/// The rules by what their rightmost compound asks for first: an id, else a class, else a name, else
+/// anything. Each list is in source order.
+pub struct RuleIndex {
+    /// `(name, rule)` pairs in ascending order, one number each: `name << 32 | rule`.
+    ids: Vec<u64> = []
+    classes: Vec<u64> = []
+    tags: Vec<u64> = []
+    rest: Vec<u32> = []
+}
+
+pub fn index_rules(r: Rules) -> RuleIndex {
+    let x = RuleIndex {}
+    for i in 0..r.list.len() {
+        let rule = r.list[i]
+        // The rightmost compound: its first part and those joined to it as `Same`.
+        let id: u32 = 0
+        let class: u32 = 0
+        let tag: u32 = 0
+        let k = rule.parts.at.to_u64()
+        let stop = k + rule.parts.n.to_u64()
+        let first = k
+        while k < stop {
+            let p = r.parts[k]
+            if k > first && !(p.join is .Same) { break }
+            k += 1
+            if p.not {
+                // Past what a `:not()` holds.
+                if p.asks is .Any { k += p.a.to_u64() }
+                continue
+            }
+            if p.asks is .Id { id = p.name } else if p.asks is .Class { class = p.name } else if p.asks is .Tag { tag = p.name }
+        }
+        let low = i
+        if id != 0 { x.ids.push((id.to_u64() << 32) | low) }
+        else if class != 0 { x.classes.push((class.to_u64() << 32) | low) }
+        else if tag != 0 { x.tags.push((tag.to_u64() << 32) | low) }
+        else { x.rest.push(i.to_u32()) }
+    }
+    x.ids.sort_u64()
+    x.classes.sort_u64()
+    x.tags.sort_u64()
+    x
+}
+
+/// Whether `word` is one of the words of `s`.
+priv fn mat_word(s: str, word: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        while i < s.len() && paper.is_space(s.byte(i)) { i += 1 }
+        let e = i
+        while e < s.len() && !paper.is_space(s.byte(e)) { e += 1 }
+        if e > i && s[i..e] == word { return true }
+        i = e
+    }
+    false
+}
+
+/// Whether one part holds for element `n`. What takes longer than a comparison is added to `steps`.
+priv fn mat_part(dom: Dom, r: Rules, p: Part, n: u64, mut steps: u64) -> bool {
+    let e = dom.nodes[n]
+    match p.asks {
+        .Never => false
+        .Any => true
+        .Tag => e.name == p.name
+        .Id => e.id == p.name
+        .Class => {
+            for k in 0..e.classes.n.to_u64() { if dom.classes[e.classes.at.to_u64() + k] == p.name { return true } }
+            steps += (e.classes.n / 8).to_u64()
+            false
+        }
+        .Link => (e.tag is .A) && e.to != 0
+        .Has => dom.attr(e, p.key) is .Some(_)
+        .Is | .Word | .Starts | .Ends | .Holds => {
+            let .Some(at) = dom.attr(e, p.key) else { return false }
+            steps += (at.len / 32).to_u64()
+            let v = dom.words(at)
+            let want = r.text[p.value.at.to_u64()..p.value.stop()]
+            if p.asks is .Is { return v == want }
+            if want.len() == 0 { return false }
+            if p.asks is .Word { mat_word(v, want) } else if p.asks is .Starts { v.starts_with(want) } else if p.asks is .Ends { v.ends_with(want) } else { v.contains(want) }
+        }
+        .First => e.prev == NONE && e.parent != NONE
+        .Last => mat_last(dom, n)
+        .Only => e.prev == NONE && e.parent != NONE && mat_last(dom, n)
+        .Nth => {
+            if e.parent == NONE { return false }
+            let at: i32 = 1
+            let k = e.prev
+            while k != NONE {
+                at += 1
+                k = dom.nodes[k.to_u64()].prev
+            }
+            steps += at.to_u64()
+            let over = at - p.b
+            if p.a == 0 { over == 0 } else { over % p.a == 0 && over / p.a >= 0 }
+        }
+        .Root => n == 0
+    }
+}
+
+/// Whether no element follows `n` under its parent.
+priv fn mat_last(dom: Dom, n: u64) -> bool {
+    let up = dom.nodes[n].parent
+    if up == NONE { return false }
+    let c = dom.nodes[n].end.to_u64()
+    let stop = dom.nodes[up.to_u64()].end.to_u64()
+    while c < stop {
+        if !(dom.nodes[c].tag is .Text) { return false }
+        c = dom.nodes[c].end.to_u64()
+    }
+    true
+}
+
+/// What came of matching from some part on: it holds, or how far around the element trying elsewhere is in vain.
+/// Without the last two, a selector of many descendants tries every way to share them out.
+@derive(Copy, Eq)
+priv enum MatEnd {
+    Yes
+    /// Not from this element.
+    Here
+    /// Nor from any element before it under the same parent.
+    Beside
+    /// Nor from any around it.
+    Never
+}
+
+/// Matches `Rules.parts[from..stop]`, the first of them against element `from_n`. `steps` counts what it took over
+/// the whole message: past `MAX_MATCH` nothing matches any more.
+priv fn mat_from(dom: Dom, r: Rules, from: u64, stop: u64, from_n: u64, mut steps: u64) -> MatEnd {
+    let i = from
+    let n = from_n
+    loop {
+        steps += 1
+        let p = r.parts[i]
+        i += 1
+        if p.not && (p.asks is .Any) {
+            // `:not()` round several parts: the next `a`, which must not all hold.
+            let inner = i + p.a.to_u64()
+            if mat_from(dom, r, i, inner, n, mut steps) is .Yes { return .Here }
+            i = inner
+        } else if mat_part(dom, r, p, n, mut steps) == p.not { return .Here }
+        if steps > MAX_MATCH { return .Never }
+        if i == stop { return .Yes }
+        match r.parts[i].join {
+            .Same => ()
+            .Child => {
+                let up = dom.nodes[n].parent
+                if up == NONE { return .Never }
+                n = up.to_u64()
+            }
+            .Next => {
+                let prev = dom.nodes[n].prev
+                if prev == NONE { return .Beside }
+                n = prev.to_u64()
+            }
+            .Under => {
+                let up = dom.nodes[n].parent
+                while up != NONE {
+                    let end = mat_from(dom, r, i, stop, up.to_u64(), mut steps)
+                    if end is .Yes | .Never { return end }
+                    up = dom.nodes[up.to_u64()].parent
+                }
+                return .Never
+            }
+            .Later => {
+                let prev = dom.nodes[n].prev
+                while prev != NONE {
+                    let end = mat_from(dom, r, i, stop, prev.to_u64(), mut steps)
+                    if !(end is .Here) { return end }
+                    prev = dom.nodes[prev.to_u64()].prev
+                }
+                return .Beside
+            }
+        }
+    }
+}
+
+priv fn mat_list(dom: Dom, r: Rules, holds: Vec<bool>, list: Vec<u64>, name: u32, n: u64, mut steps: u64, mut out: Vec<u32>) {
+    // The first entry for `name`.
+    let want = name.to_u64() << 32
+    let lo: u64 = 0
+    let hi = list.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if list[mid] < want { lo = mid + 1 } else { hi = mid }
+    }
+    while lo < list.len() && (list[lo] >> 32) == name.to_u64() && steps <= MAX_MATCH {
+        mat_try(dom, r, holds, (list[lo] & 0xffffffff).to_u32(), n, mut steps, mut out)
+        lo += 1
+    }
+}
+
+priv fn mat_try(dom: Dom, r: Rules, holds: Vec<bool>, i: u32, n: u64, mut steps: u64, mut out: Vec<u32>) {
+    steps += 1
+    let rule = r.list[i.to_u64()]
+    if steps > MAX_MATCH || (rule.media != 0 && !holds[(rule.media - 1).to_u64()]) { return }
+    let from = rule.parts.at.to_u64()
+    if mat_from(dom, r, from, from + rule.parts.n.to_u64(), n, mut steps) is .Yes {
+        // Applying them is work too.
+        steps += rule.decls.n.to_u64()
+        out.push(i)
+    }
+}
+
+/// Where rule `i` stands among those an element matches: the browser's before the sender's, then the less specific,
+/// then the earlier.
+priv fn mat_order(r: Rules, i: u32) -> u64 {
+    let sender: u64 = if i < r.own { 0 } else { 1 }
+    (sender << 63) | (r.list[i.to_u64()].rank.to_u64() << 32) | i.to_u64()
+}
+
+/// Puts into `out` (cleared first) the rules element `n` matches, weakest first: the order their
+/// ordinary declarations are applied in. `holds` says which media queries hold; `steps` is shared by
+/// all calls for one message.
+pub fn matched(dom: Dom, r: Rules, x: RuleIndex, holds: Vec<bool>, n: u64, mut steps: u64, mut out: Vec<u32>) {
+    out.clear()
+    let e = dom.nodes[n]
+    for i in x.rest {
+        if steps > MAX_MATCH { break }
+        mat_try(dom, r, holds, i, n, mut steps, mut out)
+    }
+    mat_list(dom, r, holds, x.tags, e.name, n, mut steps, mut out)
+    for k in 0..e.classes.n.to_u64() { mat_list(dom, r, holds, x.classes, dom.classes[e.classes.at.to_u64() + k], n, mut steps, mut out) }
+    if e.id != 0 { mat_list(dom, r, holds, x.ids, e.id, n, mut steps, mut out) }
+    if out.len() > 32 {
+        let order: Vec<u64> = []
+        for i in out { order.push(mat_order(r, i)) }
+        order.sort_u64()
+        for i in 0..out.len() { out[i] = (order[i] & 0xffffffff).to_u32() }
+    } else {
+        // Few and nearly in order: sort them where they are.
+        for i in 1..out.len() {
+            let v = out[i]
+            let j = i
+            while j > 0 && mat_order(r, v) < mat_order(r, out[j - 1]) {
+                out[j] = out[j - 1]
+                j -= 1
+            }
+            out[j] = v
+        }
+    }
+    // A class written twice matches twice.
+    let kept: u64 = 0
+    for i in 0..out.len() {
+        if kept > 0 && out[kept - 1] == out[i] { continue }
+        out[kept] = out[i]
+        kept += 1
+    }
+    out.truncate(kept)
+}
+
+/// Which of `Rules.media` hold for `view`, each with the blocks around it. An entry is one query; a list
+/// holds when any query of its chain does, and the first one's entry answers for the list.
+pub fn media_holds(r: Rules, view: View) -> Vec<bool> {
+    let out = std.Vec.filled<bool>(r.media.len(), false)
+    let tall = view.media_h >= view.media_w
+    // The next query of a list stands after it, the block around it before it.
+    let i = r.media.len()
+    while i > 0 {
+        i -= 1
+        let q = r.media[i]
+        out[i] = (q.or != 0 && out[(q.or - 1).to_u64()])
+            || (!q.never && (view.gmail || !q.gmail) && view.media_w >= q.min_w && view.media_w <= q.max_w
+                && view.media_h >= q.min_h && view.media_h <= q.max_h
+                && !((q.scheme is .Dark) && !view.dark) && !((q.scheme is .Light) && view.dark)
+                && !(q.turned == 1 && !tall) && !(q.turned == 2 && tall))
+    }
+    for k in 0..r.media.len() {
+        let outer = r.media[k].outer
+        if outer != 0 && !out[(outer - 1).to_u64()] { out[k] = false }
+    }
+    out
+}
+
+/// Which of `Rules.media` ask for dark, themselves or by a block around them; the first query of a list answers
+/// for the list.
+pub fn media_dark(r: Rules) -> Vec<bool> {
+    let out = std.Vec.filled<bool>(r.media.len(), false)
+    let i = r.media.len()
+    while i > 0 {
+        i -= 1
+        let q = r.media[i]
+        out[i] = (q.scheme is .Dark) || (q.or != 0 && out[(q.or - 1).to_u64()])
+    }
+    for k in 0..r.media.len() {
+        let outer = r.media[k].outer
+        if outer != 0 && out[(outer - 1).to_u64()] { out[k] = true }
+    }
+    out
+}

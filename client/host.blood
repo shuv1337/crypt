@@ -315,7 +315,7 @@ priv fn route(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell, 
     sh.route_event(sent, mut w, mut s)
 }
 
-priv fn capture_input(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell, g: Gesture, ns: u64)
+fn capture_input(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell, g: Gesture, ns: u64)
     -> bool needs { ui.WindowHost, std.sys.Fs } {
     match g {
         .Key { code, mods } => {
@@ -365,7 +365,8 @@ priv fn capture_input(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.Windo
 
 priv fn capture(l: Launch, mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell,
                 tx: std.sync.Sink<Work>, ro_tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
-                fetch: std.sync.Sink<PhotoJob>, loaded: std.sync.Channel<PhotoReply>) -> u8
+                fetch: std.sync.Sink<PhotoJob>, loaded: std.sync.Channel<PhotoReply>,
+                look: std.sync.Sink<PhotoLook>, known: std.sync.Channel<PhotoKnown>) -> u8
     needs { ui.WindowHost, NativeDesktop, NativeKeychain, std.sys.Time, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
     w.prefer(.Instant)
     let launch_link = l.mailto != ""
@@ -394,7 +395,7 @@ priv fn capture(l: Launch, mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.
             while pictures_turn(mut s, mut sh) {
                 if !pump(mut p, mut s, mut w, tx, ro_tx, rx, true) { return 1 }
             }
-            photo_capture(mut s, mut sh, fetch, loaded)
+            photo_capture(mut s, mut sh, fetch, loaded, look, known)
             // A look at one of Files' files: its picture is decoded before the frame is taken.
             let _ = shelf_look_turn(mut s, mut sh)
             if s.print_next {
@@ -402,7 +403,7 @@ priv fn capture(l: Launch, mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.
                 let all = s.print_all
                 s.print_next = false
                 s.print_all = false
-                if all { print_rehearse_all(mut s) } else { print_rehearse(mut s) }
+                print_rehearse(mut s, mut sh, all)
             }
             if launch_link && s.dir.loaded {
                 launch_link = false
@@ -417,12 +418,13 @@ priv fn capture(l: Launch, mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.
             text_size_capture(mut s, mut w, mut sh, l.width, l.height)
             prepare(mut s, mut w, mut sh)
             w.invalidate()
-            let k = w.step_host(s, mut sh)
+            let k = page_step(mut s, mut w, mut sh)
             let _ = sh.flush_offscreen(w.slab.v.decl.bytes.view_of(), k, false)
             after_present(mut s, mut sh)
             if w.quit { return 4 }
         }
     }
+    if l.motion != "" && !motion_run(l, mut s, mut w, mut sh, mut p, now, ns, tx, ro_tx, rx, fetch, loaded, look, known) { return 4 }
     if !sh.screenshot(l.capture) { std.sys.Stdio.eprintln("Could not save the native frame."); return 4 }
     0
 }
@@ -509,9 +511,9 @@ priv fn crypt_live_apply(mut st: CryptLiveBox, target_host: u64, modal_ev: ui.Ho
         prepare(mut st.s, mut st.w, mut st.sh)
         st.w.staged = false
         st.w.pending = ui.slab.FrameKind.Rebuild { cause: ui.slab.Cause.Viewport }
-        let k = st.w.step_host(st.s, mut st.sh)
+        let k = page_step(mut st.s, mut st.w, mut st.sh)
         if !(k is .Idle) {
-            let animating = st.w.wants_frame() || pane_notice_animating(st.s)
+            let animating = st.w.wants_frame() || pane_animating(st.s)
             let _ = st.sh.present(mut st.w, k, animating)
             after_present(mut st.s, mut st.sh)
         }
@@ -534,9 +536,9 @@ priv fn crypt_live_apply(mut st: CryptLiveBox, target_host: u64, modal_ev: ui.Ho
         return 1u64
     }
     prepare(mut st.s, mut st.w, mut st.sh)
-    let k = st.w.step_host(st.s, mut st.sh)
+    let k = page_step(mut st.s, mut st.w, mut st.sh)
     if !(k is .Idle) {
-        let animating = st.w.wants_frame() || pane_notice_animating(st.s)
+        let animating = st.w.wants_frame() || pane_animating(st.s)
         let _ = st.sh.present(mut st.w, k, animating)
         after_present(mut st.s, mut st.sh)
     }
@@ -583,9 +585,12 @@ priv fn crypt_poll_live(live_box: u64, wait_ms: u64, mut into: [ui.HostEvent], b
 }
 
 pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str>, writable: Vec<str>, mut sh: ui.WindowShell,
-    tx: std.sync.Sink<Work>, ro_tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, fetch: std.sync.Sink<PhotoJob>, loaded: std.sync.Channel<PhotoReply>, ntx: std.sync.Sink<NativeJob>, nrx: std.sync.Channel<NativeReply>)
+    tx: std.sync.Sink<Work>, ro_tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, fetch: std.sync.Sink<PhotoJob>, loaded: std.sync.Channel<PhotoReply>,
+    look: std.sync.Sink<PhotoLook>, known: std.sync.Channel<PhotoKnown>, ntx: std.sync.Sink<NativeJob>, nrx: std.sync.Channel<NativeReply>)
     -> u8 needs { ui.WindowHost, NativeDesktop, NativeKeychain, provider.NativeMail, std.sys.Time, std.sys.Zone, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Random } {
     let s = start()
+    // Registering a face empties the window's caches, so the ones most mail names come first.
+    page.load_faces(mut sh, mut s.faces, page.CORE_FAMILIES)
     s.setup.google.bundled = kc_bundled_google_id() != "" && kc_bundled_google_secret() != ""
     s.setup.microsoft.bundled = kc_bundled_ms_id() != ""
     s.out.online_send = authorized.clone()
@@ -629,7 +634,8 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
     s.text_size_offered = sh.has_cap(ui.CAP_UI_SCALE)
     if l.mode is .Capture {
         s.photos.capture = true
-        let code = capture(l, mut s, mut w, mut sh, tx, ro_tx, rx, fetch, loaded)
+        s.tone.prompt = true
+        let code = capture(l, mut s, mut w, mut sh, tx, ro_tx, rx, fetch, loaded, look, known)
         if remember && code == 0 { let _ = place_keep(mut s, wall_ms(), true, s.draft.open, s.in_body) }
         return code
     }
@@ -729,7 +735,7 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
             w.invalidate()
         }
         if clock(mut s, now) {
-            if pane_notice_animating(s) {
+            if pane_animating(s) {
                 w.staged = false
                 w.pending = w.pending.join(ui.slab.FrameKind.Rebuild { cause: ui.slab.Cause.Viewport })
             } else { w.invalidate() }
@@ -748,6 +754,7 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
         }
         if awaken_turn(mut s, mut sh, mut handed, closing) { w.invalidate() }
         let _ = pump(mut p, mut s, mut w, tx, ro_tx, rx, false)
+        if !closing && photo_learn(mut s, known) { w.invalidate() }
         if !closing && photo_take(mut s, loaded) { w.invalidate() }
         // A message's own pictures: what arrived is decoded and set into its text, and what
         // an unfolded message still names is asked for at once.
@@ -755,7 +762,10 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
             w.invalidate()
             let _ = pump(mut p, mut s, mut w, tx, ro_tx, rx, false)
         }
-        if !closing { photo_turn(mut s, fetch) }
+        if !closing {
+            photo_look(mut s, look)
+            photo_turn(mut s, fetch)
+        }
         if system_turn(mut s, sh, closing) { w.invalidate() }
         if !closing && crash_draft_restore(mut crash_draft, mut s) { w.invalidate() }
         crash_draft_turn(mut crash_draft, s, now, closing)
@@ -834,7 +844,7 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
             s.print_next = false
             s.print_all = false
             if l.mode is .Window && !closing {
-                if all { print_all_conversation(mut s, sh.host_handle()) } else { print_conversation(mut s, sh.host_handle()) }
+                print_conversation(mut s, mut sh, all)
             }
             w.invalidate()
         }
@@ -895,8 +905,8 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
                 resize_cursor = hover
             }
         }
-        let k = w.step_host(s, mut sh)
-        let animating = w.wants_frame() || pane_notice_animating(s)
+        let k = page_step(mut s, mut w, mut sh)
+        let animating = w.wants_frame() || pane_animating(s)
         if !(k is .Idle) {
             let _ = sh.present(mut w, k, animating)
             after_present(mut s, mut sh)
@@ -909,7 +919,7 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
         // An import's filter file is chosen in the system's panel once the menu has gone.
         if !closing && rule_import_panel(mut s) { w.invalidate(); continue }
         if !closing && contact_panel(mut s, ntx) { w.invalidate(); continue }
-        let wait: u64 = if animating { 8 } else if closing { 50 } else { 200 }
+        let wait: u64 = if animating { 8 } else if closing { 50 } else { tone_wait(s, 200) }
         let n = {
             let into = std.buf.slice_mut<ui.HostEvent>(mut ev, 0, 64)
             crypt_poll_live(live_box, wait, mut into, wall_ms(), mut s, mut w, mut sh)

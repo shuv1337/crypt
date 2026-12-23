@@ -1,0 +1,54 @@
+/// Which file lays out what, and the two walks over the boxes: one up, for what each box's content asks
+/// for, and one down, for where everything goes at one width. Each kind of box is one file's
+/// business; they meet only here, through `lay` and `Tree.bounds`.
+namespace page
+
+/// Fills `Tree.bounds`, children before parents, so each file finds its children's done. No width is
+/// asked for: a percentage counts as `auto`.
+pub fn bound_boxes(mut t: Tree) {
+    t.bounds = std.Vec.filled<Bounds>(t.boxes.len(), Bounds {})
+    let n = t.boxes.len()
+    bound_some(mut t, 0, n)
+}
+
+/// The same for the boxes `from..to`, a box and all in it.
+pub fn bound_some(mut t: Tree, from: u64, to: u64) {
+    let b = to
+    while b > from {
+        b -= 1
+        let k = match t.boxes[b].kind {
+            .Flow => flow_bounds(t, b)
+            .Lines => lines_bounds(t, b)
+            .Table => {
+                bound_table(mut t, b)
+                continue
+            }
+            .Flex => flex_bounds(t, b)
+            .Picture => picture_bounds(t, b)
+            _ => Bounds {}
+        }
+        t.bounds[b] = k
+    }
+}
+
+/// Lays out the content of a box whose own border box is settled: `l.geo[b].inset` and `.w` are set, and
+/// `room` is the room inside it (`w` its content width, `x` and `y` the corner of its content box in
+/// the formatting context). Returns the content's height.
+pub fn lay_content(mut l: Layout, t: Tree, b: u64, room: Room) -> f32 {
+    match t.boxes[b].kind {
+        .Flow => lay_flow(mut l, t, b, room)
+        .Lines => lay_lines(mut l, t, b, room)
+        .Flex => lay_flex(mut l, t, b, room)
+        _ => 0.0
+    }
+}
+
+/// Lays the whole message out `w` pixels wide. Asks nothing of any font.
+pub fn lay_out(t: Tree, w: f32) -> Layout {
+    let l = Layout {}
+    l.geo = std.Vec.filled<Geo>(t.boxes.len(), Geo {})
+    l.lines.reserve(t.boxes.len() / 2)
+    l.runs.reserve(t.pieces.len() / 4)
+    lay(mut l, t, 0, Room { w })
+    l
+}

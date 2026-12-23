@@ -1,6 +1,9 @@
 /// One background picture at a time. Only this task owns its HTTPS streams
-/// and derived cache. Neither the mail worker nor a live window frame waits
+/// and writes the derived cache. Neither the mail worker nor a live window frame waits
 /// for a DNS lookup, the disk or an image server.
+///
+/// A second task only reads what is kept here (`photo_looker`), so that a page waiting for the sizes
+/// of its pictures never waits for a download.
 namespace crypt
 
 pub struct PhotoJob {
@@ -13,14 +16,45 @@ pub struct PhotoJob {
     message: str
     src: str
     denied: Vec<str>
+    /// It is one of `PhotoSources.vouched`.
+    vouched: bool = false
+    /// `PhotoSources.was`
+    was: Vec<str> = []
     room: u64
+    /// Only these are kept, for the next time: nothing is read or fetched.
+    notes: Vec<PhotoNote> = []
 }
 
 pub struct PhotoReply {
     job: PhotoJob
     size: u64
     face: Option<letter.PicFace>
+    /// Its size the way it stands.
+    stands: (u32, u32)
     bytes: Vec<u8>
+}
+
+/// What a page asks before it is laid out for the first time: how large the pictures `names` are.
+pub struct PhotoLook {
+    epoch: u64
+    version: u64
+    key: Key
+    message: str
+    html: str
+    /// The addresses of its remote pictures, and the `cid:` ones of the parts it shows.
+    names: Vec<str>
+    /// Its original may be read for the parts.
+    original: bool
+}
+
+/// The answer: beside each name its size the way it stands, `(0, 0)` when that is not known here.
+pub struct PhotoKnown {
+    epoch: u64
+    version: u64
+    message: str
+    names: Vec<str>
+    sizes: Vec<(u32, u32)>
+    was: Vec<str>
 }
 
 fn photo_face(body: [u8], room: u64) -> Option<letter.PicFace> {
@@ -30,30 +64,112 @@ fn photo_face(body: [u8], room: u64) -> Option<letter.PicFace> {
     .Some(info)
 }
 
+/// The size of a picture the way it stands: one a camera took on its side is shown upright.
+fn photo_stands(info: letter.PicFace, body: [u8]) -> (u32, u32) {
+    if page.picture_turn(body) >= 5 { (info.h, info.w) } else { (info.w, info.h) }
+}
+
 fn photo_read(path: str, live: bool, move job: PhotoJob) -> PhotoReply
     needs { provider.MailWire, provider.NativeMail, std.sys.Clock, std.sys.Fs, sqlite.SqliteSys } {
-    let key = photo_digest(job)
-    let body: Vec<u8> = photo_disk(path, key) ?? []
+    if job.notes.len() > 0 {
+        if live { let _ = try photo_store(path, "", [], job.notes) }
+        return PhotoReply { job: move job, size: 0, face: .None, stands: (0, 0), bytes: [] }
+    }
+    // A copy is shown only where fetching it would be allowed.
+    let allowed = provider.picture_admit_for(job.src, job.denied, job.vouched) is .Some(_)
+    let body: Vec<u8> = []
+    if allowed {
+        body = try { photo_disk(path, job)? } catch { sqlite.SqliteError { .. } => {
+            photo_heal(path)
+            photo_disk(path, job) ?? []
+        } }
+    }
     let face = photo_face(body, job.room)
     // Captures read previously authorized data only. This second check
     // belongs to the owner of the network capability.
-    if face is .None && body.len() <= job.room && live && !job.cached_only {
-        body = provider.fetch_picture(job.src, job.room, job.denied)
+    if face is .None && allowed && body.len() <= job.room && live && !job.cached_only {
+        let via: Vec<str> = []
+        body = provider.fetch_picture(job.src, job.room, job.denied, job.vouched, mut via)
         face = photo_face(body, job.room)
-        if face is .Some(_) { let _ = try photo_store(path, key, body) }
+        if face is .Some(info) {
+            let (w, h) = photo_stands(info, body)
+            let key = photo_digest(job.account, job.message, job.src, [])
+            let notes: Vec<PhotoNote> = [PhotoNote { key: key.clone(), w, h, via: photo_via(via) }, PhotoNote { key: photo_size_key(job.src), w, h }]
+            let _ = try photo_store(path, key, body, notes)
+        }
     }
     let size = body.len()
+    let stands: (u32, u32) = if face is .Some(info) { photo_stands(info, body) } else { (0, 0) }
     if job.warm || face is .None { body = [] }
-    PhotoReply { job: move job, size, face, bytes: move body }
+    PhotoReply { job: move job, size, face, stands, bytes: move body }
 }
 
 fn photo_worker(rx: std.sync.Channel<PhotoJob>, tx: std.sync.Sink<PhotoReply>, host: u64, path: str)
     needs { provider.MailWire, provider.NativeMail, std.sys.Clock, sqlite.SqliteSys, std.sys.Fs, MailWake } {
     if path == "" { return }
+    photo_heal(path)
     loop {
         let job = try { rx.recv()? } catch { std.sync.ChannelClosed {} => break }
         let result = photo_read(path, host != 0, move job)
         if tx.send(move result) is .Err(_) { break }
+        if host != 0 { let _ = MailWake.post(host, ui.EV_TICK.to_u64(), 0, 0, 0) }
+    }
+}
+
+/// The sizes of the pictures `look` names: as noted for its message, from the head of a copy that is kept, or as
+/// its address was last seen. Shows nobody anything, so no permission is asked.
+fn photo_sizes(mut db: sqlite.Db, look: PhotoLook, was: Vec<str>, mut sizes: Vec<(u32, u32)>)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if !photo_database(mut db)? { return }
+    for i in 0..look.names.len() {
+        let src = look.names[i]
+        let part = pic_src_has_scheme(src)
+        let noted: Option<PhotoNote> = photo_note(mut db, photo_digest(look.key.account, look.message, src, [])) ?? .None
+        if noted is .None && !part {
+            let body: Vec<u8> = photo_kept(mut db, look.key.account, look.message, src, [], was) ?? []
+            if photo_face(body, body.len()) is .Some(info) { sizes[i] = photo_stands(info, body); continue }
+            noted = photo_note(mut db, photo_size_key(src)) ?? .None
+        }
+        if noted is .Some(note) { sizes[i] = (note.w, note.h) }
+    }
+}
+
+/// The same for the parts no note names, from the heads of the ones in the message's original.
+fn photo_parts(path: str, look: PhotoLook, mut sizes: Vec<(u32, u32)>)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, post.Fault } {
+    let db = sqlite.Db.open_readonly(path)?
+    defer { sqlite.Db.close(move db) ?? () }
+    let raw = post.stored_part(mut db, post.Key { account: look.key.account.clone(), id: look.key.id.clone() }, look.message, "@original")?
+    let .Some(mail) = letter.decode(raw.data) else { return }
+    for i in 0..look.names.len() {
+        if sizes[i] != (0, 0) || !pic_src_has_scheme(look.names[i]) { continue }
+        for part in mail.attachments {
+            if part.cid == "" || pic_cid(part.cid) != pic_cid(look.names[i]) { continue }
+            if letter.pic_probe(part.data) is .Some(info) { sizes[i] = photo_stands(info, part.data) }
+            break
+        }
+    }
+}
+
+fn photo_looker(rx: std.sync.Channel<PhotoLook>, tx: std.sync.Sink<PhotoKnown>, host: u64, path: str, mail: str)
+    needs { sqlite.SqliteSys, MailWake } {
+    loop {
+        let look = try { rx.recv()? } catch { std.sync.ChannelClosed {} => break }
+        let sizes = std.Vec.filled<(u32, u32)>(look.names.len(), (0, 0))
+        let was: Vec<str> = []
+        if path != "" {
+            was = photo_sources(paper.render(look.html)).denied
+            let _ = try {
+                let db = sqlite.Db.open_readonly(path)?
+                defer { sqlite.Db.close(move db) ?? () }
+                photo_sizes(mut db, look, was, mut sizes)?
+            }
+        }
+        let parts = false
+        for i in 0..sizes.len() { if sizes[i] == (0, 0) && pic_src_has_scheme(look.names[i]) { parts = true } }
+        if parts && look.original && mail != "" { photo_parts(mail, look, mut sizes) ?? () }
+        let PhotoLook { epoch, version, message, names, .. } = move look
+        if tx.send(PhotoKnown { epoch, version, message, names, sizes, was }) is .Err(_) { break }
         if host != 0 { let _ = MailWake.post(host, ui.EV_TICK.to_u64(), 0, 0, 0) }
     }
 }

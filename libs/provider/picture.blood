@@ -210,11 +210,23 @@ pub fn picture_allowed(url: str) -> bool {
     picture_admit(url) is .Some(_)
 }
 
+/// The same for a picture the reader vouches for (`paper.Image.vouched`): a tracker's host is no reason to refuse it,
+/// an address that counts openings still is.
+pub fn picture_allowed_vouched(url: str) -> bool {
+    picturec_admit(url, true) is .Some(_)
+}
+
 /// The host to dial and the HTTP/1.1 request target for `url`. `.None` when the address is
 /// empty or over 2048 bytes once trimmed, is not HTTPS on port 443, holds a control, a space, a
 /// backslash or an invisible mark, names anything but a whole DNS host name or names a local
 /// one, or is an open-pixel tracker.
-pub fn picture_admit(url: str) -> Option<PictureTarget> {
+pub fn picture_admit(url: str) -> Option<PictureTarget> { picturec_admit(url, false) }
+
+fn picturec_tracked(url: str, vouched: bool) -> bool {
+    if vouched { letter.tracking_opens(url) ?? true } else { letter.tracking_picture(url) ?? true }
+}
+
+fn picturec_admit(url: str, vouched: bool) -> Option<PictureTarget> {
     let text: str = url.trim()
     let n: u64 = text.len()
     if n == 0 || n > PICTUREC_URL_MAX { return .None }
@@ -233,31 +245,40 @@ pub fn picture_admit(url: str) -> Option<PictureTarget> {
     let out: Vec<u8> = Vec.with_capacity(hash - auth_end + 1)
     picturec_path(mut out, text, auth_end, q)
     let tracked_raw: bool = if start == 8 {
-        letter.tracking_picture(text) ?? true
+        picturec_tracked(text, vouched)
     } else {
-        letter.tracking_picture("https:$text") ?? true
+        picturec_tracked("https:$text", vouched)
     }
     if tracked_raw { return .None }
-    if letter.tracking_picture(picturec_key(host, out)) ?? true { return .None }
+    if picturec_tracked(picturec_key(host, out), vouched) { return .None }
     picturec_escape(mut out, text, q, hash, true)
     .Some(PictureTarget { host, target: std.text.from_utf8_lossy(out) })
+}
+
+/// The `letter.picture_key`s an address goes by: as it goes on the wire, and as it was written when
+/// that differs.
+pub fn picture_keys(raw: str, at: PictureTarget) -> Vec<str> {
+    let out: Vec<str> = []
+    let wire_key: str = letter.picture_key("https://${at.host}${at.target}")
+    let raw_key: str = letter.picture_key(raw)
+    if raw_key.len() > 0 && raw_key != wire_key { out.push(raw_key) }
+    if wire_key.len() > 0 { out.push(wire_key) }
+    out
 }
 
 /// Whether `raw` (already trimmed) or its normalised `at` matches any `letter.picture_key`
 /// refusal key in `denied`.
 pub fn picture_denied(raw: str, at: PictureTarget, denied: Vec<str>) -> bool {
     if denied.len() == 0 { return false }
-    let wire_key: str = letter.picture_key("https://${at.host}${at.target}")
-    if wire_key.len() > 0 && denied.contains(wire_key) { return true }
-    let raw_key: str = letter.picture_key(raw)
-    raw_key.len() > 0 && raw_key != wire_key && denied.contains(raw_key)
+    for key in picture_keys(raw, at) { if denied.contains(key) { return true } }
+    false
 }
 
 /// As `picture_admit`, also refusing an address whose `letter.picture_key` (as written or as sent
-/// on the wire) appears in `denied`.
-pub fn picture_admit_for(url: str, denied: Vec<str>) -> Option<PictureTarget> {
+/// on the wire) appears in `denied`. `vouched` as for `picture_allowed_vouched`.
+pub fn picture_admit_for(url: str, denied: Vec<str>, vouched: bool) -> Option<PictureTarget> {
     let raw: str = url.trim()
-    let at: PictureTarget = picture_admit(raw)?
+    let at: PictureTarget = picturec_admit(raw, vouched)?
     if picture_denied(raw, at, denied) { return .None }
     .Some(at)
 }
@@ -298,9 +319,12 @@ pub fn picture_follow(from: PictureTarget, location: str) -> Option<PictureTarge
 }
 
 /// As `picture_follow`, also refusing a redirect whose resolved URL (as written or as sent on the
-/// wire) matches any `letter.picture_key` in `denied`.
-pub fn picture_follow_for(from: PictureTarget, location: str, denied: Vec<str>) -> Option<PictureTarget> {
-    picture_admit_for(picturec_resolve(from, location)?, denied)
+/// wire) matches any `letter.picture_key` in `denied`. The keys of one that is followed are added to `via`.
+pub fn picture_follow_for(from: PictureTarget, location: str, denied: Vec<str>, vouched: bool, mut via: Vec<str>) -> Option<PictureTarget> {
+    let to: str = picturec_resolve(from, location)?
+    let at: PictureTarget = picture_admit_for(to, denied, vouched)?
+    for key in picture_keys(to, at) { via.push(key.clone()) }
+    .Some(at)
 }
 
 /// Whether `bytes` begin with the signature of a PNG, JPEG, GIF (87a or 89a) or WebP picture.

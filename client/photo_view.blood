@@ -36,24 +36,33 @@ fn photo_always(s: Shell, m: Message, sender: str) -> Act {
     .Photos { step: .Always { epoch: s.reader.epoch, message: m.id.clone(), sender: sender.clone() } }
 }
 
+/// The keys to a message's pictures, over its text. When only the quoted history has any they stand beside its key
+/// (`rd_quote_key`): over the text they would push all of it down as the history opens.
 fn photo_controls(s: Shell, k: Look, m: Message, room: f32, mut v: ui.slab.View<Act>) {
-    if !s.photos.local || !pic_reads(m) || !photo_present(m) { return }
-    let enabled = photo_enabled(m)
-    let sender = photo_sender(m)
+    if !photo_offered(s, m) || photo_quoted(m) { return }
     let row = v.aligned("images", .Fill, .Fixed(40.0), 8.0, .Center)
     v.pad(insets(0.0, 4.0, 0.0, 0.0))
-    let _ = key_button(mut v, "once", if enabled { "Hide images" } else { "Show images" }, 28.0, s, photo_once(s, m))
+    photo_keys(s, k, m, room, mut v)
+    v.end(move row)
+}
+
+fn photo_offered(s: Shell, m: Message) -> bool { s.photos.local && pic_reads(m) && photo_present(m) }
+
+/// Those keys, in the open row, which has `room` for them.
+fn photo_keys(s: Shell, k: Look, m: Message, room: f32, mut v: ui.slab.View<Act>) {
+    let enabled = photo_enabled(m)
+    let sender = photo_sender(m)
+    let _ = key_button_in(mut v, "once", if enabled { "Hide images" } else { "Show images" }, 28.0, s, k, photo_once(s, m))
     if photo_retryable(s, m) {
-        let _ = key_button(mut v, "retry", "Try again", 28.0, s, photo_try(s, m))
+        let _ = key_button_in(mut v, "retry", "Try again", 28.0, s, k, photo_try(s, m))
         if room >= 378.0 {
             line(mut v, "error", "Some images couldn’t load.", .Fill, LH_ROW, font(PT_META, ui.FACE_REGULAR), k.faint)
         }
     } else if sender != "" && room >= 312.0 {
-        let _ = key_button(mut v, "always", "Always show from this sender", 28.0, s, photo_always(s, m, sender))
+        let _ = key_button_in(mut v, "always", "Always show from this sender", 28.0, s, k, photo_always(s, m, sender))
     } else if !enabled && room >= 360.0 {
         line(mut v, "info", "The sender may see when you open this.", .Fill, LH_ROW, font(PT_META, ui.FACE_REGULAR), k.faint)
     }
-    v.end(move row)
 }
 
 fn photo_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {

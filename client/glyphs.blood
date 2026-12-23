@@ -1,0 +1,244 @@
+/// Keeps the Mac's letters from running out.
+///
+/// The Mac host sets every letter from a cache: one 2048 by 2048 texture, a tile for each letter of each
+/// face and size at each of four places inside a pixel (pkg/ui/mac/metal_mac.m). It never empties that by
+/// itself. Mail names many faces and sizes, so after some dozens of messages the texture is full, and from
+/// then on every new letter, the app's own too, is a box until the process ends. Registering any
+/// face empties it on the next frame, and that frame sets again what it shows.
+///
+/// So the client counts what was set since it was last empty (`Glyphs`), a little over what it really takes,
+/// and has it emptied while there is room left: when another message or list comes up, which nobody sees;
+/// when nothing has moved for a moment, for one long message of many letters (a Chinese newsletter can
+/// fill it alone in a few screens); and whatever is going on, when it is about to run out. The other
+/// systems let old letters go themselves, and nothing here runs on them.
+namespace crypt
+
+/// The texture's texels, and the tiles and the large letters (each a texture of its own) the host
+/// keeps at most. The last two are its own limits less a tenth.
+const GLY_TEXELS: u64 = 4_194_304
+const GLY_TILES: u64 = 29_000
+const GLY_LARGE: u64 = 115
+/// How full, in hundredths, it may be when something else comes up, at rest, and at all; and how much
+/// must have come since it was last emptied, so a frame that needs most of it by itself never empties
+/// it over and over.
+const GLY_OPENING: u64 = 50
+const GLY_RESTING: u64 = 65
+const GLY_ANYTIME: u64 = 82
+const GLY_NEWS: u64 = 12
+/// How long nothing has been drawn, in milliseconds, for the window to be at rest.
+const GLY_REST_MS: u64 = 400
+/// Places in the table of letters: each holds 64 neighbouring characters of one face and size.
+const GLY_SLOTS: u64 = 4096
+/// Different emoji drawn, after which the icons' own texture (as large, some 570 of them with the symbols) may be
+/// full. That one the host empties by itself, but only before the next frame, and a frame brings some 80 new ones to
+/// it at most: until then a few are missing.
+const GLY_EMOJI: u64 = 400
+const GLY_EMOJI_FRAME: u64 = 60
+/// Pixels a point, on the finest screen there is; the text size the person chose goes on top.
+const GLY_SCALE: f32 = 2.0
+
+/// What was set since the cache was last empty.
+pub struct Glyphs {
+    /// The shell's fonts then (`WindowShell.fontset_rev`): a face registered since has emptied it too.
+    rev: u64 = 0
+    /// The stretches of text counted, by their words, face, size and place in a pixel.
+    runs: Map<u64, bool> = Map.new()
+    /// 64 characters of a face and size (0: a free place), and of each whether it was met once, twice,
+    /// or (both) often enough for all four of its tiles.
+    keys: Vec<u64> = []
+    once: Vec<u64> = []
+    twice: Vec<u64> = []
+    used: u64 = 0
+    texels: u64 = 0
+    tiles: u64 = 0
+    large: u64 = 0
+    /// The emoji drawn since the window opened, the ones of the last frame as one number, and how many frames more
+    /// they may take.
+    emoji: Map<u64, bool> = Map.new()
+    row: u64 = 0
+    again: u64 = 0
+    /// How full it was right after it was emptied.
+    floor: u64 = 0
+    /// What the window showed when it was last looked at (`gly_view`), and when it last drew.
+    view: u64 = 0
+    drew_ms: u64 = 0
+}
+
+/// How full the cache is, in hundredths.
+fn Glyphs.full(g: Glyphs) -> u64 {
+    if g.used * 4 > GLY_SLOTS * 3 { return 100 }
+    std.num.max<u64>(g.texels * 100 / GLY_TEXELS, std.num.max<u64>(g.tiles * 100 / GLY_TILES, g.large * 100 / GLY_LARGE))
+}
+
+fn Glyphs.clear(mut g: Glyphs, rev: u64) {
+    g.rev = rev
+    g.runs.clear()
+    g.keys = std.Vec.filled<u64>(GLY_SLOTS, 0)
+    g.once = std.Vec.filled<u64>(GLY_SLOTS, 0)
+    g.twice = std.Vec.filled<u64>(GLY_SLOTS, 0)
+    g.used = 0
+    g.texels = 0
+    g.tiles = 0
+    g.large = 0
+    g.floor = 0
+}
+
+/// The place of the 64 characters `block` stands for in one face and size (`face`), GLY_SLOTS when the table
+/// has no room for them.
+fn Glyphs.place(mut g: Glyphs, face: u64, block: u32) -> u64 {
+    let key = std.hash.mix64(face ^ (block.to_u64() << 40)) | 1
+    let i = (key >> 9) % GLY_SLOTS
+    while g.keys[i] != 0 {
+        if g.keys[i] == key { return i }
+        i = (i + 1) % GLY_SLOTS
+    }
+    if g.used * 4 > GLY_SLOTS * 3 { return GLY_SLOTS }
+    g.keys[i] = key
+    g.used += 1
+    i
+}
+
+/// How wide a letter's tile is at most, in ems.
+fn gly_wide(c: u32) -> f32 {
+    if c >= 4352 { return 1.05 }
+    if c >= 128 { return 0.75 }
+    match c.to_u8() {
+        'i' | 'l' | 'j' | '.' | ',' | ':' | ';' | '!' | '|' | 39 | '(' | ')' | '[' | ']' | 't' | 'f' | 'I' | '/' | '-' => 0.4
+        'm' | 'M' | 'w' | 'W' | '@' | '%' | '&' => 0.95
+        _ => 0.65
+    }
+}
+
+/// Counts one stretch of text set `px` pixels tall in `face`.
+fn Glyphs.text(mut g: Glyphs, bytes: [u8], at: u64, end: u64, face: u64, px: f32) {
+    let block: u32 = 4294967295
+    let slot: u64 = 0
+    let i = at
+    while i < end {
+        let c = bytes[i].to_u32()
+        let n: u64 = 1
+        if c >= 128 {
+            n = std.num.min<u64>(paper.char_len(bytes[i]), end - i)
+            c = if n == 1 { 65533 } else if n == 2 { c & 31 } else if n == 3 { c & 15 } else { c & 7 }
+            for k in 1..n { c = (c << 6) | (bytes[i + k] & 63).to_u32() }
+        }
+        i += n
+        if c <= 32 { continue }
+        if (c >> 6) != block {
+            block = c >> 6
+            slot = g.place(face, block)
+        }
+        if slot >= GLY_SLOTS { return }
+        let bit = 1u64 << (c & 63).to_u64()
+        let met = (if (g.once[slot] & bit) != 0 { 1u64 } else { 0u64 }) + (if (g.twice[slot] & bit) != 0 { 2u64 } else { 0u64 })
+        if met == 3 { continue }
+        if met == 0 { g.once[slot] = g.once[slot] | bit } else if met == 1 {
+            g.once[slot] = g.once[slot] ^ bit
+            g.twice[slot] = g.twice[slot] | bit
+        } else { g.once[slot] = g.once[slot] | bit }
+        // Three of a letter may already stand at three places in a pixel: the third pays for the fourth.
+        let more: u64 = if met == 2 { 2 } else { 1 }
+        let w = gly_wide(c) * px + 4.0
+        let h = px + 4.0
+        g.tiles += more
+        // From some size on a letter is no longer in the texture but one of its own.
+        if w > 124.0 || h > 124.0 { g.large += if px > 128.0 && met > 0 { 0 } else { more } } else { g.texels += (w * h).to_u64() * more }
+    }
+}
+
+/// Counts what the frame on screen shows and was not counted before. A look at every text of the frame, and
+/// at the letters of the new ones alone.
+fn gly_count(mut g: Glyphs, w: ui.slab.Window<Act>, scale: f32) {
+    let n = std.num.min<u64>(w.slab.v.decl.len(), std.num.min<u64>(w.slab.shown.presented.len(), w.slab.shown.clip.len()))
+    let all = w.slab.v.decl.bytes.view_of()
+    for i in 0..n {
+        let len = w.slab.v.decl.text_len[i].to_u64()
+        if len == 0 { continue }
+        let r = w.slab.shown.presented[i]
+        let seen = ui.slab.clip_to(w.slab.shown.clip[i], r)
+        if !(seen.w > 0.0) || !(seen.h > 0.0) || seen.y > w.slab.v.vh || seen.y + seen.h < 0.0 { continue }
+        let f = w.slab.v.decl.font[i]
+        let px = f.effective_pt() * scale
+        let face = (ui.slab.effective_face(f, w.slab.v.decl.style_of(i)).to_u64() << 32) | (px * 16.0).to_u64()
+        let at = w.slab.v.decl.text_at[i].to_u64()
+        let part = ((r.x * scale - std.f32.floor(r.x * scale)) * 4.0).to_u64()
+        let key = std.hash.wyhash(all[at..at + len], face ^ (part << 56))
+        if g.runs.contains(key) { continue }
+        g.runs.insert(key, true)
+        g.text(all, at, at + len, face, px)
+    }
+}
+
+/// Counts the emoji of the frame. True when some of them may be missing yet.
+fn gly_emoji(mut g: Glyphs, w: ui.slab.Window<Act>) -> bool {
+    let before = g.emoji.len()
+    let row: u64 = 0
+    let all = w.slab.v.decl.bytes.view_of()
+    for i in 0..w.slab.v.decl.icons.len() {
+        let icon = w.slab.v.decl.icons[i]
+        if !(icon.spec.kind is .Emoji) { continue }
+        let at = w.slab.v.decl.text_at[icon.node.to_u64()].to_u64()
+        let len = w.slab.v.decl.text_len[icon.node.to_u64()].to_u64()
+        let key = std.hash.wyhash(all[at..at + len], 0)
+        row = std.hash.mix64(row ^ key)
+        if !g.emoji.contains(key) { g.emoji.insert(key, true) }
+    }
+    // Past so many, ones drawn before may be gone from it as well.
+    let new = g.emoji.len() - before
+    if row != g.row && (new > GLY_EMOJI_FRAME || g.emoji.len() > GLY_EMOJI) { g.again = 2 + new / GLY_EMOJI_FRAME }
+    g.row = row
+    if g.again == 0 { return false }
+    g.again -= 1
+    true
+}
+
+/// What is up, as one number: another conversation, list or draft, or another message unfolded, gives another.
+fn gly_view(s: Shell) -> u64 {
+    let h = std.hash.mix64(s.reader.epoch ^ (s.list.epoch << 32))
+    if s.draft.open { h = std.hash.mix64(h ^ 1) }
+    for i in 0..s.reader.messages.len() {
+        if s.reader.messages[i].open && s.reader.messages[i].doc_ready { h = std.hash.mix64(h ^ (i + 2)) }
+    }
+    h
+}
+
+/// Has the cache emptied when it is as full as `most`: a face mail already uses is registered as it was,
+/// so nothing measured or laid out in it changes. The frame drawn next starts it over. True when it was.
+fn gly_empty(mut s: Shell, w: ui.slab.Window<Act>, mut sh: ui.WindowShell, most: u64) -> bool needs { ui.WindowHost } {
+    let full = s.glyphs.full()
+    if full < most || full < s.glyphs.floor + GLY_NEWS { return false }
+    let rev = sh.fontset_rev
+    let done = false
+    for k in 1..page.FAMILIES {
+        if !s.faces.has(k.to_u16()) { continue }
+        done = sh.font(page.face_slot(s.faces, k.to_u16(), 400, false), page.FAMILY_NAMES[k], 0)
+        break
+    }
+    if !done { return false }
+    sh.fontset_rev = rev
+    s.glyphs.clear(rev)
+    gly_count(mut s.glyphs, w, GLY_SCALE * sh.ui_scale())
+    s.glyphs.floor = s.glyphs.full()
+    true
+}
+
+/// After a frame was laid out and before it is drawn: what it shows is counted, and the cache is emptied
+/// for it when something else came up or there is hardly room left. True when it should be drawn once more.
+pub fn glyphs_drawn(mut s: Shell, w: ui.slab.Window<Act>, mut sh: ui.WindowShell) -> bool needs { ui.WindowHost } {
+    if !std.os.macos() || !sh.is_open() { return false }
+    if s.glyphs.keys.len() == 0 || s.glyphs.rev != sh.fontset_rev { s.glyphs.clear(sh.fontset_rev) }
+    gly_count(mut s.glyphs, w, GLY_SCALE * sh.ui_scale())
+    s.glyphs.drew_ms = s.clock.now_ms
+    let view = gly_view(s)
+    let other = view != s.glyphs.view
+    s.glyphs.view = view
+    let _ = gly_empty(mut s, w, mut sh, if other { GLY_OPENING } else { GLY_ANYTIME })
+    gly_emoji(mut s.glyphs, w)
+}
+
+/// Before a frame (shell.blood `prepare`): with nothing drawn for a moment the cache may be emptied early, and
+/// the window is drawn again while nobody waits for it. True when it was.
+pub fn glyphs_rest(mut s: Shell, w: ui.slab.Window<Act>, mut sh: ui.WindowShell) -> bool needs { ui.WindowHost } {
+    if !std.os.macos() || s.glyphs.drew_ms == 0 || s.clock.now_ms < s.glyphs.drew_ms + GLY_REST_MS || w.wants_frame() { return false }
+    gly_empty(mut s, w, mut sh, GLY_RESTING)
+}
