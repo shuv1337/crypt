@@ -631,9 +631,6 @@ fn imapf_read_take(mut f: ImapRead, done: ImapDone) -> bool fails { ProviderErro
     // from an unlabelled part.
     if ranged {
         if got == f.chunk { return false }
-        // Exchange estimates RFC822.SIZE, so a short part that misses it may still be the last
-        // one. Only an empty part past it proves the end; a dropped tail would answer here.
-        if !known_end { return got == 0 }
     } else if got == f.chunk {
         fail .Protocol
     }
