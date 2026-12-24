@@ -78,8 +78,13 @@ fn google_connect(mut db: sqlite.Db, mut logins: Vec<SignIn>, move entry: Google
     if path.offline() { return google_error("Offline") }
     if path.limited() { return google_error("Limited") }
     let server = "gmail.googleapis.com"
-    let account = login_account("gmail", server, 443, address, address)
-    if entry.account != "" && entry.account != account { return google_error("Stale") }
+    // An account brought over from Rust Crypt keeps the id it had there.
+    let account = if entry.account != "" { entry.account.clone() } else { login_account("gmail", server, 443, address, address) }
+    if entry.account != "" {
+        let saved = post.account_remote(mut db, entry.account) catch { _ => return google_error("Storage") }
+        let .Some(a) = saved else { return google_error("Stale") }
+        if !a.enabled || !(a.kind is .Gmail) || !a.address.eq_ignore_ascii_case(address) { return google_error("Stale") }
+    }
     let slot = logins.len()
     for i in 0..logins.len() {
         if logins[i].account == account {

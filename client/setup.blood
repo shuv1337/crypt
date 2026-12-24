@@ -348,10 +348,6 @@ fn setup_submit_server(mut s: Shell) {
     let username = std.text.trim(s.setup.user.value)
     let address = std.text.trim(s.setup.address.value)
     s.setup.entry.secret.wipe()
-    if !s.setup.smtp && s.setup.rejoin != "" && s.setup.rejoin != login_account("imap", host, port, username, address) {
-        s.setup.problem = "Couldn’t match this account to its saved server."
-        return
-    }
     s.setup.entry = SetupEntry { address, host, port, username, rejoin: s.setup.rejoin.clone(), smtp: s.setup.smtp }
     setup_lock(mut s, true)
     s.setup.problem = ""

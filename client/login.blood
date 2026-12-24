@@ -162,7 +162,7 @@ priv fn parse_login(v: std.json.Value) -> Option<SignIn> {
 
 /// Only the local window can initiate this transfer. Keep the supplied secret
 /// out of the service protocol, request journal and error path.
-fn window_sign_in(mut db: sqlite.Db, mut logins: Vec<SignIn>, ticket: u64, address: str, host: str, port: u16, user: str, secret: str) -> str
+fn window_sign_in(mut db: sqlite.Db, mut logins: Vec<SignIn>, ticket: u64, account: str, address: str, host: str, port: u16, user: str, secret: str) -> str
     needs { provider.MailWire, std.sys.Clock, sqlite.SqliteSys } {
     if ticket == 0 || !letter.mailbox_valid(address) || !login_part(address, 320) || provider.wire_host(host) is .None ||
             port == 0 || !login_part(user, 512) || !login_part(secret, 32768) {
@@ -171,7 +171,6 @@ fn window_sign_in(mut db: sqlite.Db, mut logins: Vec<SignIn>, ticket: u64, addre
     let live = post.path_state(db)
     if live.offline() { return "{\"err\":\"Offline\"}" }
     if live.limited() { return "{\"err\":\"Limited\"}" }
-    let account = login_account("imap", host, port, user, address)
     let slot = logins.len()
     for i in 0..logins.len() {
         if logins[i].account == account {
@@ -260,10 +259,11 @@ fn setup_connect(mut db: sqlite.Db, mut logins: Vec<SignIn>, profile_dir: str, d
     defer { entry.secret.wipe() }
     if demo || entry.ticket == 0 || entry.port == 143 { return "{\"err\":\"Invalid\"}" }
     if entry.smtp { return setup_smtp(mut db, mut logins, profile_dir, mut entry) }
-    let account = login_account("imap", entry.host, entry.port, entry.username, entry.address)
+    // An account brought over from Rust Crypt keeps the id it had there.
+    let account = if entry.rejoin != "" { entry.rejoin.clone() }
+        else { login_account("imap", entry.host, entry.port, entry.username, entry.address) }
     let old = post.account_remote(mut db, account) catch { _ => return "{\"err\":\"Storage\"}" }
     if entry.rejoin != "" {
-        if entry.rejoin != account { return "{\"err\":\"Stale\"}" }
         let .Some(a) = old else { return "{\"err\":\"Stale\"}" }
         if !a.enabled || !(a.kind is .Imap) || !(a.imap.security is .Tls) ||
             !a.address.eq_ignore_ascii_case(entry.address) || !a.imap.host.eq_ignore_ascii_case(entry.host) ||
@@ -275,7 +275,7 @@ fn setup_connect(mut db: sqlite.Db, mut logins: Vec<SignIn>, profile_dir: str, d
         }
     } else if old is .Some(_) { return "{\"err\":\"Stale\"}" }
     let secret = entry.secret.reveal()
-    let answer = window_sign_in(mut db, mut logins, entry.ticket, entry.address, entry.host, entry.port, entry.username, secret)
+    let answer = window_sign_in(mut db, mut logins, entry.ticket, account, entry.address, entry.host, entry.port, entry.username, secret)
     if answer == "{\"ok\":\"Configured\"}" {
         if profile_dir != "" {
             let had_prev = false
@@ -309,8 +309,7 @@ fn setup_smtp(mut db: sqlite.Db, mut logins: Vec<SignIn>, profile_dir: str, mut 
     let remote = post.account_remote(mut db, entry.rejoin) catch { _ => return "{\"err\":\"Storage\"}" }
     let .Some(a) = remote else { return "{\"err\":\"Stale\"}" }
     if !a.enabled || !(a.kind is .Imap) || !a.address.eq_ignore_ascii_case(entry.address) ||
-        !(a.imap.security is .Tls) || a.imap.port > 65535 ||
-        login_account("imap", a.imap.host, a.imap.port.to_u16(), a.imap.user, a.address) != entry.rejoin {
+        !(a.imap.security is .Tls) || a.imap.port > 65535 {
         return "{\"err\":\"Stale\"}"
     }
     let want_starttls = entry.port == provider.MS_SMTP_PORT

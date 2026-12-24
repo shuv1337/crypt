@@ -280,7 +280,7 @@ pub fn main() -> u8 {
             else { std.sys.Stdio.eprintln("Use a private mailbox folder with read and write access.") }
             return 2
         }
-        let attach: Option<(str, str)> = .None
+        let attach: Option<(str, str, str)> = .None
         if b is .Local { path, demo } && path != ":memory:" {
             let lock = try { std.sys.Fs.open("${path}.lock", .ReadWriteCreateNoFollow)? }
                 catch { std.sys.IoError { .. } => return if l.mode is .Migrate { migrate_cli_error("could not lock destination mailbox") } else { 1 } }
@@ -297,7 +297,7 @@ pub fn main() -> u8 {
                     if !demo && !(l.mode is .Serve | .Pull | .Flush) && dir.len() > 0 {
                         if svc_discover(dir) is .Some(reg) {
                             if svc_ws_endpoint(reg.url) is .Some(ep) {
-                                attach = .Some((ep, reg.secret))
+                                attach = .Some((ep, reg.secret, path.clone()))
                             }
                         }
                     }
@@ -352,13 +352,13 @@ pub fn main() -> u8 {
                 return start_client(l, b)
             }
         }
-        if attach is .Some((ep, grant)) {
+        if attach is .Some((ep, grant, mail_path)) {
             let attached = move l
             let store = ""
             if attached.mode is .Window {
                 attached.service = true
                 attached.attached = true
-                store = store_path(attached) ?? ""
+                store = mail_path.clone()
             }
             return start_client(attached, .Service { endpoint: ep, grant, store })
         }

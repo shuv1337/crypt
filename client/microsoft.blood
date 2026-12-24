@@ -129,10 +129,9 @@ fn microsoft_connect(mut db: sqlite.Db, mut logins: Vec<SignIn>, move entry: Mic
         }
         user = a.imap.user.clone()
     }
-    let account = login_account("imap", server, provider.MS_IMAP_PORT, user, address)
-    if entry.account != "" {
-        if entry.account != account { return microsoft_error("Stale") }
-    } else {
+    // An account brought over from Rust Crypt keeps the id it had there.
+    let account = if entry.account != "" { entry.account.clone() } else { login_account("imap", server, provider.MS_IMAP_PORT, user, address) }
+    if entry.account == "" {
         let taken = post.account_remote(mut db, account) catch { _ => return microsoft_error("Storage") }
         if taken is .Some(_) { return microsoft_error("Stale") }
     }

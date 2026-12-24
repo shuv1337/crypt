@@ -12,6 +12,15 @@ priv fn att_shell(trouble: str) -> Shell {
     s
 }
 
+priv fn att_secret() -> SetupSecret {
+    let held = std.bytes.Bytes.zeroed(4)
+    {
+        let room = held.slice_mut(0, 4)
+        for i in 0..4u64 { room[i] = 'x' }
+    }
+    SetupSecret { bytes: move held }
+}
+
 test "a window on its own profile's service signs in again only where a sign-in ran out" {
     let s = att_shell("SignIn")
     assert setup_way_in(s, s.dir.accounts[0]) && !setup_way_in(s, s.dir.accounts[1])
@@ -79,5 +88,54 @@ test "setup_recall names the app registration an account was saved with" {
         let said = field(field(json_value(setup_recall(mut db, account, false)), "ok"), "DiscoveredAccount")
         let .Some(found) = setup_found(said, "a@example.com", false) else { assert false; return }
         assert found.saved && found.app == ATT_APP && found.tenant == ATT_TENANT
+    }
+}
+
+test "an account that kept its id from Rust Crypt can be signed in to again" {
+    provide { std.sys.Host, sqlite.SqliteSys, NativeKeychain, MailWake, provider.NativeMailWire } {
+        let db = sqlite.Db.open(":memory:", .Memory)?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        let work = std.sync.Channel.new<Work>(1)
+        let events = std.sync.Channel.new<MailEvent>(1)
+        let answers = std.sync.Channel.new<depot.Reply>(1)
+        let tx = events.sink()
+        let svc = answers.sink()
+        defer {
+            tx.release()
+            svc.release()
+            work.close(); answers.close()
+            let _ = std.sync.Channel.into_vec(move work)
+            let _ = std.sync.Channel.into_vec(move events)
+            let _ = std.sync.Channel.into_vec(move answers)
+        }
+        // Nobody is there to open the browser: an attempt that starts is let go at once.
+        events.close()
+        let logins: Vec<SignIn> = []
+
+        let ms = post.Remote { account: "imap:ebd66696-ef74-4d69-a379-3f5d04afab67", kind: .Imap, address: "a@example.com" }
+        ms.imap = post.Endpoint { host: provider.MS_IMAP_HOST.clone(), port: provider.MS_IMAP_PORT.to_u32(), user: "a@example.com" }
+        let _ = post.account_put(mut db, ms, 1)?
+        let started = microsoft_connect(mut db, mut logins, MicrosoftSignIn { ticket: 1, address: "a@example.com", account: ms.account.clone(), app: ATT_APP.clone(), tenant: ATT_TENANT.clone() }, "", false, work, tx, 1, svc)
+        assert started == "{\"err\":\"Cancelled\"}"
+        let other = microsoft_connect(mut db, mut logins, MicrosoftSignIn { ticket: 1, address: "b@example.com", account: ms.account.clone(), app: ATT_APP.clone() }, "", false, work, tx, 1, svc)
+        assert other == "{\"err\":\"Stale\"}"
+
+        let gm = post.Remote { account: "Gmail", kind: .Gmail, address: "g@example.com" }
+        let _ = post.account_put(mut db, gm, 1)?
+        let client = provider.consent_client("1-abcdefghijklmnop.apps.googleusercontent.com", "secret")?
+        let google = google_connect(mut db, mut logins, GoogleSignIn { ticket: 1, address: "g@example.com", account: "Gmail", client: move client }, "", false, work, tx, 1, svc)
+        assert google == "{\"err\":\"Cancelled\"}"
+
+        let _ = local_command(mut db, "{\"NetworkChanged\":\"Offline\"}")
+        let own = post.Remote { account: "imap:own", kind: .Imap, address: "c@example.com" }
+        own.imap = post.Endpoint { host: "imap.example.com", port: 993, user: "c@example.com" }
+        let _ = post.account_put(mut db, own, 1)?
+        let entry = SetupEntry { ticket: 1, rejoin: "imap:own", address: "c@example.com", host: "imap.example.com", port: 993, username: "c@example.com",
+            secret: att_secret() }
+        assert setup_connect(mut db, mut logins, "", false, move entry) == "{\"err\":\"Offline\"}"
+        let moved = SetupEntry { ticket: 1, rejoin: "imap:own", address: "c@example.com", host: "imap.example.net", port: 993, username: "c@example.com",
+            secret: att_secret() }
+        assert setup_connect(mut db, mut logins, "", false, move moved) == "{\"err\":\"Stale\"}"
     }
 }
