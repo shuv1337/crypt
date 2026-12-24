@@ -15,6 +15,8 @@ pub struct Launch {
     offline: bool = false
     demo: bool = false
     service: bool = false
+    /// The service keeps this window's own profile (main.blood). No argument sets it.
+    attached: bool = false
     read_only: bool = false
     client_id: str = "default"
     mode: RunMode = .Window

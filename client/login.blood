@@ -225,7 +225,7 @@ fn window_sign_in(mut db: sqlite.Db, mut logins: Vec<SignIn>, ticket: u64, addre
 /// Look up the endpoint on the local owner only. No account login is part of
 /// Directory or a service response. The window displays the exact destination
 /// again before opening its secure field.
-fn setup_recall(mut db: sqlite.Db, account: str, smtp: bool) -> str needs { sqlite.SqliteSys, std.sys.Clock } {
+fn setup_recall(mut db: sqlite.Db, account: str, smtp: bool) -> str needs { NativeKeychain, sqlite.SqliteSys, std.sys.Clock } {
     let old = post.account_remote(mut db, account) catch { _ => return "{\"err\":\"Storage\"}" }
     let .Some(a) = old else { return "{\"err\":\"Invalid\"}" }
     if !a.enabled || !(a.kind is .Imap) || !(a.imap.security is .Tls) {
@@ -242,7 +242,17 @@ fn setup_recall(mut db: sqlite.Db, account: str, smtp: bool) -> str needs { sqli
     let host = std.json.encode(server.host)
     let user = std.json.encode(server.user)
     let target = "{\"host\":${host},\"port\":${server.port},\"security\":\"${sec_word}\",\"username\":{\"Literal\":${user}}}"
-    "{\"ok\":{\"DiscoveredAccount\":{\"saved\":true,\"discovery\":{\"address\":${address},\"${channel}\":[${target}]}}}}"
+    // Microsoft's sign-in again goes through the app registration the account was saved with.
+    let app = ""
+    if !smtp && microsoft_endpoint(a.imap.host, a.imap.port.to_u16(), a.imap.user, a.address) {
+        let saved = kc_meta_get(mut db, account) catch { _ => Option<EndpointMeta>.None }
+        let meta = saved ?? EndpointMeta { account: account.clone() }
+        kc_fill_from_migrated(mut db, mut meta, meta.kind != "")
+        if meta.client_id != "" && meta.client_id != kc_bundled_ms_id() {
+            app = ",\"app\":${std.json.encode(meta.client_id)},\"tenant\":${std.json.encode(meta.tenant)}"
+        }
+    }
+    "{\"ok\":{\"DiscoveredAccount\":{\"saved\":true${app},\"discovery\":{\"address\":${address},\"${channel}\":[${target}]}}}}"
 }
 
 fn setup_connect(mut db: sqlite.Db, mut logins: Vec<SignIn>, profile_dir: str, demo: bool, move entry: SetupEntry) -> str

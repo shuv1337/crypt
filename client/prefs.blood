@@ -295,8 +295,10 @@ fn prf_account(s: Shell, k: Look, a: Account, index: u64, mut v: ui.View<Act>) {
     let cell = v.open_col_ix(index, ui.Box { w: .Fill, h: .Fixed(PRF_ACCOUNT_H), gap: 0.0 })
     let actions = v.open_row("actions", ui.Box { w: .Fill, h: .Fill, gap: 6.0, align: .Center })
     let box = v.open_stack("account", ui.Box { w: .Fill, h: .Fill })
-    let issue = sync_status(a)
-    let rejoin = s.setup.offered && !s.draft.open && !s.setup.signed.contains(a.id) && a.trouble == "SignIn"
+    let way_in = setup_way_in(s, a) && (a.imap || (secure_input() && a.google))
+    let rejoin = way_in && !s.setup.signed.contains(a.id) && a.trouble == "SignIn"
+    // Pressing the row renames: words that ask for a sign-in belong on a button of their own.
+    let issue = if a.trouble == "SignIn" && !rejoin { "Sign-in expired" } else { sync_status(a) }
     let hint = if issue == "" { "Rename ${a.name}" } else { "Rename ${a.name}. ${issue}" }
     let edit = hit(mut v, "edit", hint, ui.Color.clear(), k.sheet_lift,
         s.hover, R_SHEET_ROW, .NameAccount { account: a.id.clone() })
@@ -319,10 +321,10 @@ fn prf_account(s: Shell, k: Look, a: Account, index: u64, mut v: ui.View<Act>) {
         let _ = key_button(mut v, "unlock", "Unlock Keychain", 26.0, s, .UnlockKeychain { account: a.id.clone() })
         pane_key_words(mut v, 26.0)
     }
-    if s.setup.offered && !s.draft.open && secure_input() && a.google && (!s.setup.signed.contains(a.id) || !a.can_send) {
+    if way_in && a.google && (!s.setup.signed.contains(a.id) || !a.can_send) {
         setup_link(s, k, "google", if rejoin || s.setup.signed.contains(a.id) { "Sign in again" } else { "Sign in" },
             "Sign in with Google for ${a.address}", .SetupRejoin { account: a.id.clone() }, mut v)
-    } else if s.setup.offered && !s.draft.open && a.imap && !s.out.online_send.contains(a.id) {
+    } else if way_in && a.imap && !s.out.online_send.contains(a.id) {
         if s.setup.signed.contains(a.id) {
             setup_link(s, k, "sending", "Set up sending", "Set up sending for ${a.address}", .SetupSending { account: a.id.clone() }, mut v)
         } else {

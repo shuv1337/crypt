@@ -4,7 +4,9 @@ namespace crypt
 /// serialized. Database handles and sockets stay on the I/O worker.
 pub enum Backend {
     Local { path: str, demo: bool }
-    Service { endpoint: str, grant: str }
+    /// `store` is the mailbox's own file where the service keeps it on this same computer, so
+    /// that an account can be signed in to again here; "" for any other service.
+    Service { endpoint: str, grant: str, store: str }
 }
 
 pub enum Work {
@@ -66,7 +68,7 @@ pub shareable extern service MailWake {
 pub fn backend(l: Launch) -> Option<Backend> needs { std.sys.Env, std.sys.Fs } {
     if l.service {
         let found = discover_service(l.profile)?
-        return .Some(.Service { endpoint: found.endpoint, grant: found.grant })
+        return .Some(.Service { endpoint: found.endpoint, grant: found.grant, store: "" })
     }
     let path = store_path(l)?
     .Some(.Local { path, demo: l.demo })
@@ -576,8 +578,43 @@ priv fn remote_answer(mut link: relay.Link, cmd: str, rx: std.sync.Channel<Work>
     }
 }
 
-priv fn service_loop(endpoint: str, grant: str, rx: std.sync.Channel<Work>, tx: std.sync.Sink<MailEvent>, host: u64)
-    needs { NativeKeychain, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, MailWake }
+/// Signs in again to an account of a mailbox that a service on this same computer keeps. The
+/// person signs in here, as in a window that keeps its own mail, and the login is saved in the
+/// system keychain. The service is then asked to read it from there: no password or token is
+/// ever written to the link.
+priv fn service_sign_in(mut link: relay.Link, store: str, move work: Work, rx: std.sync.Channel<Work>,
+                        tx: std.sync.Sink<MailEvent>, host: u64, svc_replies: std.sync.Sink<depot.Reply>) -> str
+    needs { NativeKeychain, provider.MailWire, sqlite.SqliteSys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, MailWake }
+    fails { relay.WsError } {
+    if store == "" { return "{\"err\":\"Invalid\"}" }
+    let profile_dir = kc_profile_dir(store)
+    let logins: Vec<SignIn> = []
+    let answer = try {
+        let db = sqlite.Db.open(store, .ReadWrite { create: false })?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.require_current(mut db)?
+        match move work {
+            .ImapSettings { account, smtp } => setup_recall(mut db, account, smtp)
+            .SignInImap { entry } => setup_connect(mut db, mut logins, profile_dir, false, move entry)
+            .SignInGoogle { entry } => google_connect(mut db, mut logins, move entry, profile_dir, false, rx, tx, host, svc_replies)
+            .SignInMicrosoft { entry } => microsoft_connect(mut db, mut logins, move entry, profile_dir, false, rx, tx, host, svc_replies)
+            _ => "{\"err\":\"Invalid\"}"
+        }
+    } catch { sqlite.SqliteError { .. } => "{\"err\":\"Storage\"}" }
+    let account = word(json_value(answer), "reading")
+    if account == "" { return answer }
+    let saved = false
+    if kc_load_silent(profile_dir, account) is .Ok { value } {
+        for l in logins { if l.account == account && l.secret == value.secret { saved = true } }
+    }
+    if !saved { return "{\"err\":\"Unsaved\"}" }
+    let taken = remote_answer(mut link, "{\"RequestKeychainAccess\":{\"account\":${std.json.encode(account)}}}", rx, tx, host)?
+    if word(json_value(taken), "ok") == "Configured" { answer } else { "{\"err\":\"NotTaken\"}" }
+}
+
+priv fn service_loop(endpoint: str, grant: str, store: str, rx: std.sync.Channel<Work>, tx: std.sync.Sink<MailEvent>, host: u64,
+                     svc_replies: std.sync.Sink<depot.Reply>)
+    needs { NativeKeychain, provider.MailWire, sqlite.SqliteSys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, MailWake }
     fails { relay.WsError } {
     let link = relay.connect(endpoint, grant)?
     defer relay.close(move link)
@@ -598,8 +635,24 @@ priv fn service_loop(endpoint: str, grant: str, rx: std.sync.Channel<Work>, tx: 
                 if !emit_mail(tx, host, .Checked { result: "{\"ok\":\"Idle\",\"next\":0}" }) { break }
             }
             .Ok(.MicrosoftDecision { .. }) | .Ok(.GoogleDecision { .. }) => continue
-            .Ok(.LocalAnswer { .. }) | .Ok(.SignInApps { .. }) | .Ok(.ResumeDraft { .. }) | .Ok(.FolderRead { .. }) | .Ok(.MailboxChanges { .. }) | .Ok(.UploadDraft { .. }) | .Ok(.Release { .. }) | .Ok(.ImapSettings { .. }) | .Ok(.SignInMicrosoft { .. }) | .Ok(.SignInGoogle { .. }) | .Ok(.SignInImap { .. }) | .Ok(.Import { .. }) => {
+            .Ok(.LocalAnswer { .. }) | .Ok(.SignInApps { .. }) | .Ok(.ResumeDraft { .. }) | .Ok(.FolderRead { .. }) | .Ok(.MailboxChanges { .. }) | .Ok(.UploadDraft { .. }) | .Ok(.Release { .. }) | .Ok(.Import { .. }) => {
                 if !emit_mail(tx, host, .Answer { result: "{\"err\":\"Invalid\"}" }) { break }
+            }
+            .Ok(.ImapSettings { account, smtp }) => {
+                let result = service_sign_in(mut link, store, .ImapSettings { account, smtp }, rx, tx, host, svc_replies)?
+                if !emit_mail(tx, host, .Answer { result }) { break }
+            }
+            .Ok(.SignInImap { entry }) => {
+                let result = service_sign_in(mut link, store, .SignInImap { entry: move entry }, rx, tx, host, svc_replies)?
+                if !emit_mail(tx, host, .Answer { result }) { break }
+            }
+            .Ok(.SignInGoogle { entry }) => {
+                let result = service_sign_in(mut link, store, .SignInGoogle { entry: move entry }, rx, tx, host, svc_replies)?
+                if !emit_mail(tx, host, .Answer { result }) { break }
+            }
+            .Ok(.SignInMicrosoft { entry }) => {
+                let result = service_sign_in(mut link, store, .SignInMicrosoft { entry: move entry }, rx, tx, host, svc_replies)?
+                if !emit_mail(tx, host, .Answer { result }) { break }
             }
             .Ok(.Command { json: cmd }) => {
                 let result = remote_answer(mut link, cmd, rx, tx, host)?
@@ -703,9 +756,9 @@ pub fn serve_mail_with_idle(b: Backend, logins: Vec<SignIn>, auto_online: bool, 
         } catch {
             sqlite.SqliteError { .. } => { let _ = emit_mail(tx, host, .Stopped { fault: "Storage" }) }
         }
-        .Service { endpoint, grant } => loop {
+        .Service { endpoint, grant, store } => loop {
             let fault = try {
-                service_loop(endpoint, grant, rx, tx, host)?
+                service_loop(endpoint, grant, store, rx, tx, host, svc_replies)?
                 break
             } catch {
                 relay.WsError.Handshake { status: 401, .. } | relay.WsError.Handshake { status: 403, .. } => "AuthRequired"

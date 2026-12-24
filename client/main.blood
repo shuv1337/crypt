@@ -354,8 +354,13 @@ pub fn main() -> u8 {
         }
         if attach is .Some((ep, grant)) {
             let attached = move l
-            if attached.mode is .Window { attached.service = true }
-            return start_client(attached, .Service { endpoint: ep, grant })
+            let store = ""
+            if attached.mode is .Window {
+                attached.service = true
+                attached.attached = true
+                store = store_path(attached) ?? ""
+            }
+            return start_client(attached, .Service { endpoint: ep, grant, store })
         }
         start_client(l, b)
     }

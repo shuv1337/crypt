@@ -597,7 +597,7 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
     set_import(mut s, !l.service)
     // Questions and the brief are for a mailbox this process keeps itself, never a service's.
     set_local_mail(mut s, !l.service)
-    setup_offer(mut s, !l.service && !l.demo && secure_input())
+    setup_offer(mut s, !l.service && !l.demo && secure_input(), l.attached && !l.demo && secure_input())
     defer { s.setup.entry.secret.wipe() }
     let cfg_store = load_settings(mut s, settings)
     if cfg_store is .Locked {

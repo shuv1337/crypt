@@ -10,6 +10,10 @@ pub struct MicrosoftForm {
     app: ui.TextField = ui.TextField {}
     /// The ID last signed in with in this window: memory only, offered again in the field.
     recalled: str = ""
+    /// The registration a sign-in again's account last used, and the tenant it belongs to: an
+    /// app of one organization is refused anywhere else.
+    saved_app: str = ""
+    saved_tenant: str = ""
     /// Whether this build carries a bundled Microsoft Application (client) ID.
     bundled: bool = false
 }
@@ -73,12 +77,18 @@ fn microsoft_begin(mut s: Shell) {
 }
 
 /// Offers and enters Microsoft's sign-in when a sign-in again's saved server is Microsoft's own.
-fn microsoft_offer(mut s: Shell) {
+/// The app registration it was saved with, if any, is filled in.
+fn microsoft_offer(mut s: Shell, app: str, tenant: str) {
     if !microsoft_host() || !s.setup.open || !(s.setup.step is .Server) || s.setup.smtp ||
         s.setup.rejoin == "" || s.setup.google.active {
         return
     }
     s.setup.microsoft.offered = true
+    if provider.ms_client_id(app) is .Some(saved) {
+        s.setup.microsoft.app.set(saved)
+        s.setup.microsoft.saved_app = saved.clone()
+        s.setup.microsoft.saved_tenant = tenant.clone()
+    }
     microsoft_enter(mut s)
 }
 
@@ -111,7 +121,7 @@ fn microsoft_edit(mut s: Shell, change: ui.FieldChange) {
 
 /// Checks the Application ID and waits for the host to start Microsoft's sign-in.
 fn microsoft_submit(mut s: Shell) {
-    if !microsoft_host() || !s.setup.offered || !s.setup.open || !s.setup.microsoft.active || !(s.setup.step is .Server) {
+    if !microsoft_host() || !setup_may_submit(s) || !s.setup.open || !s.setup.microsoft.active || !(s.setup.step is .Server) {
         return
     }
     if setup_address_problem(s.setup.address.value) != "" { return }
@@ -149,7 +159,9 @@ fn microsoft_take(mut s: Shell) -> Option<MicrosoftSignIn> needs { NativeKeychai
     }
     let typed = std.text.trim(s.setup.microsoft.app.value)
     let source = if typed != "" { typed.clone() } else { kc_bundled_ms_id() }
-    let tenant = if typed != "" { "" } else { kc_bundled_ms_tenant() }
+    let tenant = if typed == "" { kc_bundled_ms_tenant() }
+        else if typed == s.setup.microsoft.saved_app { s.setup.microsoft.saved_tenant.clone() }
+        else { "" }
     if source == "" {
         setup_unsubmit(mut s, "Paste your app registration’s Application (client) ID.")
         return .None

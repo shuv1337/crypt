@@ -9,6 +9,9 @@ pub struct SetupFound {
     host: str = ""
     port: u16 = 993
     user: str = ""
+    /// The Microsoft app registration this account last signed in with, and its tenant.
+    app: str = ""
+    tenant: str = ""
 }
 
 /// The lookup's command for the service: `{"DiscoverAccount":{"address":…}}`.
@@ -57,7 +60,8 @@ pub fn setup_found(data: std.json.Value, address: str, smtp: bool) -> Option<Set
         if (allow_starttls && sec != "Starttls") || (!allow_starttls && sec != "Implicit") { continue }
         let user = setup_wire_user(field(entry, "username"), address)
         if smtp && !sending_port(port.to_u16()) { continue }
-        return .Some(SetupFound { host, port: port.to_u16(), user, saved: wire_flag(data, "saved") })
+        return .Some(SetupFound { host, port: port.to_u16(), user, saved: wire_flag(data, "saved"),
+            app: wire_string(field(data, "app")), tenant: wire_string(field(data, "tenant")) })
     }
     .None
 }

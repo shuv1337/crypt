@@ -81,6 +81,9 @@ pub struct Setup {
     /// Microsoft's own sign-in for an Outlook or Microsoft 365 mailbox (microsoft_form.blood).
     microsoft: MicrosoftForm = MicrosoftForm {}
     offered: bool = false
+    /// A service on this same computer keeps the mailbox: an account whose sign-in ran out can
+    /// be signed in to again from here (bridge.blood `service_sign_in`), and nothing else.
+    attached: bool = false
     signed: Vec<str> = []
     bound_server: bool = false
     open: bool = false
@@ -115,17 +118,30 @@ pub fn on_setup_user(move change: ui.FieldChange) -> Act { Act.SetupEdit { field
 /// Whether adding an account is offered here. The host says so once, before the first frame:
 /// only for a mailbox it keeps itself (no demo, no service), where it can take a password in
 /// a secure field of its own (native.blood `secure_input`).
-pub fn setup_offer(mut s: Shell, offered: bool) { s.setup.offered = offered }
+pub fn setup_offer(mut s: Shell, offered: bool, attached: bool) {
+    s.setup.offered = offered
+    s.setup.attached = attached && !offered
+}
+
+/// Whether this window can sign in to `a`: to any account where adding one is offered, else
+/// only to one whose sign-in ran out.
+pub fn setup_way_in(s: Shell, a: Account) -> bool {
+    !s.draft.open && (s.setup.offered || (s.setup.attached && a.trouble == "SignIn"))
+}
+
+/// Whether the open form may be submitted here.
+fn setup_may_submit(s: Shell) -> bool { s.setup.offered || (s.setup.attached && s.setup.rejoin != "") }
 
 /// A new form: whatever sign-in the last one held is overwritten first.
 fn setup_reset(mut s: Shell) {
     s.setup.entry.secret.wipe()
     let offered = s.setup.offered
+    let attached = s.setup.attached
     let tickets = s.setup.tickets
     let signed = move s.setup.signed
     let google = google_kept(s.setup.google)
     let microsoft = microsoft_kept(s.setup.microsoft)
-    s.setup = Setup { offered, tickets, signed, google, microsoft }
+    s.setup = Setup { offered, attached, tickets, signed, google, microsoft }
 }
 
 /// The server's fields stand still while their sign-in is asked for or waits.
@@ -205,6 +221,13 @@ fn setup_here(mut s: Shell, account: str) {
 /// Reopening an existing mailbox must use its own saved TLS endpoint. This
 /// lookup stays on the worker, and its result belongs to this form alone.
 fn setup_rejoin(mut s: Shell, account: str) {
+    if s.setup.attached {
+        let way_in = false
+        for a in s.dir.accounts { if a.id == account && setup_way_in(s, a) { way_in = true } }
+        if !way_in || s.setup.open || s.signature.address != "" { return }
+        setup_reset(mut s)
+        s.setup.open = true
+    }
     if !s.setup.open { setup_open(mut s) }
     if !s.setup.open || !(s.setup.step is .Address) { return }
     let address = ""
@@ -372,6 +395,8 @@ pub fn setup_back(mut s: Shell) {
     match s.setup.step {
         .Address => setup_close(mut s)
         .Server => {
+            // No other address can be signed in to from an attached window.
+            if s.setup.attached { setup_close(mut s); return }
             if s.setup.rejoin != "" {
                 let address = s.setup.address.value.clone()
                 setup_reset(mut s)
@@ -417,7 +442,7 @@ pub fn setup_looked(mut s: Shell, address: str, found: Option<SetupFound>) {
     // Only an account saved on Microsoft's own server is offered Microsoft's sign-in again;
     // the worker checks the saved account once more before anything is opened.
     if f.saved && !s.setup.smtp && s.setup.rejoin != "" &&
-        microsoft_endpoint(f.host, f.port, f.user, s.setup.address.value) { microsoft_offer(mut s) }
+        microsoft_endpoint(f.host, f.port, f.user, s.setup.address.value) { microsoft_offer(mut s, f.app, f.tenant) }
 }
 
 /// The host's turn on the window's own thread, after a frame is shown: once the server has
@@ -485,8 +510,9 @@ pub fn setup_finish(mut s: Shell, ticket: u64, result: str) {
     if word(reply, "ok") == "Configured" {
         let reading = word(reply, "reading")
         let sending = word(reply, "sending")
-        if reading != "" && !s.setup.signed.contains(reading) { s.setup.signed.push(reading.clone()) }
-        if sending != "" && !s.out.online_send.contains(sending) { s.out.online_send.push(sending.clone()) }
+        // An attached window's service reads and sends with the sign-in, never the window.
+        if reading != "" && !s.setup.attached && !s.setup.signed.contains(reading) { s.setup.signed.push(reading.clone()) }
+        if sending != "" && !s.setup.attached && !s.out.online_send.contains(sending) { s.out.online_send.push(sending.clone()) }
         let google = wire_flag(reply, "google")
         let microsoft = wire_flag(reply, "microsoft")
         if sending == "" {
@@ -507,7 +533,7 @@ pub fn setup_finish(mut s: Shell, ticket: u64, result: str) {
                 s.say(microsoft_done_words(rejoined), .Quiet, "", .Nothing, 4000)
             } else if sending != "" {
                 s.say("Sending enabled", .Quiet, "", .Nothing, 4000)
-            } else if s.out.online_send.contains(reading) {
+            } else if s.setup.attached || s.out.online_send.contains(reading) {
                 s.say(if rejoined { "Signed in" } else { "Account added" }, .Quiet, "", .Nothing, 4000)
             } else {
                 s.say(if rejoined { "Signed in" } else { "Account added" }, .Quiet, "Set up sending",
@@ -540,6 +566,8 @@ pub fn setup_finish(mut s: Shell, ticket: u64, result: str) {
         "Active" => "This account is already connected for sending or filing."
         "Storage" => "Couldn’t update this mailbox. Check the available disk space."
         "SignInNeeded" => "Sign-in failed. Check the username and password."
+        "Unsaved" => "Couldn’t save this sign-in in your system keychain. Unlock it and try again."
+        "NotTaken" => "Signed in, but Crypt’s mail service couldn’t use it yet. Restart the service."
         _ => "Couldn’t sign in. Check the server, username and password."
     }
     setup_unsubmit(mut s, why)

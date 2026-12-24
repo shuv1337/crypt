@@ -1,0 +1,83 @@
+namespace crypt
+
+priv const ATT_APP: str = "152be8e6-0000-4000-8000-0123456789ab"
+priv const ATT_TENANT: str = "5913b048-0000-4000-8000-0123456789ab"
+
+priv fn att_shell(trouble: str) -> Shell {
+    let s = start()
+    setup_offer(mut s, false, true)
+    s.dir.loaded = true
+    s.dir.accounts.push(Account { id: "imap:a", name: "Work", address: "a@example.com", imap: true, trouble: trouble.clone() })
+    s.dir.accounts.push(Account { id: "imap:b", name: "Home", address: "b@example.com", imap: true })
+    s
+}
+
+test "a window on its own profile's service signs in again only where a sign-in ran out" {
+    let s = att_shell("SignIn")
+    assert setup_way_in(s, s.dir.accounts[0]) && !setup_way_in(s, s.dir.accounts[1])
+    setup_open(mut s)
+    assert !s.setup.open
+    setup_rejoin(mut s, "imap:b")
+    assert !s.setup.open
+    setup_rejoin(mut s, "imap:a")
+    assert s.setup.open && s.setup.rejoin == "imap:a" && s.setup.step is .Server && s.setup.attached
+    // Going back never reaches a form that adds an account.
+    setup_back(mut s)
+    assert !s.setup.open && s.setup.attached && !s.setup.offered
+
+    let busy = att_shell("SignIn")
+    busy.draft.open = true
+    setup_rejoin(mut busy, "imap:a")
+    assert !busy.setup.open
+
+    let remote = att_shell("SignIn")
+    setup_offer(mut remote, false, false)
+    setup_rejoin(mut remote, "imap:a")
+    assert !remote.setup.open && !setup_way_in(remote, remote.dir.accounts[0])
+}
+
+test "signing in again offers the app registration and tenant the account was saved with" {
+    provide { NativeKeychain } {
+        let s = att_shell("SignIn")
+        setup_rejoin(mut s, "imap:a")
+        let data = json_value("{\"saved\":true,\"app\":\"$ATT_APP\",\"tenant\":\"$ATT_TENANT\",\"discovery\":{\"address\":\"a@example.com\",\"imap\":[{\"host\":\"outlook.office365.com\",\"port\":993,\"security\":\"Implicit\",\"username\":{\"Literal\":\"a@example.com\"}}]}}")
+        setup_looked(mut s, "a@example.com", setup_found(data, "a@example.com", false))
+        assert s.setup.microsoft.active && s.setup.microsoft.app.value == ATT_APP
+        microsoft_submit(mut s)
+        assert s.setup.step is .Asking
+        let .Some(entry) = microsoft_take(mut s) else { assert false; return }
+        assert entry.account == "imap:a" && entry.app == ATT_APP && entry.tenant == ATT_TENANT
+
+        // Another registration typed over it isn't tied to that tenant.
+        setup_unsubmit(mut s, "")
+        s.setup.microsoft.app.set("99999999-0000-4000-8000-0123456789ab")
+        microsoft_submit(mut s)
+        let .Some(other) = microsoft_take(mut s) else { assert false; return }
+        assert other.tenant == ""
+
+        // The service reads and sends with the sign-in: this window keeps none of its own.
+        setup_finish(mut s, other.ticket, "{\"ok\":\"Configured\",\"microsoft\":true,\"reading\":\"imap:a\",\"sending\":\"imap:a\"}")
+        assert !s.setup.open && s.setup.signed.len() == 0 && s.out.online_send.len() == 0
+        assert s.notice.text == "Signed in with Microsoft"
+    }
+}
+
+test "setup_recall names the app registration an account was saved with" {
+    provide { std.sys.Host, sqlite.SqliteSys, NativeKeychain } {
+        let db = sqlite.Db.open(":memory:", .Memory)?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        kc_meta_init(mut db)?
+        let account = login_account("imap", provider.MS_IMAP_HOST, provider.MS_IMAP_PORT, "a@example.com", "a@example.com")
+        let login = SignIn { kind: "imap", account: account.clone(), address: "a@example.com", host: provider.MS_IMAP_HOST.clone(),
+            port: provider.MS_IMAP_PORT, username: "a@example.com", secret: "x", folder: "INBOX", smtp_host: "", smtp_port: 465, smtp_username: "", smtp_secret: "", smtp_oauth: false, send: false, write: true, oauth: true }
+        register_login(mut db, login, true)?
+        assert !setup_recall(mut db, account, false).contains("\"app\"")
+        let item = StoredSecret { kind: "microsoft", account: account.clone(), host: provider.MS_IMAP_HOST.clone(), port: provider.MS_IMAP_PORT,
+            user: "a@example.com", client_id: ATT_APP.clone() }
+        kc_meta_put(mut db, item, "a@example.com", ATT_TENANT, 1)?
+        let said = field(field(json_value(setup_recall(mut db, account, false)), "ok"), "DiscoveredAccount")
+        let .Some(found) = setup_found(said, "a@example.com", false) else { assert false; return }
+        assert found.saved && found.app == ATT_APP && found.tenant == ATT_TENANT
+    }
+}

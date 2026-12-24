@@ -20,7 +20,7 @@ fn google_mode(mut s: Shell) {
 }
 
 fn google_submit(mut s: Shell) {
-    if !secure_input() || !s.setup.offered || !s.setup.open || !s.setup.google.active || !(s.setup.step is .Server) { return }
+    if !secure_input() || !setup_may_submit(s) || !s.setup.open || !s.setup.google.active || !(s.setup.step is .Server) { return }
     if setup_address_problem(s.setup.address.value) != "" { return }
     s.setup.problem = ""
     s.setup.step = .Asking

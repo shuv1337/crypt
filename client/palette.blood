@@ -376,6 +376,9 @@ fn account_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits:
                 }
                 pal_offer(mut table, mut hits, query, "Sign in again", a.address, "", if a.google { "reconnect google permissions access $label" } else { "reconnect imap $label" },
                     .SetupRejoin { account: a.id.clone() })
+            } else if setup_way_in(s, a) {
+                pal_offer(mut table, mut hits, query, "Sign in again", a.address, "", "reconnect $label",
+                    .SetupRejoin { account: a.id.clone() })
             }
             if a.imap_folders.len() > 0 {
                 if folder_bound(s, a.id) && !s.draft.open {

@@ -403,7 +403,7 @@ pub fn ctl_mcp(profile: str, cfg: McpConfig) -> u8
         for _i in 0..CTL_OPEN_TRIES {
             let turn: Result<McpEnd, str> = if svc_discover(profile) is .Some(reg) {
                 match svc_ws_endpoint(reg.url) {
-                    .Some(endpoint) => ctl_mcp_turn(.Service { endpoint, grant: reg.secret }, cfg.read_only, cfg, mut w, .None)
+                    .Some(endpoint) => ctl_mcp_turn(.Service { endpoint, grant: reg.secret, store: "" }, cfg.read_only, cfg, mut w, .None)
                     .None => .Err("Offline")
                 }
             } else if w.lines.len() == 0 {
@@ -445,7 +445,7 @@ priv fn ctl_exec(profile: str, demo: bool, read_only: bool, must_exist: bool, mo
     if !demo {
         if svc_discover(profile) is .Some(reg) {
             if svc_ws_endpoint(reg.url) is .Some(ep) {
-                return ctl_run_session(.Service { endpoint: ep, grant: reg.secret }, read_only, move task)
+                return ctl_run_session(.Service { endpoint: ep, grant: reg.secret, store: "" }, read_only, move task)
             }
         }
     }
