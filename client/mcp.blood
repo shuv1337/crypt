@@ -6,9 +6,24 @@ priv const MCP_OUT_MAX: u64 = 8 * 1024 * 1024
 priv const MCP_DEPTH: u64 = 32
 priv const MCP_ID_MAX: u64 = 128
 
-priv const MCP_LATEST: str = "2025-11-25"
-priv const MCP_JUNE: str = "2025-06-18"
-priv const MCP_MARCH: str = "2025-03-26"
+/// The revision without `initialize`: every request names it in its `_meta`.
+priv const MCP_2026_07: str = "2026-07-28"
+priv const MCP_2025_11: str = "2025-11-25"
+priv const MCP_2025_06: str = "2025-06-18"
+priv const MCP_2025_03: str = "2025-03-26"
+priv const MCP_PROTOCOL_VERSION: str = "io.modelcontextprotocol/protocolVersion"
+priv const MCP_CATALOG_TTL_MS: u64 = 300_000
+
+@derive(Eq, Copy)
+priv enum McpProto { Legacy, V2026 }
+
+priv enum McpReply {
+    Done { result: str }
+    ToolDone { json: str }
+    Refusal { sentence: str }
+    Lines { lines: Vec<str> }
+    Err { code: i64, message: str }
+}
 
 /// Tools become available when the client acknowledges the initialize answer.
 @derive(Eq, Copy)
@@ -21,23 +36,50 @@ priv enum McpStage {
 /// Writes one complete answer. A failed write ends the connection.
 priv fn mcp_write(line: str) -> bool needs { std.sys.Stdio } {
     if line.len() > MCP_OUT_MAX { return false }
-    let b = std.text.to_bytes("${line}\n")
+    let b = std.bytes.of_str("${line}\n")
     try {
         std.sys.Stdio.write_out(b.view_of())?
         true
     } catch { std.sys.IoError { .. } => false }
 }
 
+priv fn mcp_write_all(lines: Vec<str>) -> bool needs { std.sys.Stdio } {
+    for line in lines { if !mcp_write(line) { return false } }
+    true
+}
+
+/// Writes SEP-2549 cache hints for a private result.
+pub fn mcp_cache_fields(mut out: post.Out, ttl_ms: u64) {
+    out.field_uint("ttlMs", ttl_ms)
+    out.field_text("cacheScope", "private")
+}
+
 /// Both the id and the result are already JSON. The whole line counts against the limit.
-priv fn mcp_result(id: str, result: str) -> str {
-    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":${result}}"
+/// A 2026-07-28 client is told that the result is complete.
+priv fn mcp_result(proto: McpProto, id_json: str, result: str) -> str {
+    let out = post.Out.new()
+    out.obj()
+    out.field_text("jsonrpc", "2.0")
+    out.field_raw("id", id_json)
+    out.key("result")
+    if proto == McpProto.V2026 && result.len() >= 2 && result.starts_with("{") && result.ends_with("}") {
+        out.obj()
+        out.field_text("resultType", "complete")
+        let inner = result[1..result.len() - 1]
+        if inner.trim().len() > 0 { out.raw(inner) }
+        out.end_obj()
+    } else {
+        out.raw(result)
+    }
+    out.end_obj()
+    out.finish()
 }
 
 /// Only the id goes back from the request. A version error lists the revisions we speak.
 priv fn mcp_error(id: str, code: i64, message: str) -> bool needs { std.sys.Stdio } {
     let data = ""
     if code == -32022 {
-        data = ",\"data\":{\"supported\":[\"${MCP_LATEST}\",\"${MCP_JUNE}\",\"${MCP_MARCH}\"]}"
+        data = ",\"data\":{\"supported\":[\"${MCP_2026_07}\",\"${MCP_2025_11}\",\"${MCP_2025_06}\",\"${MCP_2025_03}\"]}"
     }
     mcp_write("{\"jsonrpc\":\"2.0\",\"id\":${id},\"error\":{\"code\":${code},\"message\":${std.json.encode(message)}${data}}}")
 }
@@ -71,7 +113,10 @@ priv fn mcp_only(v: std.json.Value, names: Vec<str>) -> bool {
 /// their spelling, even when too large for a signed machine integer.
 priv fn mcp_id(request: std.json.Value) -> str {
     if !mcp_has(request, "id") { return "null" }
-    let id = field(request, "id")
+    mcp_id_json(field(request, "id"))
+}
+
+priv fn mcp_id_json(id: std.json.Value) -> str {
     if id is .Str { value } {
         if value.len() > MCP_ID_MAX { return "" }
         return std.json.encode(value)
@@ -93,51 +138,212 @@ priv fn mcp_initialize(params: std.json.Value, read_only: bool) -> Option<str> {
     let client = field(params, "clientInfo")
     if !(client is .Object { .. }) || !(field(client, "name") is .Str { .. })
         || !(field(client, "version") is .Str { .. }) { return .None }
-    let version = MCP_LATEST.clone()
-    if requested == MCP_JUNE { version = MCP_JUNE.clone() }
-    if requested == MCP_MARCH { version = MCP_MARCH.clone() }
-    let instructions = std.json.encode(if read_only { MCP_INSTRUCTIONS } else { MCP_FULL_INSTRUCTIONS })
-    .Some("{\"protocolVersion\":\"${version}\",\"capabilities\":{\"tools\":{\"listChanged\":false},\"resources\":{\"subscribe\":true,\"listChanged\":false}},\"serverInfo\":{\"name\":\"inbox\",\"title\":\"Crypt\",\"version\":\"${depot.VERSION}\"},\"instructions\":${instructions}}")
+    let version = MCP_2025_11.clone()
+    if requested == MCP_2025_06 { version = MCP_2025_06.clone() }
+    if requested == MCP_2025_03 { version = MCP_2025_03.clone() }
+    let out = post.Out.new()
+    out.obj()
+    out.field_text("protocolVersion", version)
+    out.key("capabilities")
+    out.obj()
+    out.key("tools"); out.obj(); out.field_bool("listChanged", false); out.end_obj()
+    out.key("resources"); out.obj(); out.field_bool("subscribe", true); out.field_bool("listChanged", false); out.end_obj()
+    out.end_obj()
+    mcp_write_server_info(mut out, "serverInfo")
+    out.field_text("instructions", mcp_instructions(read_only))
+    out.end_obj()
+    .Some(out.finish())
+}
+
+priv fn mcp_instructions(read_only: bool) -> str {
+    if read_only { MCP_INSTRUCTIONS } else { MCP_FULL_INSTRUCTIONS }
+}
+
+priv fn mcp_write_server_info(mut out: post.Out, key: str) {
+    out.key(key)
+    out.obj()
+    out.field_text("name", "inbox")
+    out.field_text("title", "Crypt")
+    out.field_text("version", depot.VERSION)
+    out.end_obj()
+}
+
+/// JSON result of `server/discover`. Events are offered only where a stream can be kept alive between reads.
+priv fn mcp_discover(read_only: bool, events: bool) -> str {
+    let out = post.Out.new()
+    out.obj()
+    out.key("supportedVersions"); out.list(); out.text(MCP_2026_07); out.end_list()
+    out.key("capabilities")
+    out.obj()
+    out.key("tools"); out.obj(); out.end_obj()
+    out.key("resources"); out.obj(); out.end_obj()
+    if events {
+        out.key("extensions")
+        out.obj()
+        out.key(MCP_EVENTS_EXTENSION)
+        out.obj()
+        out.field_bool("listChanged", false)
+        out.end_obj()
+        out.end_obj()
+    }
+    out.end_obj()
+    out.field_text("instructions", mcp_instructions(read_only))
+    mcp_cache_fields(mut out, 0)
+    out.key("_meta")
+    out.obj()
+    mcp_write_server_info(mut out, "io.modelcontextprotocol/serverInfo")
+    out.end_obj()
+    out.end_obj()
+    out.finish()
+}
+
+priv fn mcp_resource_templates_list() -> str {
+    let out = post.Out.new()
+    out.obj()
+    out.key("resourceTemplates"); out.list(); out.end_list()
+    mcp_cache_fields(mut out, MCP_CATALOG_TTL_MS)
+    out.end_obj()
+    out.finish()
+}
+
+priv fn mcp_tool_ok(json: str) -> str {
+    let out = post.Out.new()
+    out.obj()
+    out.key("content"); out.list(); out.obj()
+    out.field_text("type", "text")
+    out.field_text("text", json)
+    out.end_obj(); out.end_list()
+    out.field_raw("structuredContent", json)
+    out.field_bool("isError", false)
+    out.end_obj()
+    out.finish()
 }
 
 /// A tool that ran but could not give an answer tells the model why in its result.
-priv fn mcp_refusal(id: str, sentence: str) -> bool needs { std.sys.Stdio } {
-    mcp_write(mcp_result(id, "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(sentence)}}],\"isError\":true}"))
+priv fn mcp_refusal_json(sentence: str) -> str {
+    let out = post.Out.new()
+    out.obj()
+    out.key("content"); out.list(); out.obj()
+    out.field_text("type", "text")
+    out.field_text("text", sentence)
+    out.end_obj(); out.end_list()
+    out.field_bool("isError", true)
+    out.end_obj()
+    out.finish()
+}
+
+priv fn mcp_send(proto: McpProto, id_json: str, move reply: McpReply) -> bool needs { std.sys.Stdio } {
+    match move reply {
+        .Done { result } => mcp_write(mcp_result(proto, id_json, result))
+        .ToolDone { json } => {
+            if json.len() <= MCP_OUT_MAX / 2 {
+                let line = mcp_result(proto, id_json, mcp_tool_ok(json))
+                if line.len() <= MCP_OUT_MAX { return mcp_write(line) }
+            }
+            mcp_write(mcp_result(proto, id_json, mcp_refusal_json("That result is too large. Ask for fewer or shorter items.")))
+        }
+        .Refusal { sentence } => mcp_write(mcp_result(proto, id_json, mcp_refusal_json(sentence)))
+        .Lines { lines } => mcp_write_all(lines)
+        .Err { code, message } => mcp_error(id_json, code, message)
+    }
 }
 
 /// Checks the call before handing its arguments to the tool. A successful answer is
 /// given twice, as text and as the object itself, only if both fit on one line.
-priv fn mcp_invoke(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, cfg: McpConfig, id: str, params: std.json.Value) -> bool
-    needs { NativeKeychain, std.sys.Stdio, std.sys.Fs, std.sys.Time, std.sys.Zone, std.sys.Env, std.sys.Random } {
-    let .Str { value: name } = field(params, "name") else { return mcp_error(id, -32602, "Missing tool name") }
-    if !mcp_only(params, ["name", "arguments", "_meta"]) { return mcp_error(id, -32602, "Invalid params") }
+priv fn mcp_invoke(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, cfg: McpConfig, params: std.json.Value, mut lost: bool) -> McpReply
+    needs { NativeKeychain, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random } {
+    let .Str { value: name } = field(params, "name") else { return .Err { code: -32602, message: "Missing tool name" } }
+    if !mcp_only(params, ["name", "arguments", "_meta"]) { return .Err { code: -32602, message: "Invalid params" } }
     let arguments = if mcp_has(params, "arguments") { field(params, "arguments") } else { json_value("{}") }
-    if !(arguments is .Object { .. }) { return mcp_error(id, -32602, "Arguments must be an object") }
-    let call = mcp_catalog_call(tx, rx, cfg, name, arguments)
-    match move call {
-        .Done { json } => {
-            if json.len() <= MCP_OUT_MAX / 2 {
-                let result = "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(json)}}],\"structuredContent\":${json},\"isError\":false}"
-                let line = mcp_result(id, result)
-                if line.len() <= MCP_OUT_MAX { return mcp_write(line) }
-            }
-            mcp_refusal(id, "That result is too large. Ask for fewer or shorter items.")
-        }
-        .Refused { sentence } => mcp_refusal(id, sentence)
-        .Invalid { sentence } => mcp_error(id, -32602, sentence)
-        .Unknown => mcp_error(id, -32602, "Unknown tool")
+    if !(arguments is .Object { .. }) { return .Err { code: -32602, message: "Arguments must be an object" } }
+    match mcp_catalog_call(tx, rx, cfg, name, arguments) {
+        .Done { json } => .ToolDone { json }
+        .Refused { sentence } => .Refusal { sentence }
+        .Invalid { sentence } => .Err { code: -32602, message: sentence }
+        .Unknown => .Err { code: -32602, message: "Unknown tool" }
         .Stopped => {
-            let _ = mcp_error(id, -31002, "Crypt stopped before answering.")
-            false
+            lost = true
+            .Err { code: -31002, message: "Crypt stopped before answering." }
         }
+    }
+}
+
+priv fn mcp_dispatch(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, cfg: McpConfig,
+    proto: McpProto, can_wait: bool, id_json: str, method: str, params: std.json.Value, mut w: McpWire, mut lost: bool) -> McpReply
+    needs { NativeKeychain, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random } {
+    match method {
+        "server/discover" => {
+            if !cfg.read_only { agent_touch(cfg.profile_dir, cfg.client_id, wall_ms()) }
+            return .Done { result: mcp_discover(cfg.read_only, can_wait) }
+        }
+        "initialize" => {
+            if w.stage != McpStage.Fresh { return .Err { code: -32600, message: "Already initialized" } }
+            let .Some(result) = mcp_initialize(params, cfg.read_only) else { return .Err { code: -32602, message: "Invalid params" } }
+            if !cfg.read_only { agent_touch(cfg.profile_dir, cfg.client_id, wall_ms()) }
+            w.stage = McpStage.Initialized
+            return .Done { result }
+        }
+        "ping" => return .Done { result: "{}" }
+        _ => ()
+    }
+    if proto == McpProto.Legacy && w.stage != McpStage.Ready {
+        return .Err { code: -32600, message: "Not initialized" }
+    }
+    match method {
+        "resources/list" => {
+            if mcp_has(params, "cursor") { return .Err { code: -32602, message: "Invalid params" } }
+            .Done { result: mcp_resources_list() }
+        }
+        "resources/templates/list" => {
+            if mcp_has(params, "cursor") { return .Err { code: -32602, message: "Invalid params" } }
+            .Done { result: mcp_resource_templates_list() }
+        }
+        "resources/read" => {
+            let policy = agent_get(cfg.profile_dir, cfg.client_id)
+            match mcp_resources_read(tx, rx, policy, params) {
+                .Ok(result) => .Done { result }
+                .Err((code, message)) => { if code == -31002 { lost = true }; .Err { code, message } }
+            }
+        }
+        "events/list" if proto == McpProto.V2026 => {
+            if mcp_has(params, "cursor") { return .Err { code: -32602, message: "Invalid params" } }
+            .Done { result: mcp_event_types() }
+        }
+        "events/stream" if proto == McpProto.V2026 => {
+            if !can_wait { return .Err { code: -32026, message: "Crypt can't send events here." } }
+            // The request stays open. Only a refusal answers it.
+            let policy = agent_get(cfg.profile_dir, cfg.client_id)
+            match mcp_stream_open(tx, rx, policy, mut w.streams, id_json, params, wall_ms()) {
+                .Ok(lines) => .Lines { lines }
+                .Err((code, message)) => { if code == -31002 { lost = true }; .Err { code, message } }
+            }
+        }
+        "resources/subscribe" | "resources/unsubscribe" if proto == McpProto.Legacy => {
+            match mcp_resources_subscribe(tx, rx, mut w.sub, params, method == "resources/subscribe") {
+                .Ok(result) => .Done { result }
+                .Err((code, message)) => { if code == -31002 { lost = true }; .Err { code, message } }
+            }
+        }
+        "tools/list" => {
+            if mcp_has(params, "cursor") { return .Err { code: -32602, message: "Invalid params" } }
+            let out = post.Out.new()
+            out.obj()
+            out.field_raw("tools", mcp_catalog_list(cfg))
+            mcp_cache_fields(mut out, MCP_CATALOG_TTL_MS)
+            out.end_obj()
+            .Done { result: out.finish() }
+        }
+        "tools/call" => mcp_invoke(tx, rx, cfg, params, mut lost)
+        _ => .Err { code: -32601, message: "Method not found" }
     }
 }
 
 /// Handles one line before reading the next. Only a sound envelope without an id
 /// is a notification; its parameters can never prompt an answer.
-priv fn mcp_line(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, cfg: McpConfig, mut sub: McpEventsSub, mut stage: McpStage, raw: [u8], oversized: bool) -> bool
-    needs { NativeKeychain, std.sys.Stdio, std.sys.Fs, std.sys.Time, std.sys.Zone, std.sys.Env, std.sys.Random } {
-    if oversized { return mcp_error("null", -32600, "Invalid request") }
+priv fn mcp_line(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, cfg: McpConfig, can_wait: bool, mut w: McpWire, mut lost: bool, line: McpLine) -> bool
+    needs { NativeKeychain, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random } {
+    if line.over { return mcp_error("null", -32600, "Invalid request") }
+    let raw = line.text.view_of()
     let end = raw.len
     if end > 0 && raw[end - 1] == 13 { end = end - 1 }
     let start: u64 = 0
@@ -159,133 +365,289 @@ priv fn mcp_line(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, cfg: 
     let supplied = mcp_has(request, "params")
     let params = field(request, "params")
     if id == "null" {
-        if method == "notifications/initialized" && stage == McpStage.Initialized
+        if method == "notifications/initialized" && w.stage == McpStage.Initialized
             && (!supplied || (params is .Object { .. })) {
-            stage = McpStage.Ready
+            w.stage = McpStage.Ready
+        }
+        if method == "notifications/cancelled" {
+            let rid = mcp_id_json(field(params, "requestId"))
+            if rid.len() > 0 { mcp_stream_cancel(mut w.streams, rid) }
         }
         return true
     }
 
     if supplied && !mcp_unique(params, 16) { return mcp_error(id, -32602, "Invalid params") }
+    let version = ""
     if mcp_has(params, "_meta") {
         let meta = field(params, "_meta")
         if !mcp_unique(meta, 16) { return mcp_error(id, -32602, "Invalid params") }
-        if mcp_has(meta, "io.modelcontextprotocol/protocolVersion") {
-            let version = ""
-            let v = field(meta, "io.modelcontextprotocol/protocolVersion")
+        if mcp_has(meta, MCP_PROTOCOL_VERSION) {
+            let v = field(meta, MCP_PROTOCOL_VERSION)
             if v is .Str { value } { version = value.clone() }
-            if version != MCP_LATEST && version != MCP_JUNE && version != MCP_MARCH {
+            if version != MCP_2026_07 && version != MCP_2025_11 && version != MCP_2025_06 && version != MCP_2025_03 {
                 return mcp_error(id, -32022, "Unsupported protocol version")
             }
         }
     }
-    if method == "initialize" {
-        if stage != McpStage.Fresh { return mcp_error(id, -32600, "Already initialized") }
-        let .Some(result) = mcp_initialize(params, cfg.read_only) else { return mcp_error(id, -32602, "Invalid params") }
-        if !cfg.read_only && cfg.profile_dir.len() > 0 { agent_touch(cfg.profile_dir, cfg.client_id, wall_ms()) }
-        if !mcp_write(mcp_result(id, result)) { return false }
-        stage = McpStage.Initialized
-        return true
-    }
-    if method == "ping" { return mcp_write(mcp_result(id, "{}")) }
-    if stage != McpStage.Ready { return mcp_error(id, -32600, "Not initialized") }
-    if method == "resources/list" {
-        if mcp_has(params, "cursor") { return mcp_error(id, -32602, "Invalid params") }
-        return mcp_write(mcp_result(id, mcp_resources_list()))
-    }
-    if method == "resources/templates/list" {
-        return mcp_write(mcp_result(id, "{\"resourceTemplates\":[]}"))
-    }
-    if method == "resources/read" {
-        let policy = agent_get(cfg.profile_dir, cfg.client_id)
-        return match mcp_resources_read(tx, rx, policy, params) {
-            .Ok(res) => mcp_write(mcp_result(id, res))
-            .Err((code, msg)) => mcp_error(id, code, msg)
-        }
-    }
-    if method == "resources/subscribe" || method == "resources/unsubscribe" {
-        return match mcp_resources_subscribe(tx, rx, mut sub, params, method == "resources/subscribe") {
-            .Ok(res) => mcp_write(mcp_result(id, res))
-            .Err((code, msg)) => mcp_error(id, code, msg)
-        }
-    }
-    if method == "tools/list" {
-        if mcp_has(params, "cursor") { return mcp_error(id, -32602, "Invalid params") }
-        let result = "{\"tools\":${mcp_catalog_list(cfg)},\"ttlMs\":300000,\"cacheScope\":\"private\"}"
-        return mcp_write(mcp_result(id, result))
-    }
-    if method == "tools/call" { return mcp_invoke(tx, rx, cfg, id, params) }
-    mcp_error(id, -32601, "Method not found")
+    let proto = if version == MCP_2026_07 || method == "server/discover" { McpProto.V2026 } else { McpProto.Legacy }
+    let reply = mcp_dispatch(tx, rx, cfg, proto, can_wait, id, method, params, mut w, mut lost)
+    mcp_send(proto, id, move reply)
 }
 
-priv fn mcp_flush_events(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, cfg: McpConfig, mut sub: McpEventsSub) -> bool
-    needs { std.sys.Stdio, std.sys.Fs } {
-    if !sub.active { return true }
+priv fn mcp_flush_events(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, cfg: McpConfig, mut w: McpWire, mut lost: bool) -> bool
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    if !mcp_follows(w) { return true }
     let policy = agent_get(cfg.profile_dir, cfg.client_id)
-    if mcp_events_poll(tx, rx, policy, mut sub) is .Some(note) {
-        return mcp_write(note)
+    match mcp_events_poll(tx, rx, policy, mut w.sub) {
+        .Ok(.Some(note)) => if !mcp_write(note) { return false }
+        .Ok(.None) => ()
+        .Err(.Stopped) => { lost = true; return true }
+        .Err(_) => ()
     }
+    if w.streams.len() == 0 { return true }
+    let lines = mcp_streams_poll(tx, rx, policy, mut w.streams, wall_ms(), mut lost)
+    if lines.len() > 0 && !mcp_write_all(lines) { return false }
     true
 }
 
-/// Reads up to one line at a time, discarding an oversized line through its newline.
-/// Polls subscribed `inbox://events` between reads (and on a 500 ms timeout when stdin is
-/// pollable). Returns 0 at end of input and 1 if a read, write or worker failed.
-pub fn mcp_serve_with(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, cfg: McpConfig) -> u8
-    needs { NativeKeychain, std.sys.Stdio, std.sys.Fs, std.sys.Time, std.sys.Zone, std.sys.Poll, std.sys.Env, std.sys.Random } {
-    let stage = McpStage.Fresh
-    let sub = McpEventsSub {}
+/// Keeps the client's event streams alive while no mailbox is open. False once the client can't be written to.
+pub fn mcp_beat(mut w: McpWire) -> bool needs { std.sys.Stdio, std.sys.Clock } {
+    if w.streams.len() == 0 { return true }
+    mcp_write_all(mcp_streams_beat(mut w.streams, wall_ms()))
+}
+
+/// Whether the client waits to hear of mail.
+priv fn mcp_follows(w: McpWire) -> bool { w.sub.active || w.streams.len() > 0 }
+
+/// One client's connection, apart from the mailbox behind it: Crypt can open, close or be updated in the meantime.
+pub struct McpWire {
+    stage: McpStage = McpStage.Fresh
+    sub: McpEventsSub = McpEventsSub {}
+    streams: Vec<McpStream> = []
+    can_wait: Option<bool> = .None
+    /// Whole lines that wait for an answer, and the start of the next one.
+    lines: Vec<McpLine> = []
+    part: Vec<u8> = []
+    over: bool = false
+    ended: bool = false
+}
+
+priv struct McpLine { text: Vec<u8>, over: bool }
+
+@derive(Eq, Copy)
+pub enum McpEnd {
+    /// The client is gone.
+    Closed
+    /// Reading from or writing to the client failed.
+    Broken
+    /// Nothing was asked for as long as the mailbox was lent.
+    Idle
+    /// The mailbox's owner is gone. What waits in `lines` has not been sent to it.
+    Lost
+}
+
+@derive(Eq, Copy)
+priv enum McpHeard { Bytes, Nothing, Unpollable, Ended, Broken }
+
+/// Whether stdin can be polled. Caches only a positive probe so a transient poll error never latches off.
+priv fn mcp_can_wait(mut w: McpWire) -> bool needs { std.sys.Poll, std.sys.Stdio, std.sys.Fs } {
+    if w.can_wait is .Some(true) { return true }
+    if mcp_wait(0) is .Some(_) {
+        w.can_wait = .Some(true)
+        return true
+    }
+    false
+}
+
+/// Whether stdin has something to read within `wait_ms`; `.None` where that can't be waited for.
+priv fn mcp_wait(wait_ms: u64) -> Option<bool> needs { std.sys.Poll, std.sys.Stdio, std.sys.Fs } {
+    if std.sys.Stdio.stdin_stat() is .Some(st) && st.kind is .File { return .Some(true) }
+    try {
+        let poller = std.sys.Poll.open()?
+        let ready: Vec<std.sys.PollEvent> = []
+        let n: Option<bool> = try {
+            std.sys.Poll.register(mut poller, 0i32, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+            .Some(std.sys.Poll.wait(mut poller, mut ready, .Some(wait_ms * 1_000_000))? != 0)
+        } catch { std.sys.IoError { .. } => .None }
+        let _ = try std.sys.Poll.close(mut poller)
+        n
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+/// Reads what the client sent, discarding an oversized line through its newline. Without `wait_ms` it waits for as
+/// long as it takes.
+priv fn mcp_hear(mut w: McpWire, wait_ms: Option<u64>) -> McpHeard needs { std.sys.Poll, std.sys.Stdio, std.sys.Fs } {
+    if wait_ms is .Some(ms) {
+        match mcp_wait(ms) {
+            .Some(true) => ()
+            .Some(false) => return McpHeard.Nothing
+            .None => return McpHeard.Unpollable
+        }
+    }
     let scratch = std.bytes.Bytes.new()
-    let line = std.bytes.Bytes.new()
-    let oversized = false
-    let stdin_regular = match std.sys.Stdio.stdin_stat() {
-        .Some(st) => st.kind is .File
-        .None => false
+    let n = try { std.sys.Stdio.read_in(mut scratch)? } catch { std.sys.IoError { .. } => return McpHeard.Broken }
+    if n == 0 {
+        w.ended = true
+        if w.over || w.part.len() > 0 {
+            w.lines.push(McpLine { text: std.mem.replace(mut w.part, []), over: w.over })
+            w.over = false
+        }
+        return McpHeard.Ended
     }
+    let bytes = scratch.view_of()
+    for i in 0..bytes.len {
+        if bytes[i] == 10 {
+            w.lines.push(McpLine { text: std.mem.replace(mut w.part, []), over: w.over })
+            w.over = false
+        } else if !w.over {
+            if w.part.len() >= MCP_LINE_MAX { w.over = true; w.part.clear() }
+            else { w.part.push(bytes[i]) }
+        }
+    }
+    McpHeard.Bytes
+}
+
+/// Whether the mail worker has stopped. It says so before anything is sent to it.
+priv fn mcp_gone(rx: std.sync.Channel<MailEvent>) -> bool {
     loop {
-        if !mcp_flush_events(tx, rx, cfg, mut sub) { return 1 }
-        if sub.active && !stdin_regular {
-            // Wait up to 500 ms for stdin so resource update notifications arrive while idle.
-            let waited = try {
-                let poller = std.sys.Poll.open()?
-                let ready: Vec<std.sys.PollEvent> = []
-                let n_ev = try {
-                    std.sys.Poll.register(mut poller, 0i32, std.sys.Token { raw: 0 }, std.sys.interest(std.sys.READABLE))?
-                    std.sys.Poll.wait(mut poller, mut ready, .Some(500_000_000u64))?
-                } catch {
-                    std.sys.IoError { .. } => 1u64
-                }
-                let _ = try std.sys.Poll.close(mut poller)
-                n_ev
-            } catch { std.sys.IoError { .. } => 1u64 }
-            if waited == 0 { continue }
+        match rx.try_recv() {
+            .Ok(.Stopped { .. }) => return true
+            .Ok(_) => continue
+            .Err(.Closed) => return true
+            .Err(.Empty) => return false
         }
-        scratch.clear()
-        let n = try { std.sys.Stdio.read_in(mut scratch)? } catch { std.sys.IoError { .. } => return 1 }
-        if n == 0 { break }
-        let bytes = scratch.view_of()
-        let start_at: u64 = 0
-        for i in 0..bytes.len {
-            if bytes[i] != 10 { continue }
-            if line.len() + i - start_at > MCP_LINE_MAX { oversized = true }
-            if !oversized { line.push_bytes(bytes[start_at..i]) }
-            if !mcp_line(tx, rx, cfg, mut sub, mut stage, line.view_of(), oversized) { return 1 }
-            if !mcp_flush_events(tx, rx, cfg, mut sub) { return 1 }
-            line.clear()
-            oversized = false
-            start_at = i + 1
-        }
-        if line.len() + bytes.len - start_at > MCP_LINE_MAX {
-            line.clear()
-            oversized = true
-        }
-        if !oversized { line.push_bytes(bytes[start_at..bytes.len]) }
     }
-    if (oversized || line.len() > 0) && !mcp_line(tx, rx, cfg, mut sub, mut stage, line.view_of(), oversized) { return 1 }
-    0
+}
+
+/// Whether a JSON-RPC request's `method` field requires an open mailbox (handles JSON escapes).
+/// Scans top-level JSON fields with `std.json.Cursor` (no full DOM allocation) to check
+/// whether `method` requires an open mailbox. Rejects duplicate `method` keys and non-objects.
+fn mcp_method_asks_mail(text: str) -> bool {
+    let scan = std.json.Cursor.new(text)
+    let matched = false
+    let seen = false
+    loop {
+        let f = match (try { scan.next_field()? } catch { std.json.Bad { .. } => return false }) {
+            .Some(field_item) => field_item
+            .None => break
+        }
+        if f.key_eq("method") {
+            if seen { return false }
+            seen = true
+            let m = try { f.value.as_str()? } catch { std.json.Bad { .. } => return false }
+            matched = m == "tools/call" || m.starts_with("resources/") || m.starts_with("events/stream")
+        }
+    }
+    seen && matched && scan.at_end()
+}
+
+/// Whether a line asks for mail. Everything else is answered without opening a mailbox.
+priv fn mcp_asks_mail(line: McpLine) -> bool {
+    if line.over { return false }
+    mcp_method_asks_mail(std.text.from_utf8_slice(line.text.view_of()) ?? "")
+}
+
+/// Answers a client from an open mailbox: until the client leaves, the mailbox's owner does, or nothing was asked for
+/// `lend_ms`. Polls subscribed `inbox://events` and open event streams between reads, and every 500 ms where stdin can be waited for.
+pub fn mcp_serve_wire(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, cfg: McpConfig, mut w: McpWire, lend_ms: Option<u64>) -> McpEnd
+    needs { NativeKeychain, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Env, std.sys.Random } {
+    let idle: u64 = 0
+    loop {
+        while w.lines.len() > 0 {
+            if mcp_gone(rx) { return McpEnd.Lost }
+            let line = w.lines.remove(0) ?? McpLine { text: [], over: false }
+            let lost = false
+            let can_wait = mcp_can_wait(mut w)
+            if !mcp_line(tx, rx, cfg, can_wait, mut w, mut lost, line) { return McpEnd.Broken }
+            if lost { return McpEnd.Lost }
+            idle = 0
+        }
+        if w.ended { return McpEnd.Closed }
+        if mcp_follows(w) {
+            if mcp_gone(rx) { return McpEnd.Lost }
+            let flost = false
+            if !mcp_flush_events(tx, rx, cfg, mut w, mut flost) { return McpEnd.Broken }
+            if flost { return McpEnd.Lost }
+        }
+        let step: Option<u64> = if mcp_follows(w) || lend_ms is .Some(_) { .Some(500) } else { .None }
+        match mcp_hear(mut w, step) {
+            .Broken => return McpEnd.Broken
+            .Unpollable => {
+                w.can_wait = .None
+                // Where stdin can't be waited for, a mailbox that was lent goes back at once.
+                if lend_ms is .Some(_) { return McpEnd.Idle }
+                if mcp_hear(mut w, .None) == McpHeard.Broken { return McpEnd.Broken }
+            }
+            .Nothing => {
+                idle += 500
+                if lend_ms is .Some(ms) && idle >= ms { return McpEnd.Idle }
+            }
+            _ => ()
+        }
+    }
+}
+
+/// Listens to a client while no mailbox is open, answering what needs none. True once something asks for mail, or
+/// when the client follows events and `wake` says that Crypt runs again.
+pub fn mcp_listen(cfg: McpConfig, mut w: McpWire, profile: str) -> Result<bool, McpEnd>
+    needs { NativeKeychain, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net } {
+    let commands = std.sync.Channel.new<Work>(1)
+    let events = std.sync.Channel.new<MailEvent>(1)
+    let tx = commands.sink()
+    commands.close()
+    events.close()
+    let found: Result<bool, McpEnd> = loop {
+        if w.lines.len() > 0 {
+            if mcp_asks_mail(w.lines[0]) { break .Ok(true) }
+            let line = w.lines.remove(0) ?? McpLine { text: [], over: false }
+            let lost = false
+            let can_wait = mcp_can_wait(mut w)
+            if !mcp_line(tx, events, cfg, can_wait, mut w, mut lost, line) { break .Err(McpEnd.Broken) }
+            continue
+        }
+        if w.ended { break .Err(McpEnd.Closed) }
+        if !mcp_beat(mut w) { break .Err(McpEnd.Broken) }
+        let step: Option<u64> = if mcp_follows(w) && mcp_can_wait(mut w) { .Some(2000) } else { .None }
+        match mcp_hear(mut w, step) {
+            .Broken => break .Err(McpEnd.Broken)
+            .Unpollable => {
+                w.can_wait = .None
+                if mcp_hear(mut w, .None) == McpHeard.Broken { break .Err(McpEnd.Broken) }
+            }
+            .Nothing => if svc_discover(profile) is .Some(_) { break .Ok(true) }
+            _ => ()
+        }
+    }
+    tx.release()
+    let _ = std.sync.Channel.into_vec(move commands)
+    let _ = std.sync.Channel.into_vec(move events)
+    found
+}
+
+/// Tells the client that its oldest question can't be answered now. It can be asked again.
+pub fn mcp_unavailable(mut w: McpWire, sentence: str) -> bool needs { std.sys.Stdio } {
+    if w.lines.len() == 0 { return true }
+    let line = w.lines.remove(0) ?? McpLine { text: [], over: false }
+    let request = std.json.decode_value_bytes(line.text.view_of(), MCP_DEPTH) ?? std.json.Value.Null
+    let id = mcp_id(request)
+    if id == "" || id == "null" { return true }
+    if wire_string(field(request, "method")) == "tools/call" {
+        let ver = wire_string(field(field(field(request, "params"), "_meta"), MCP_PROTOCOL_VERSION))
+        let proto = if ver == MCP_2026_07 { McpProto.V2026 } else { McpProto.Legacy }
+        return mcp_write(mcp_result(proto, id, mcp_refusal_json(sentence)))
+    }
+    mcp_error(id, -31002, sentence)
+}
+
+/// Serves one client from one mailbox for as long as both last. Returns 0 at end of input and 1 if a read, write or
+/// worker failed.
+pub fn mcp_serve_with(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, cfg: McpConfig) -> u8
+    needs { NativeKeychain, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Env, std.sys.Random } {
+    let w = McpWire {}
+    if mcp_serve_wire(tx, rx, cfg, mut w, .None) == McpEnd.Closed { 0 } else { 1 }
 }
 
 pub fn mcp_serve(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>) -> u8
-    needs { NativeKeychain, std.sys.Stdio, std.sys.Fs, std.sys.Time, std.sys.Zone, std.sys.Poll, std.sys.Env, std.sys.Random } {
+    needs { NativeKeychain, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Env, std.sys.Random } {
     mcp_serve_with(tx, rx, McpConfig { read_only: true })
 }

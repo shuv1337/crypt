@@ -30,7 +30,6 @@ pub struct NatDay {
 }
 
 /// One word without its surrounding punctuation or quotes, as typed and in lowercase.
-@derive(Clone)
 struct NatWord {
     text: str = ""
     lower: str = ""

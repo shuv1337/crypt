@@ -104,9 +104,9 @@ fn wn_valid_ymd(year: i64, month: u64, day: u64) -> bool {
     year >= 1000 && year <= 9999 && month >= 1 && month <= 12 && day >= 1 && day <= wn_days_in_month(year, month)
 }
 
-fn wn_sys_offset(ms: i64) -> Option<i64> needs { std.sys.Zone } {
+fn wn_sys_offset(ms: i64) -> Option<i64> needs { std.sys.Clock } {
     if ms < -WN_TS_MAX_MS || ms > WN_TS_MAX_MS { return .None }
-    let off = std.sys.Zone.offset(std.time.Timestamp { ns: ms * 1000000 }) catch {
+    let off = std.sys.Clock.zone_offset(std.time.Timestamp { ns: ms * 1000000 }) catch {
         std.sys.IoError { .. } => return .None
     }
     .Some(wn_clamp_zone_s(off))
@@ -172,7 +172,7 @@ pub fn zone_day(c: Clock, z: Vec<ZoneStep>, utc_ms: i64) -> i64 {
 
 /// Probes the system time zone from one day before `now_ms` to 400 days ahead, sampling daily
 /// and bisecting each offset change to the minute (at most 64 steps; `[]` if the zone fails).
-pub fn zone_probe(now_ms: u64) -> Vec<ZoneStep> needs { std.sys.Zone } {
+pub fn zone_probe(now_ms: u64) -> Vec<ZoneStep> needs { std.sys.Clock } {
     if now_ms > WN_PROBE_CAP_MS { return [] }
     let now = now_ms.to_i64()
     let start_ms = now - WN_DAY_MS

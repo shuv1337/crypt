@@ -37,7 +37,6 @@ pub const CLEANUP_KEYS_MAX: u64 = 5000
 pub const CLEANUP_IDS_MAX: u64 = 50000
 
 /// One listed sender's conversations, as the service's list named them.
-@derive(Clone)
 pub struct CleanGroup {
     account: str = ""
     /// Their address as the service keys it (`ScreenSender.sender`).
@@ -52,7 +51,6 @@ pub struct CleanGroup {
 
 /// Where a sender's mail is marked done: the space on screen when it has their account, else
 /// their account's own inbox.
-@derive(Clone)
 pub struct CleanScope {
     /// The scope the command names; "" when there is none to act in.
     id: str = ""
@@ -64,7 +62,6 @@ pub struct CleanScope {
 
 /// The question on screen: who it is about, and once `ready` exactly what was read out, which
 /// is all its answer may do.
-@derive(Clone)
 pub struct CleanAsked {
     account: str = ""
     sender: str = ""
@@ -298,8 +295,7 @@ fn cleanup_run(mut s: Shell, scope: str, rev: u64, keys: Vec<Key>) {
     let batch = batch_apply(mut s, .Archive, keys)
     // Rows that left take their picks with them; the rest of a selection stands.
     if batch.removed.len() > 0 { picks_prune(mut s) }
-    if s.undo.len() >= 50 { let _ = s.undo.remove(0) ?? UndoItem {} }
-    s.undo.push(UndoItem { ticket, batch: .Some(move batch) })
+    push_undo(mut s, UndoItem { ticket, batch: .Some(move batch) })
     request(mut s, .Bulk { deed: .Archive, scope: scope.clone(), keys: keys.clone(), ticket, snapshot: .Some(rev) })
     let words = deed_words(s, .Archive, keys.len())
     s.say(words, .Quiet, "Undo", .Undo, 5000)

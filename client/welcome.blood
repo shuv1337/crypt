@@ -20,8 +20,7 @@ pub struct Welcome {
 
 /// The welcome's actions (`Act.Welcome`). Its field, Return and Continue send these, and a
 /// headless driver sends the same ones:
-/// `ui.slab.dispatch(mut w, mut s, Act.Welcome { act: WelcomeAct.Go })`.
-@derive(Clone)
+/// `ui.dispatch(mut w, mut s, Act.Welcome { act: WelcomeAct.Go })`.
 pub enum WelcomeAct {
     /// The address's typing.
     Edit { change: ui.FieldChange }
@@ -81,7 +80,7 @@ fn welcome_seen(text: str) -> str {
 /// `draw_keys`): Return goes on, Escape gives the keys back to the mailbox, and Tab, the
 /// mailbox's key, walks nothing. True when the address has the keys: nothing more is declared
 /// then, so no key is bound twice in one frame.
-pub fn welcome_keys(s: Shell, mut v: ui.slab.View<Act>) -> bool {
+pub fn welcome_keys(s: Shell, mut v: ui.View<Act>) -> bool {
     if !welcome_showing(s) || !welcome_typing(s) { return false }
     v.key(.Escape, bare(), .Welcome { act: WelcomeAct.Leave })
     v.key(.Enter, bare(), .Welcome { act: WelcomeAct.Go })

@@ -1,0 +1,296 @@
+namespace crypt
+
+priv fn scope_empty(s: AgentScope) -> bool {
+    match s { .Only { ids } => ids.len() == 0, .All => false }
+}
+
+priv fn mcp_test_dir(tag: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random } {
+    let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let clean = if base.ends_with("/") && base.len() > 1 { base[0..base.len() - 1].clone() } else { base }
+    let (pid, seed) = std.sys.Fs.temp_seed(tag)
+    let dir = "${clean}/crypt-mcpt-${tag}-${pid}-${seed}"
+    let _ = try std.sys.Fs.create_dir_mode(dir, 448u32)
+    dir
+}
+
+test "agent_check_tier, hold clamping, and scope parsing enforce bounds" {
+    let ro = McpConfig { read_only: true }
+    let rw = McpConfig {}
+    let base = AgentPolicy { id: "c" }
+    assert agent_check_tier(ro, base, .Read) == ""
+    assert agent_check_tier(ro, base, .Organize).len() > 0
+    assert agent_check_tier(rw, base, .Organize) == ""
+    assert agent_check_tier(rw, base, .Send).len() > 0
+    assert agent_check_tier(rw, base, .Manage).len() > 0
+    let full = AgentPolicy { id: "c", allow_send: true, allow_manage: true }
+    assert agent_check_tier(rw, full, .Send) == ""
+    assert agent_check_tier(rw, full, .Manage) == ""
+
+    assert agent_hold_ms(AgentPolicy { send_hold_ms: 0 }) == AGENT_HOLD_MIN_MS
+    assert agent_hold_ms(AgentPolicy { send_hold_ms: std.u64.MAX }) == AGENT_HOLD_MAX_MS
+    let .Some(parsed_big) = agent_parse_one("c", json_value("{\"send_hold_ms\":18446744073709551615,\"send\":true}")) else { assert false; return }
+    assert parsed_big.send_hold_ms == AGENT_HOLD_MAX_MS && parsed_big.allow_send
+
+    assert agent_parse_scope_arg("all") is .Some(.All)
+    assert agent_parse_scope_arg("[\"all\"]") is .Some(.All)
+    assert agent_parse_scope_arg("{\"allowed_accounts\":[\"all\"]}") is .Some(.All)
+    assert agent_parse_scope_arg("{\"allowed_accounts\":[]}") is .Some(.All)
+    assert agent_parse_scope_arg("[\"a\",\"b:inbox\"]") == .Some(.Only { ids: ["a", "b:inbox"] })
+    assert agent_parse_scope_arg("{\"allowed_accounts\":[\"a\"]}") == .Some(.Only { ids: ["a"] })
+    assert mailbox_target_parse("") is .None
+    assert mailbox_target_parse("@unknown") is .None
+    assert mailbox_target_parse("@inboxes") is .Some(.Unified { .. })
+    assert mailbox_target_parse("@live-account:a") == .Some(.LiveAccount { account: "a" })
+    assert mailbox_target_parse("a:inbox") == .Some(.Direct { id: "a:inbox" })
+    // Unsupported scope constraint keys are rejected rather than silently ignored.
+    assert agent_parse_scope_arg("{\"allowed_accounts\":[\"a\"],\"blocked_senders\":[\"x@example.com\"]}") is .None
+    assert agent_parse_scope_arg("{\"allowed_accounts\":[\"a\"],\"allowed_splits\":[\"feed\"]}") is .None
+}
+
+test "agent_scope_allows fails closed on empty targets and inspects @-prefixed mailboxes" {
+    let scoped = AgentPolicy { scope: .Only { ids: ["a", "b:inbox"] } }
+    assert !agent_scope_allows(scoped, "")
+    assert !agent_scope_allows_account_prefix(scoped, "")
+    assert agent_scope_allows(scoped, "a")
+    assert agent_scope_allows(scoped, "a:inbox")
+    assert !agent_scope_allows(scoped, "a2")
+    assert agent_scope_allows(scoped, "b:inbox")
+    assert !agent_scope_allows(scoped, "b")
+    assert !agent_scope_allows(scoped, "b:sent")
+    assert agent_scope_allows_account_prefix(scoped, "b")
+
+    assert agent_scope_allows_mailbox(scoped, "@live-account:a")
+    assert !agent_scope_allows_mailbox(scoped, "@live-account:b")
+    assert !agent_scope_allows_mailbox(scoped, "@live-account:c")
+    assert !agent_scope_allows_mailbox(scoped, "@live-account:")
+    assert agent_scope_allows_mailbox(scoped, "@space:{\"name\":\"W\",\"accounts\":[\"a\"]}")
+    assert !agent_scope_allows_mailbox(scoped, "@space:{\"name\":\"W\",\"accounts\":[\"a\",\"c\"]}")
+    assert !agent_scope_allows_mailbox(scoped, "@space:not-json")
+    assert agent_scope_allows_mailbox(scoped, "@inboxes")
+    assert agent_scope_allows_mailbox(scoped, "@starred")
+    assert !agent_scope_allows_mailbox(scoped, "@flagged")
+    assert !agent_scope_allows_mailbox(scoped, "@unknown-future-scope")
+}
+
+test "agents.json fails closed on corrupt JSON or loose permissions without overwriting" {
+    provide { std.sys.Host } {
+        let dir = mcp_test_dir("agents")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        // Missing file uses default policy (AgentScope.All, no send/manage).
+        let missing = agent_get(dir, "opencode")
+        assert missing.scope.is_all() && !missing.allow_send && !missing.allow_manage
+
+        // Corrupt JSON fails closed and agent_touch refuses to overwrite it.
+        let path = "${dir}/agents.json"
+        let broken = "{not json"
+        assert fs_write_atomic_0600(path, broken)
+        let bad = agent_get(dir, "opencode")
+        assert scope_empty(bad.scope)
+        agent_touch(dir, "opencode", 1_000_000)
+        assert (std.sys.Fs.read_text(path) ?? "") == broken
+
+        // Malformed scope objects, non-list clients, and malformed entries fail closed for opencode.
+        for bad_scope in [
+            "{\"clients\":[{\"id\":\"opencode\",\"scope\":{\"allowed_accounts\":[\"a\"],\"exclude_queries\":[\"secret\"]}}]}",
+            "{\"clients\":[{\"id\":\"opencode\",\"scope\":{\"allowed_accounts\":[\"\"]}}]}",
+            "{\"clients\":[{\"id\":\"opencode\",\"scope\":{\"allowed_accounts\":[123]}}]}",
+            "{\"clients\":[{\"id\":\"opencode\",\"scope\":{}}]}",
+            "{\"clients\":[{\"id\":\"opencode\",\"scope\":{\"allowed_accounts\":null}}]}",
+            "{\"clients\":[{\"id\":\"opencode\",\"scope\":\"\"}]}",
+            "{\"clients\":[{\"id\":\"opencode\",\"scope\":null}]}",
+            "{\"clients\":[{\"id\":\"opencode\",\"scope\":false}]}",
+            "{\"clients\":[{\"id\":\"opencode\",\"scope\":123}]}",
+            "{\"clients\":\"bad\"}",
+            "{\"clients\":[{\"id\":\"opencode\",\"scope\":\"all\"},{\"bad\":1}]}"
+        ] {
+            assert fs_write_atomic_0600(path, bad_scope)
+            let q = agent_get(dir, "opencode")
+            assert scope_empty(q.scope)
+        }
+        // Flat object-only scope is recognized as the default client policy (not widened to AgentScope.All).
+        assert fs_write_atomic_0600(path, "{\"scope\":{\"allowed_accounts\":[\"x\"]}}")
+        let flat_obj = agent_get(dir, "default")
+        assert !flat_obj.scope.is_all() && agent_scope_allows(flat_obj, "x") && !agent_scope_allows(flat_obj, "a")
+
+        // Non-0600 mode (0644) fails closed on Unix.
+        if !std.os.windows() {
+            let _ = try std.sys.Fs.remove(path)
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 420u32)?
+            let payload = std.bytes.of_str("{\"clients\":[{\"id\":\"opencode\",\"scope\":\"all\"}]}")
+            let _ = try std.sys.Fs.write_all(fd, payload.view_of())
+            let _ = try std.sys.Fs.close(move fd)
+            let loose = agent_get(dir, "opencode")
+            assert scope_empty(loose.scope)
+        }
+    }
+}
+
+test "mcp_catalog_list matches mcp_tool_tier, forward is destructive, and read_only exposes 6 base tools" {
+    provide { std.sys.Host, NativeKeychain } {
+        let all = json_value(mcp_catalog_list(McpConfig {}))
+        let n = length(all)
+        assert n == 71
+        let seen: Vec<str> = []
+        let fwd_destructive = false
+        for i in 0..n {
+            let tool = wire_at(all, i)
+            let name = wire_string(field(tool, "name"))
+            assert !seen.contains(name)
+            seen.push(name.clone())
+            let declared = wire_string(field(tool, "x-crypt-tier"))
+            let .Some(tier) = mcp_tool_tier(name) else { assert false; return }
+            let expected = match tier {
+                .Read => "read"
+                .Organize => "organize"
+                .Send => "send"
+                .Manage => "manage"
+            }
+            assert declared == expected
+            if name == "forward" {
+                fwd_destructive = wire_flag(field(tool, "annotations"), "destructiveHint")
+            }
+        }
+        assert fwd_destructive
+
+        let ro_list = json_value(mcp_catalog_list(McpConfig { read_only: true }))
+        assert length(ro_list) == 6
+
+        // Calling an unlisted Read tool in --read-only mode is refused before touching channels.
+        let cmds = std.sync.Channel.new<Work>(1)
+        let evs = std.sync.Channel.new<MailEvent>(1)
+        let tx = cmds.sink()
+        cmds.close()
+        evs.close()
+        let denied = mcp_catalog_call(tx, evs, McpConfig { read_only: true }, "read_preferences", json_value("{}"))
+        assert match denied { .Refused { .. } => true, _ => false }
+        // cancel_send and cancel_scheduled_send share Organize tier and reject both op + operation.
+        let both = wr_cancel_send(tx, evs, AgentPolicy {}, json_value("{\"op\":1,\"operation\":2}"))
+        assert match both { .Invalid { .. } => true, _ => false }
+        // undo is refused for scoped clients.
+        let undo_denied = wr_undo(tx, evs, AgentPolicy { scope: .Only { ids: ["a"] } }, json_value("{\"operation\":1}"))
+        assert match undo_denied { .Refused { .. } => true, _ => false }
+        tx.release()
+        let _ = std.sync.Channel.into_vec(move cmds)
+        let _ = std.sync.Channel.into_vec(move evs)
+    }
+}
+
+test "mcpc helpers scrub secrets, avoid i64::MIN underflow, pad years, and strip scoped totals" {
+    let scrubbed = mcpc_scrub_json(json_value("{\"apiToken\":\"x\",\"nested\":{\"password\":\"y\",\"secret\":null,\"ok\":1}}"))
+    assert scrubbed.contains("\"[hidden]\"") && !scrubbed.contains("\"x\"") && !scrubbed.contains("\"y\"") && scrubbed.contains("\"secret\":null")
+
+    assert mcpc_i64(json_value("{\"n\":99999999999999999999}"), "n", std.i64.MIN) is .None
+    assert mcpc_i64(json_value("{\"n\":-9223372036854775808}"), "n", std.i64.MIN) is .Some(_)
+    assert mcpc_iso(0) == "1970-01-01T00:00:00Z"
+    assert mcpc_iso(-32_000_000_000_000).len() == 20
+
+    let scoped = AgentPolicy { scope: .Only { ids: ["a"] } }
+    let filtered = mcpc_filter_read_result("search_mail", scoped, true,
+        "{\"conversations\":[{\"account\":\"a\"},{\"account\":\"b\"},{\"subject\":\"no-acc\"}],\"total\":99,\"more\":true,\"next\":\"tok\",\"indexing\":true}")
+    match filtered {
+        .Done { json } => {
+            let root = json_value(json)
+            assert length(field(root, "conversations")) == 1
+            assert wire_signed(root, "total") == 1
+            assert !wire_flag(root, "more")
+            assert field(root, "next") is .Null
+            assert wire_flag(root, "scoped")
+            assert field(root, "indexing") is .Null
+        }
+        _ => assert false
+    }
+    let single = mcpc_filter_read_result("search_mail", scoped, false,
+        "{\"conversations\":[{\"account\":\"a\"}],\"total\":1,\"more\":true,\"next\":\"tok\"}")
+    match single {
+        .Done { json } => assert wire_string(field(json_value(json), "next")) == "tok"
+        _ => assert false
+    }
+    let boxes = mcpc_filter_read_result("list_mailboxes", scoped, true,
+        "{\"accounts\":[{\"id\":\"a\"},{\"id\":\"b\"}],\"mailboxes\":[{\"id\":\"@inboxes\",\"unread\":42,\"total\":99},{\"id\":\"@live-account:b\",\"unread\":5},{\"id\":\"a:inbox\",\"unread\":1}]}")
+    match boxes {
+        .Done { json } => {
+            assert !json.contains("42") && !json.contains("99") && !json.contains("@live-account:b") && json.contains("\"a:inbox\"")
+        }
+        _ => assert false
+    }
+}
+
+test "ctrl_set_preference preserves un-scrubbed disk keys, rejects unknown keys, and refuses corrupt files" {
+    provide { std.sys.Host } {
+        let dir = mcp_test_dir("prefs")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let pfile = "${dir}/mail.sqlite3.json"
+        let cfg = McpConfig { profile_dir: dir.clone(), prefs_path: pfile.clone() }
+        let cmds = std.sync.Channel.new<Work>(1)
+        let evs = std.sync.Channel.new<MailEvent>(1)
+        let tx = cmds.sink()
+        cmds.close()
+        evs.close()
+
+        // Existing nested key named "token" must remain verbatim on disk.
+        assert fs_write_atomic_0600(pfile, "{\"dark\":false,\"session\":{\"token\":\"keep-me\"}}")
+        let ok = ctrl_set_preference(tx, evs, cfg, json_value("{\"key\":\"dark\",\"value\":true}"))
+        assert match ok { .Done { .. } => true, _ => false }
+        let on_disk = std.sys.Fs.read_text(pfile) ?? ""
+        assert on_disk.contains("keep-me") && !on_disk.contains("[hidden]") && on_disk.contains("\"dark\":true")
+
+        // Unknown key and wrong value type are rejected.
+        assert match ctrl_set_preference(tx, evs, cfg, json_value("{\"key\":\"not_a_pref\",\"value\":1}")) { .Invalid { .. } => true, _ => false }
+        assert match ctrl_set_preference(tx, evs, cfg, json_value("{\"key\":\"dark\",\"value\":\"yes\"}")) { .Invalid { .. } => true, _ => false }
+
+        // Corrupt prefs file is refused without overwriting.
+        assert fs_write_atomic_0600(pfile, "{corrupt")
+        assert match ctrl_set_preference(tx, evs, cfg, json_value("{\"key\":\"dark\",\"value\":false}")) { .Refused { .. } => true, _ => false }
+        assert (std.sys.Fs.read_text(pfile) ?? "") == "{corrupt"
+
+        // list_agenda rejects start_ms == i64::MAX without overflowing and rejects ics.
+        assert match ctrl_list_agenda(tx, evs, AgentPolicy {}, json_value("{\"account\":\"a\",\"start_ms\":9223372036854775807,\"end_ms\":9223372036854775807}")) { .Invalid { .. } => true, _ => false }
+        assert match ctrl_list_agenda(tx, evs, AgentPolicy {}, json_value("{\"account\":\"a\",\"start_ms\":1,\"end_ms\":2,\"format\":\"ics\"}")) { .Invalid { .. } => true, _ => false }
+
+        tx.release()
+        let _ = std.sync.Channel.into_vec(move cmds)
+        let _ = std.sync.Channel.into_vec(move evs)
+    }
+}
+
+test "mcpx_validate_or_create_dir refuses disallowed paths without creating directories" {
+    provide { std.sys.Host } {
+        let dir = mcp_test_dir("export")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let hidden = "${dir}/.hidden-test"
+        let secrets = "${dir}/secrets"
+        match mcpx_validate_or_create_dir("${hidden}/sub", "") {
+            .Err(msg) => assert msg.contains("hidden")
+            .Ok(_) => assert false
+        }
+        assert !(std.sys.Fs.exists(hidden) ?? true)
+        match mcpx_validate_or_create_dir("${secrets}/sub", "") {
+            .Err(msg) => assert msg.contains("hidden")
+            .Ok(_) => assert false
+        }
+        assert !(std.sys.Fs.exists(secrets) ?? true)
+
+        let good = "${dir}/ok/sub"
+        match mcpx_validate_or_create_dir(good, "") {
+            .Ok(_) => assert std.sys.Fs.exists(good) ?? false
+            .Err(msg) => assert msg == ""
+        }
+    }
+}
+
+test "mcpc_filter_read_result preserves total on single-account scoped reads and strips it on unified reads" {
+    let scoped = AgentPolicy { scope: .Only { ids: ["a"] } }
+    let payload = "{\"conversations\":[{\"id\":\"t1\",\"account\":\"a\"}],\"total\":42,\"more\":true,\"next\":\"tok\"}"
+    match mcpc_filter_read_result("list_conversations", scoped, false, payload) {
+        .Done { json } => {
+            assert json.contains("\"total\":42") && json.contains("\"more\":true") && json.contains("\"next\":\"tok\"")
+        }
+        _ => assert false
+    }
+    match mcpc_filter_read_result("list_conversations", scoped, true, payload) {
+        .Done { json } => {
+            assert json.contains("\"total\":1") && json.contains("\"more\":false") && json.contains("\"next\":null")
+        }
+        _ => assert false
+    }
+}

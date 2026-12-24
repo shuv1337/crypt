@@ -37,7 +37,6 @@ pub const SPACE_FULL: str = "Remove a space to make another"
 pub const SPACE_GONE: str = "That space isn't here anymore."
 
 /// A named group of inboxes (the Rust service's `InboxSpace`).
-@derive(Clone)
 pub struct Space {
     /// One line, no outer whitespace, at most `SPACE_NAME_MAX` characters, and no other
     /// space's name in any letter case.
@@ -48,8 +47,7 @@ pub struct Space {
 
 /// Every workflow of the lane (`Act.Space`). The command menu's rows, the folders' "New
 /// space…" and Command-Return send these, and a headless driver sends the same ones:
-/// `ui.slab.dispatch(mut w, mut s, Act.Space { act: SpaceAct.New })`.
-@derive(Clone)
+/// `ui.dispatch(mut w, mut s, Act.Space { act: SpaceAct.New })`.
 pub enum SpaceAct {
     /// The editor on a space still to be made: no name, no inbox ticked.
     New

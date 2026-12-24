@@ -38,7 +38,7 @@ priv fn apic_fields(v: std.json.Value, allowed: Vec<str>) fails { post.Fault } {
 
 priv fn apic_unlock(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoSync,
                     profile_dir: str, account: str, remote: post.Remote) -> str
-    needs { NativeKeychain, sqlite.SqliteSys, std.sys.Time }
+    needs { NativeKeychain, sqlite.SqliteSys, std.sys.Clock }
     fails { sqlite.SqliteError, post.Fault } {
     let (state, built) = kc_unlock_account(mut db, profile_dir, account, remote)
     match state {
@@ -64,7 +64,7 @@ priv fn apic_unlock(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoS
 
 priv fn apic_run(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoSync, mut state: ApiCompat,
                  profile_dir: str, demo: bool, name: str, args: std.json.Value) -> str
-    needs { NativeKeychain, sqlite.SqliteSys, std.sys.Time }
+    needs { NativeKeychain, sqlite.SqliteSys, std.sys.Clock }
     fails { sqlite.SqliteError, post.Fault } {
     if name == "AdoptClients" {
         if !(args is .Null) { fail post.invalid() }
@@ -148,7 +148,7 @@ priv fn apic_run(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoSync
 /// Dispatch one of the 10 compatibility commands, or return `.None` for every other command.
 pub fn api_compat_command(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoSync, mut state: ApiCompat,
                           profile_dir: str, demo: bool, command: str) -> Option<str>
-    needs { NativeKeychain, sqlite.SqliteSys, std.sys.Time } {
+    needs { NativeKeychain, sqlite.SqliteSys, std.sys.Clock } {
     let name = apic_named(command)
     if name == "" { return .None }
     if command.len() > 65_536 { return .Some("{\"err\":\"Invalid\"}") }

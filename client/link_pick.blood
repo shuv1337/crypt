@@ -34,7 +34,6 @@ const LINK_PICK_GAP: f32 = 10.0
 const LINK_PICK_LEAST: f32 = 48.0
 
 /// What the person does with the reader's links (`Act.LinkDo`).
-@derive(Clone)
 pub enum LinkStep {
     /// "Copy link…" (`open` false) and "Open link…": the menu as the links the reader shows.
     Menu { open: bool }

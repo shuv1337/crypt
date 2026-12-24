@@ -21,7 +21,7 @@ fn quota_pause(ms: u64) -> depot.Reply {
 }
 
 fn quota_start(mut db: sqlite.Db, sessions: Vec<SignIn>, mut run: ServiceCheck, command: str, intent: str) -> depot.Reply
-    needs { sqlite.SqliteSys, std.sys.Time } fails { sqlite.SqliteError, post.Fault } {
+    needs { sqlite.SqliteSys, std.sys.Clock } fails { sqlite.SqliteError, post.Fault } {
     if run.pick.id != 0 || run.quota.account != "" { fail post.Fault { kind: .Full } }
     let c = post.as_variant(json_value(command))?
     if c.name != "QuotaProbe" { fail post.invalid() }
@@ -30,7 +30,7 @@ fn quota_start(mut db: sqlite.Db, sessions: Vec<SignIn>, mut run: ServiceCheck, 
     let account = post.want_text(c.value, "account")?
     let ceiling = post.want_int(c.value, "max_units_per_s")?
     if account == "" || ceiling < 0 || ceiling > 4294967295 { fail post.invalid() }
-    check_network(mut db)?
+    check_network(db)?
     let i = check_login(mut db, sessions, account, false)?
     if sessions[i].kind != "gmail" { fail post.invalid() }
     run.intent = intent.clone()
@@ -90,7 +90,7 @@ fn quota_answer(q: QuotaRun, now: u64, rate: u64, sample: provider.QuotaSample) 
 
 fn quota_step(mut db: sqlite.Db, sessions: Vec<SignIn>, mut q: QuotaRun, mut link: provider.GmailLink) -> depot.Reply
     needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock } fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
-    check_network(mut db)?
+    check_network(db)?
     if post.remote_gate(mut db, q.account)? != post.RemoteKind.Gmail { fail post.invalid() }
     for login in sessions {
         if login.account != q.account || login.kind != "gmail" { continue }

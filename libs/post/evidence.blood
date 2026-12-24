@@ -228,18 +228,8 @@ priv fn ev_answer(mut db: sqlite.Db, plan: EvidencePlan, seen: Vec<EvidenceSeen>
 /// copies the conversation is (see the file's note); ask again after the next pull.
 pub fn evidence_plan(mut db: sqlite.Db, account: str, thread: str) -> EvidencePlan needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     tr_begin(mut db, false)?
-    let plan: EvidencePlan = try {
-        ev_plan(mut db, account, thread)?
-    } catch {
-        Fault { kind, provider, reason, seconds } => {
-            rollback_quiet(mut db)
-            fail Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }
-        },
-        err => {
-            rollback_quiet(mut db)
-            fail err
-        },
-    }
+    errdefer rollback_quiet(mut db)
+    let plan: EvidencePlan = ev_plan(mut db, account, thread)?
     tr_commit(mut db)?
     plan
 }
@@ -252,18 +242,8 @@ pub fn evidence_plan(mut db: sqlite.Db, account: str, thread: str) -> EvidencePl
 /// `boxes` names local mailboxes through the account's registered places. Nothing is written.
 pub fn evidence_answer(mut db: sqlite.Db, plan: EvidencePlan, seen: Vec<EvidenceSeen>) -> str needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     tr_begin(mut db, false)?
-    let answer: str = try {
-        ev_answer(mut db, plan, seen)?
-    } catch {
-        Fault { kind, provider, reason, seconds } => {
-            rollback_quiet(mut db)
-            fail Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }
-        },
-        err => {
-            rollback_quiet(mut db)
-            fail err
-        },
-    }
+    errdefer rollback_quiet(mut db)
+    let answer: str = ev_answer(mut db, plan, seen)?
     tr_commit(mut db)?
     answer
 }

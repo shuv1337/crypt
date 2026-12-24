@@ -125,15 +125,15 @@ fn fresh_key() -> [u8; 32] needs { std.sys.Random } fails { std.sys.IoError } {
 }
 
 /// Wall-clock milliseconds since the Unix epoch (0 if the clock reads before 1970).
-fn wall_now_ms() -> u64 needs { std.sys.Time } {
-    let ns = std.sys.Time.now().ns
+fn wall_now_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
     if ns > 0 { (ns / 1_000_000).to_u64() } else { 0 }
 }
 
 /// The loop's clock: the monotonic clock less the time spent waiting for the engine. No client
 /// is timed while the service could neither hear it nor write to it, so a slow command costs
 /// nobody a deadline: not the client it answers, and not the others that waited behind it.
-fn loop_now(mut dates: http.DateCache, hub: Hub) -> http.Now needs { std.sys.Clock, std.sys.Time } {
+fn loop_now(mut dates: http.DateCache, hub: Hub) -> http.Now needs { std.sys.Clock } {
     let real: http.Now = dates.now()
     http.Now { ms: if real.ms > hub.away_ms { real.ms - hub.away_ms } else { 0 }, date: real.date }
 }
@@ -154,9 +154,9 @@ fn backlog(p: Peer) -> u64 {
 fn wanted(p: Peer) -> u8 {
     let pending: u64 = backlog(p)
     match p.mode {
-        .Http => if http.interest(p.conn) == .Write { std.sys.WRITABLE } else { std.sys.READABLE }
-        .Socket => if pending == 0 { std.sys.READABLE } else if pending > TX_HIGH { std.sys.WRITABLE } else { std.sys.READABLE | std.sys.WRITABLE }
-        .Leaving => if pending > 0 { std.sys.WRITABLE } else { std.sys.READABLE }
+        .Http => if http.interest(p.conn) == .Write { POLL_WRITE } else { POLL_READ }
+        .Socket => if pending == 0 { POLL_READ } else if pending > TX_HIGH { POLL_WRITE } else { POLL_READ | POLL_WRITE }
+        .Leaving => if pending > 0 { POLL_WRITE } else { POLL_READ }
     }
 }
 
@@ -235,7 +235,7 @@ fn deaf(mut p: Peer) {
 /// Bytes arrived on `p`, or its answers went out with requests still buffered behind them.
 fn took(mut p: Peer, mut hub: Hub, guard: Guard, web: WebOptions, mut web_sessions: BrowserSessions,
     requests: std.sync.Sink<Ask>, answers: std.sync.Channel<Reply>, now: http.Now)
-    needs { std.sys.Clock, std.sys.Time, std.sys.Random, std.sys.Fs } {
+    needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
     match p.mode {
         .Http => {
             if hub.stopping { return }
@@ -313,7 +313,7 @@ fn release(mut sockets: Sockets, slot: u64, mut p: Peer, mut hub: Hub) needs { s
 /// next. A connection with nothing left to say or hear is released.
 fn settle(mut sockets: Sockets, slot: u64, mut p: Peer, mut hub: Hub, guard: Guard, web: WebOptions, mut web_sessions: BrowserSessions,
     requests: std.sync.Sink<Ask>, answers: std.sync.Channel<Reply>, now: http.Now)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Time, std.sys.Random, std.sys.Fs } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
     if !p.live { return }
     // Hung up on, or out of time: nothing more is said to it.
     if p.conn.phase() is .Closed {
@@ -379,10 +379,10 @@ fn settle(mut sockets: Sockets, slot: u64, mut p: Peer, mut hub: Hub, guard: Gua
 /// A connection is ready: reads it when it is being read, then settles it.
 fn on_ready(mut sockets: Sockets, mut p: Peer, mut hub: Hub, guard: Guard, web: WebOptions, mut web_sessions: BrowserSessions,
     requests: std.sync.Sink<Ask>, answers: std.sync.Channel<Reply>, now: http.Now, event: Ready)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Time, std.sys.Random, std.sys.Fs } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
     let .Peer { slot, readable, writable: _, gone } = event else { return }
     if !p.live { return }
-    if readable && (wanted(p) & std.sys.READABLE) != 0 {
+    if readable && (wanted(p) & POLL_READ) != 0 {
         match sockets.read(slot, mut p.conn.rx, READ_BUDGET) {
             .Moved { .. } => took(mut p, mut hub, guard, web, mut web_sessions, requests, answers, now)
             .Blocked => ()
@@ -398,7 +398,7 @@ fn on_ready(mut sockets: Sockets, mut p: Peer, mut hub: Hub, guard: Guard, web: 
 /// The clock moved: ends what ran out of time on `p`.
 fn on_time(mut sockets: Sockets, slot: u64, mut p: Peer, mut hub: Hub, guard: Guard, web: WebOptions, mut web_sessions: BrowserSessions,
     requests: std.sync.Sink<Ask>, answers: std.sync.Channel<Reply>, now: http.Now)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Time, std.sys.Random, std.sys.Fs } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
     let .Some(at) = due(p) else { return }
     if now.ms < at { return }
     if !(p.mode is .Http) && p.stall_ms != 0 && now.ms >= p.stall_ms {
@@ -447,7 +447,7 @@ fn pick(peers: Vec<Peer>, from: u64) -> Option<u64> {
 /// Asks the engine the oldest request waiting on `p` and queues its reply.
 fn serve_one(mut sockets: Sockets, slot: u64, mut p: Peer, mut hub: Hub, guard: Guard, web: WebOptions, mut web_sessions: BrowserSessions,
     requests: std.sync.Sink<Ask>, answers: std.sync.Channel<Reply>, now: http.Now)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Time, std.sys.Random, std.sys.Fs } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
     let .Some(next) = p.session.take(mut hub.room) else { return }
     let id = next.id
     let reply = ask(requests, answers, mut hub, move next) ?? Reply { result: Fault.Closed.outcome() }
@@ -471,7 +471,7 @@ fn wake_at(peers: Vec<Peer>, hub: Hub, now_ms: u64) -> u64 {
 /// One turn: what is ready, what ran out of time, then one waiting request.
 fn turn_once(mut sockets: Sockets, mut peers: Vec<Peer>, mut hub: Hub, guard: Guard, web: WebOptions, mut web_sessions: BrowserSessions,
     requests: std.sync.Sink<Ask>, answers: std.sync.Channel<Reply>, now: http.Now, events: u64, accepting: bool)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Time, std.sys.Random, std.sys.Fs } fails { std.sys.IoError } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { std.sys.IoError } {
     for i in 0..events {
         let event: Ready = sockets.ready(i)
         match event {
@@ -553,7 +553,7 @@ fn dismiss(mut p: Peer, mut hub: Hub) {
 /// what is on its way to them gets a moment to go out.
 fn farewell(mut sockets: Sockets, mut peers: Vec<Peer>, mut hub: Hub, guard: Guard, web: WebOptions, mut web_sessions: BrowserSessions,
     requests: std.sync.Sink<Ask>, answers: std.sync.Channel<Reply>, mut dates: http.DateCache)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Time, std.sys.Random, std.sys.Fs } fails { std.sys.IoError } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { std.sys.IoError } {
     hub.stopping = true
     let now: http.Now = loop_now(mut dates, hub)
     sockets.stop_listening()
@@ -574,7 +574,7 @@ fn farewell(mut sockets: Sockets, mut peers: Vec<Peer>, mut hub: Hub, guard: Gua
 
 /// Serves protocol 1 of Crypt's local service on `listener` in strict local-only mode.
 pub fn serve(listener: std.os.Fd, grant: str, account_count: u64, initial_wake: u64, requests: std.sync.Sink<Ask>, answers: std.sync.Channel<Reply>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Time, std.sys.Random, std.sys.Fs } fails { std.sys.IoError } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { std.sys.IoError } {
     serve_with_web(listener, grant, account_count, initial_wake, WebOptions {}, requests, answers)?
 }
 
@@ -594,7 +594,7 @@ pub fn serve(listener: std.os.Fd, grant: str, account_count: u64, initial_wake: 
 /// idle): the clients are then told `stopped` and this returns.
 pub fn serve_with_web(listener: std.os.Fd, grant: str, account_count: u64, initial_wake: u64,
     web: WebOptions, requests: std.sync.Sink<Ask>, answers: std.sync.Channel<Reply>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Time, std.sys.Random, std.sys.Fs }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs }
     fails { std.sys.IoError } {
     let dummy: std.sync.Channel<u8> = std.sync.Channel.new<u8>(1)
     dummy.close()
@@ -610,7 +610,7 @@ pub fn serve_with_web(listener: std.os.Fd, grant: str, account_count: u64, initi
 /// an immediate engine turn.
 pub fn serve_with_options(listener: std.os.Fd, hooks_fd: i32, grant: str, account_count: u64, initial_wake: u64,
     web: WebOptions, nudge: std.sync.Channel<u8>, requests: std.sync.Sink<Ask>, answers: std.sync.Channel<Reply>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Time, std.sys.Random, std.sys.Fs }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs }
     fails { std.sys.IoError } {
     let port: u16 = std.sys.Net.local_port(listener)?
     let key: [u8; 32] = fresh_key()?

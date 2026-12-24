@@ -30,7 +30,7 @@ const PICTUREC_LOCAL: [str; 7] = [
 
 /// A remote picture address that passed the syntax, host and tracker rules, split into the host
 /// the transport dials and the HTTP/1.1 request target sent on it.
-@derive(Eq, Show, Clone)
+@derive(Eq, Show)
 pub struct PictureTarget {
     /// The DNS name exactly as `wire_host` returns it: ASCII, lower case.
     host: str
@@ -80,7 +80,7 @@ fn picturec_host(text: [u8], from: u64, to: u64) -> Option<str> {
     if from >= end { return .None }
     let host: str = wire_host(scan_text(text, from, end))?
     for suffix in PICTUREC_LOCAL {
-        if http.host_matches_suffix(host, suffix) { return .None }
+        if host.len() >= suffix.len() && (host.len() == suffix.len() || host.byte(host.len() - suffix.len() - 1) == '.') && host[host.len() - suffix.len()..host.len()].eq_ignore_ascii_case(suffix) { return .None }
     }
     .Some(host)
 }

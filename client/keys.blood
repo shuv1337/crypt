@@ -11,31 +11,31 @@
 /// keys, after its fixed keys, so a key of the person's own acts nowhere a preset's would not.
 namespace crypt
 
-fn bare() -> ui.slab.Mods { ui.slab.Mods {} }
-fn chord() -> ui.slab.Mods { ui.slab.Mods { cmd: true } }
-fn shifted() -> ui.slab.Mods { ui.slab.Mods { shift: true } }
-fn option_chord() -> ui.slab.Mods { ui.slab.Mods { cmd: true, opt: true } }
+fn bare() -> ui.Mods { ui.Mods {} }
+fn chord() -> ui.Mods { ui.Mods { cmd: true } }
+fn shifted() -> ui.Mods { ui.Mods { shift: true } }
+fn option_chord() -> ui.Mods { ui.Mods { cmd: true, opt: true } }
 
 /// A letter command. Hosts differ on whether Shift is reported beside an already shifted
 /// character, so an upper-case letter or a symbol is bound both ways.
-fn letter(mut v: ui.slab.View<Act>, ch: u32, move msg: Act) {
+fn letter(mut v: ui.View<Act>, ch: u32, move msg: Act) {
     v.key(.Char { ch }, shifted(), msg.clone())
     v.key(.Char { ch }, bare(), move msg)
 }
 
 /// A fixed key of the mailbox: it has its pair of key and modifiers before any command's own
 /// key is declared (keymap_acts.blood `KeyBinder`), so no keymap can take it.
-fn fixed(mut b: KeyBinder, mut v: ui.slab.View<Act>, key: ui.slab.KeyIn, mods: ui.slab.Mods, move msg: Act) {
+fn fixed(mut b: KeyBinder, mut v: ui.View<Act>, key: ui.KeyIn, mods: ui.Mods, move msg: Act) {
     let _ = keymap_put(mut b, mut v, key, mods, move msg)
 }
 
 /// `letter` for a fixed key: the capital with Shift and without.
-fn fixed_letter(mut b: KeyBinder, mut v: ui.slab.View<Act>, ch: u32, move msg: Act) {
+fn fixed_letter(mut b: KeyBinder, mut v: ui.View<Act>, ch: u32, move msg: Act) {
     let _ = keymap_put(mut b, mut v, .Char { ch }, shifted(), msg.clone())
     let _ = keymap_put(mut b, mut v, .Char { ch }, bare(), move msg)
 }
 
-pub fn draw_keys(s: Shell, mut v: ui.slab.View<Act>) {
+pub fn draw_keys(s: Shell, mut v: ui.View<Act>) {
     if s.keys_open {
         // The guide closes on Escape and on the keys that open it.
         let guide = KeyBinder {}
@@ -67,8 +67,8 @@ pub fn draw_keys(s: Shell, mut v: ui.slab.View<Act>) {
         // The key that lists search's tips puts them away too (search_tips.blood).
         if s.palette.mode == PaletteMode.SearchTips {
             v.key(.Char { ch: '/' }, chord(), .PaletteClose)
-            v.key(.Char { ch: '/' }, ui.slab.Mods { cmd: true, shift: true }, .PaletteClose)
-            v.key(.Char { ch: '?' }, ui.slab.Mods { cmd: true, shift: true }, .PaletteClose)
+            v.key(.Char { ch: '/' }, ui.Mods { cmd: true, shift: true }, .PaletteClose)
+            v.key(.Char { ch: '?' }, ui.Mods { cmd: true, shift: true }, .PaletteClose)
         }
         // In a space's editor Return runs the row under the cursor (it ticks an inbox) and
         // Command-Return keeps the space from any row, as its row's keycaps say (spaces.blood).
@@ -125,15 +125,15 @@ pub fn draw_keys(s: Shell, mut v: ui.slab.View<Act>) {
         v.key(.Enter, chord(), .DraftSend)
         // Shift-Command-Return in a reply: Send, and mark its conversation done. Where that
         // can't be done nothing is sent, and the foot says so (reply_done.blood).
-        if rd_reply(s) { v.key(.Enter, ui.slab.Mods { cmd: true, shift: true }, .DraftSendDone) }
+        if rd_reply(s) { v.key(.Enter, ui.Mods { cmd: true, shift: true }, .DraftSendDone) }
         v.key(.Char { ch: 's' }, chord(), .DraftSave)
-        v.key(.Char { ch: 'a' }, ui.slab.Mods { cmd: true, shift: true }, .AttachFile)
+        v.key(.Char { ch: 'a' }, ui.Mods { cmd: true, shift: true }, .AttachFile)
         // Option-Command-B shows the Bcc row, as in Mail.
         v.key(.Char { ch: 'b' }, option_chord(), .BccToggle)
         // Shift-Command-C adds Cc and Bcc, Shift-Command-O gives To the keys, and
         // Shift-Command-I moves an introduction's To to Bcc (draft_recipients.blood). Hosts
         // differ on the letter they name beside Shift, so each is bound both ways.
-        let both = ui.slab.Mods { cmd: true, shift: true }
+        let both = ui.Mods { cmd: true, shift: true }
         v.key(.Char { ch: 'c' }, both, .AddCc)
         v.key(.Char { ch: 'C' }, both, .AddCc)
         v.key(.Char { ch: 'o' }, both, .FocusTo)
@@ -184,8 +184,8 @@ pub fn draw_keys(s: Shell, mut v: ui.slab.View<Act>) {
             // arrow moves its file a place, the arrows alone walk the rows, and Tab is the
             // page's, on to Send and back to the message. Return presses the key itself, as
             // the toolkit has it.
-            v.key(.Up, ui.slab.Mods { opt: true }, .MoveFile { index: row, later: false })
-            v.key(.Down, ui.slab.Mods { opt: true }, .MoveFile { index: row, later: true })
+            v.key(.Up, ui.Mods { opt: true }, .MoveFile { index: row, later: false })
+            v.key(.Down, ui.Mods { opt: true }, .MoveFile { index: row, later: true })
             if row > 0 { v.key(.Up, bare(), .FileKeys { index: row - 1 }) }
             v.key(.Down, bare(), .FileKeys { index: row + 1 })
             v.key(.Tab, bare(), .DraftNext)
@@ -235,8 +235,8 @@ pub fn draw_keys(s: Shell, mut v: ui.slab.View<Act>) {
         // Command-slash lists what the field reads (search_tips.blood). Hosts differ on
         // whether Shift is reported beside a slash that takes it, so it is bound both ways.
         v.key(.Char { ch: '/' }, chord(), .SearchTips)
-        v.key(.Char { ch: '/' }, ui.slab.Mods { cmd: true, shift: true }, .SearchTips)
-        v.key(.Char { ch: '?' }, ui.slab.Mods { cmd: true, shift: true }, .SearchTips)
+        v.key(.Char { ch: '/' }, ui.Mods { cmd: true, shift: true }, .SearchTips)
+        v.key(.Char { ch: '?' }, ui.Mods { cmd: true, shift: true }, .SearchTips)
         return
     }
     // The welcome's address has the keys (welcome.blood): Return goes on, Escape lets them go.
@@ -258,8 +258,8 @@ pub fn draw_keys(s: Shell, mut v: ui.slab.View<Act>) {
     text_size_taken(s, mut b)
     keymap_taken(mut b, .Escape, bare())
     keymap_taken(mut b, .Char { ch: 'g' }, chord())
-    keymap_taken(mut b, .Char { ch: 'g' }, ui.slab.Mods { cmd: true, shift: true })
-    keymap_taken(mut b, .Char { ch: 'G' }, ui.slab.Mods { cmd: true, shift: true })
+    keymap_taken(mut b, .Char { ch: 'g' }, ui.Mods { cmd: true, shift: true })
+    keymap_taken(mut b, .Char { ch: 'G' }, ui.Mods { cmd: true, shift: true })
     fixed(mut b, mut v, .Tab, bare(), .TabNext)
     fixed(mut b, mut v, .Tab, shifted(), .TabPrev)
     fixed(mut b, mut v, .Down, bare(), .CursorDown)
@@ -287,8 +287,8 @@ pub fn draw_keys(s: Shell, mut v: ui.slab.View<Act>) {
     // all that message shows, and Command-C copies the words that are selected.
     fixed(mut b, mut v, .Char { ch: 'a' }, chord(), if rs_focused(s) { Act.ReadSel { act: SelAct.All } } else { Act.PickAll })
     if rs_has(s) { fixed(mut b, mut v, .Char { ch: 'c' }, chord(), .ReadSel { act: SelAct.Copy }) }
-    fixed(mut b, mut v, .Char { ch: 'a' }, ui.slab.Mods { cmd: true, shift: true }, .PickAll)
-    fixed(mut b, mut v, .Char { ch: 'A' }, ui.slab.Mods { cmd: true, shift: true }, .PickAll)
+    fixed(mut b, mut v, .Char { ch: 'a' }, ui.Mods { cmd: true, shift: true }, .PickAll)
+    fixed(mut b, mut v, .Char { ch: 'A' }, ui.Mods { cmd: true, shift: true }, .PickAll)
     // The Mac's own chords for the same three: a new message, find, undo.
     fixed(mut b, mut v, .Char { ch: 'n' }, chord(), .Compose)
     // Command-F finds in the conversation being read, and searches the mailbox when none is.
@@ -313,7 +313,7 @@ pub fn draw_keys(s: Shell, mut v: ui.slab.View<Act>) {
     // for last: a keymap that gave the key to a command of its own keeps it (search_tips.blood).
     if s.search.open && search_tips_offered(s) {
         let _ = keymap_put(mut b, mut v, .Char { ch: '/' }, chord(), .SearchTips)
-        let _ = keymap_put(mut b, mut v, .Char { ch: '/' }, ui.slab.Mods { cmd: true, shift: true }, .SearchTips)
-        let _ = keymap_put(mut b, mut v, .Char { ch: '?' }, ui.slab.Mods { cmd: true, shift: true }, .SearchTips)
+        let _ = keymap_put(mut b, mut v, .Char { ch: '/' }, ui.Mods { cmd: true, shift: true }, .SearchTips)
+        let _ = keymap_put(mut b, mut v, .Char { ch: '?' }, ui.Mods { cmd: true, shift: true }, .SearchTips)
     }
 }

@@ -15,14 +15,14 @@ pub fn compare_inbox(mut db: sqlite.Db, account: str, conversations: bool, total
     let here: i64 = 0
     let unseen: i64 = 0
     let place = mailbox_id(account, "inbox")
-    db.exec("BEGIN IMMEDIATE")?
+    tr_begin(mut db, true)?
     errdefer rollback_quiet(mut db)
     ready_to_compare(mut db, account)?
     {
         let cols = if conversations {
             "count(DISTINCT m.thread),count(DISTINCT CASE WHEN m.unread THEN m.thread END)"
         } else { "count(*),coalesce(sum(m.unread),0)" }
-        let st = db.prepare("SELECT $cols FROM messages m JOIN placements p ON m.rid=p.rid
+        let st = db.prepare("SELECT $cols FROM messages m JOIN shown p ON m.rid=p.rid
             WHERE m.account=?1 AND p.mailbox=?2")?
         defer { let _ = try st.close() }
         bind(mut st, [.Text(account.clone()),.Text(place.clone())])?
@@ -54,6 +54,6 @@ pub fn compare_inbox(mut db: sqlite.Db, account: str, conversations: bool, total
         ON CONFLICT(account) DO UPDATE SET answer=excluded.answer",
         [.Text(account.clone()),.Text(data.clone())])?
     let _ = bump(mut db)?
-    db.exec("COMMIT")?
+    tr_commit(mut db)?
     "{\"ok\":{\"StepChecked\":${data}}}"
 }

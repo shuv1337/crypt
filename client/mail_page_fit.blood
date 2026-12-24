@@ -28,7 +28,7 @@ fn page_free(mut msg: Message, until: u64) {
 }
 
 /// Whether the person has something in hand that a layout would take away.
-fn mf_in_hand(s: Shell, w: ui.slab.Window<Act>) -> bool {
+fn mf_in_hand(s: Shell, w: ui.Scene<Act>) -> bool {
     let sel = s.reader.sel
     s.divider.active || s.reader.find.open || !w.eph.press.is_none() || (sel.on && (sel.held || sel.anchor != sel.focus))
 }
@@ -42,7 +42,7 @@ fn mf_late(p: MailPage) -> bool {
 
 /// Before a frame: the pages with sizes to fit in are laid out by them, if now is the time. So is every page a
 /// drag of the pane only set in new lines, once the drag is over. True when the conversation changed.
-pub fn page_settle(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell) -> bool needs { ui.WindowHost } {
+pub fn page_settle(mut s: Shell, mut w: ui.Scene<Act>, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
     if !s.reader.open { return false }
     let still = !s.divider.active && s.clock.now_ms >= s.reader.laid_ms + MP_STILL_MS
     let late = false
@@ -94,7 +94,7 @@ fn mf_sight(f: MfTurn, top: f32, all: bool) -> MfSight {
 
 /// Fits what came into message `i`'s page, which starts at `top` of the conversation. False when it is not the time,
 /// or a person would see it.
-fn mf_fit(mut s: Shell, i: u64, top: f32, mut f: MfTurn, sh: ui.WindowShell) -> bool needs { ui.WindowHost } {
+fn mf_fit(mut s: Shell, i: u64, top: f32, mut f: MfTurn, sh: ui.Window) -> bool needs { ui.WindowHost } {
     let held: Option<MailPage> = .None
     std.mem.swap(mut held, mut s.reader.messages[i].page)
     let .Some(p) = move held else { return false }
@@ -168,14 +168,14 @@ fn mf_due(s: Shell, i: u64, mut p: MailPage, f: MfTurn, top: f32, free: bool) ->
 
 /// Lays message `i`'s page `p` out by the sizes that came, but for the pictures `later`, and keeps that when nothing in
 /// `sight` is to stay or nobody sees a difference there. Else it is left as it was.
-fn mf_try(mut s: Shell, i: u64, mut p: MailPage, later: Vec<bool>, sight: MfSight, mut f: MfTurn, sh: ui.WindowShell) -> bool needs { ui.WindowHost } {
+fn mf_try(mut s: Shell, i: u64, mut p: MailPage, later: Vec<bool>, sight: MfSight, mut f: MfTurn, sh: ui.Window) -> bool needs { ui.WindowHost } {
     let fits = std.Vec.filled<bool>(p.own.len(), false)
     let some = false
     for j in 0..fits.len() { if mp_off(p, j) && !(j < later.len() && later[j]) { fits[j] = true; some = true } }
     if !some { return false }
     mp_dress(mut p, later)
     let pane = page.Pane { w: p.w, dark: p.dark, pal: paper.palette(p.dark) }
-    let made = page.make(p.src, pane, s.faces, mut s.widths, page.host_measure(sh, s.faces))
+    let made = provide { page.Measure = page.HostMeasureLayer(sh.host_handle(), s.faces) } { page.make(p.src, pane, s.faces, mut s.widths) }
     // Whose colours it is in may hang on how large its pictures are: that changes under nobody's eyes.
     if mp_blank(made.page) || mp_dense(made.page) || (!sight.all && made.page.sheet.tone != p.made.page.sheet.tone) { return false }
     let tall = mp_height(s.reader.messages[i], p)

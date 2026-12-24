@@ -191,7 +191,7 @@ pub fn face_pop_pending(mut f: Faces) -> Option<str> {
 }
 
 /// Applies a completed lookup on the UI thread, decoding safe image bytes into a GPU texture.
-pub fn face_apply(mut f: Faces, email: str, name: str, bytes: [u8], source: u8, mut sh: ui.WindowShell) -> bool
+pub fn face_apply(mut f: Faces, email: str, name: str, bytes: [u8], source: u8, mut sh: ui.Window) -> bool
     needs { ui.WindowHost, NativeDesktop } {
     let key = face_key(email)
     if key == "" { return false }
@@ -235,7 +235,7 @@ pub fn face_apply(mut f: Faces, email: str, name: str, bytes: [u8], source: u8, 
 }
 
 /// Releases evicted textures on the UI thread.
-pub fn faces_flush_spent(mut f: Faces, mut sh: ui.WindowShell) needs { ui.WindowHost } {
+pub fn faces_flush_spent(mut f: Faces, mut sh: ui.Window) needs { ui.WindowHost } {
     if f.spent.len() == 0 { return }
     for tex in f.spent { sh.release_image(tex) }
     f.spent.clear()
@@ -274,13 +274,13 @@ pub fn face_lookup_contacts(email: str) -> (str, Vec<u8>) needs { NativeBg } {
 /// Fetches a Gravatar image over HTTPS (no redirects, no private IPs, bounded to 256 KiB).
 /// Safe to call only when `prefs.gravatar == true` and never in `--capture` or `--demo`.
 pub fn face_fetch_gravatar(email: str) -> Option<Vec<u8>>
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Time, std.sys.Dns, std.sys.TlsRoots } {
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } {
     let url = face_gravatar_url(email)
     if url == "" { return .None }
     let roots = try { tls.TrustStore.system()? } catch { _ => return .None }
     let req = http.FetchRequest {
         url,
-        headers: "Accept: image/png, image/jpeg, image/webp, image/gif\r\nUser-Agent: crypt/0.3.1\r\n",
+        headers: "Accept: image/png, image/jpeg, image/webp, image/gif\r\nUser-Agent: crypt/0.3.2\r\n",
         max_bytes: FACE_IMG_MAX,
         timeout_ms: 5000,
         max_redirects: 0,
@@ -288,7 +288,7 @@ pub fn face_fetch_gravatar(email: str) -> Option<Vec<u8>>
         allow_private_ips: false,
     }
     let reply = try {
-        provide { http.DnsLookup } { http.fetch(req, roots)? }
+        provide { http.DnsLookup } { let pool = http.Pool.new(1, 0); defer http.Pool.close(move pool); pool.send(req, roots)? }
     } catch { _ => return .None }
     if reply.status != 200 || reply.body.len() == 0 || reply.body.len() > FACE_IMG_MAX { return .None }
     if letter.pic_probe(reply.body) is .None { return .None }

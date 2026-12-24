@@ -113,25 +113,25 @@ fn ua_attach(mut s: Shell) {
 /// stand now. Nothing happens unless `ticket` is this draft's own latest asking, and nothing
 /// is sent from a draft that is put away, on its way out or taking a file just then. The send
 /// itself checks the recipients, the account and the revision again, as on every press.
-fn ua_anyway(mut s: Shell, ticket: u64) -> ui.Cmd<Act> {
+fn ua_anyway(mut s: Shell, ticket: u64) -> Cmd<Act> {
     if ticket == 0 || s.draft.unattached.ticket != ticket || s.palette.mode != PaletteMode.Unattached {
-        return ui.Cmd<Act>.None
+        return Cmd<Act>.None
     }
     let msg = s.draft.unattached.held.clone()
     ua_forget(mut s)
     if s.palette.open { red_palette_close(mut s) }
-    if !s.draft.open || s.draft.locked() || s.draft.filing { return ui.Cmd<Act>.None }
+    if !s.draft.open || s.draft.locked() || s.draft.filing { return Cmd<Act>.None }
     // What was chosen is these words, with no file: other words are asked about again.
     let own = ua_own(s)
     s.draft.unattached.passed = ua_stamp(own)
-    ui.Cmd<Act>.One { effect: ui.Effect<Act>.Send { msg } }
+    Cmd<Act>.One { effect: ui.Effect<Act>.Send { msg } }
 }
 
 /// Every `UnattachedGo` (`reduce`).
-pub fn unattached_reduce(mut s: Shell, go: UnattachedGo) -> ui.Cmd<Act> {
+pub fn unattached_reduce(mut s: Shell, go: UnattachedGo) -> Cmd<Act> {
     match go {
         .Attach => ua_attach(mut s)
         .Anyway { ticket } => return ua_anyway(mut s, ticket)
     }
-    ui.Cmd<Act>.None
+    Cmd<Act>.None
 }

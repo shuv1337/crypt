@@ -22,7 +22,7 @@ namespace crypt
 @derive(Copy, Eq)
 pub enum KeyPreset { Crypt, Gmail, Superhuman }
 
-/// Named keys' codes in a `KeyChord`: the host's own (`ui.mac_key` reads them back).
+/// Named keys' codes in a `KeyChord`: the host's own (`ui.engine.mac_key` reads them back).
 pub const KEYMAP_TAB: u32 = 9
 pub const KEYMAP_ENTER: u32 = 13
 pub const KEYMAP_ESCAPE: u32 = 27
@@ -46,7 +46,6 @@ pub struct KeyChord {
 
 /// A command's own keys in place of its preset's, in the portable notation ("e", "shift+u",
 /// "cmd+r", "#", "delete"). No keys: the command's shortcut is off.
-@derive(Clone)
 pub struct KeyOverride {
     id: str = ""
     keys: Vec<str> = []
@@ -54,7 +53,6 @@ pub struct KeyOverride {
 
 /// The person's keys: a preset and what they changed over it. Kept in the settings file
 /// (`Prefs.keymap`, the "keys" member), so each profile has its own.
-@derive(Clone)
 pub struct Keymap {
     preset: KeyPreset = KeyPreset.Crypt
     /// At most one for a command, only for commands `keymap_known` knows.
@@ -62,7 +60,6 @@ pub struct Keymap {
 }
 
 /// Every workflow of the feature (`Act.Keymap`). Settings, the command menu and the keys send these.
-@derive(Clone)
 pub enum KeymapAct {
     /// The command menu as the list of shortcuts (`PaletteMode.Shortcuts`).
     Menu

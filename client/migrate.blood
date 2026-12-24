@@ -21,7 +21,7 @@ priv fn cm_remove_db_files(base: str) needs { std.sys.Fs } {
 }
 
 priv fn cm_write_stdout(line: str) -> bool needs { std.sys.Stdio } {
-    let b = std.text.to_bytes("${line}\n")
+    let b = std.bytes.of_str("${line}\n")
     try {
         std.sys.Stdio.write_out(b.view_of())?
         true
@@ -116,10 +116,103 @@ pub fn migrate_needed(profile_dir: str) -> bool needs { std.sys.Fs } {
     !(std.sys.Fs.exists("${dir}/mail.sqlite3") ?? true)
 }
 
+/// True when `db_path` exists as a genuinely untouched empty store (revision 1 and zero rows
+/// across accounts, mailboxes, threads, messages, drafts, outbox, and standalone user tables).
+pub fn migrate_store_empty(db_path: str) -> bool needs { sqlite.SqliteSys, std.sys.Fs } {
+    if !(std.sys.Fs.exists(db_path) ?? true) { return false }
+    try {
+        let db = sqlite.Db.open_readonly(db_path)?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.require_store(mut db)?
+        if post.revision(mut db)? != 1 { return false }
+        post.get_int(mut db, "SELECT (SELECT count(*) FROM accounts) + (SELECT count(*) FROM mailboxes)
+            + (SELECT count(*) FROM threads) + (SELECT count(*) FROM messages)
+            + (SELECT count(*) FROM drafts) + (SELECT count(*) FROM outbox)
+            + (SELECT count(*) FROM contacts) + (SELECT count(*) FROM org_rules)
+            + (SELECT count(*) FROM org_blocked) + (SELECT count(*) FROM image_sender)
+            + (SELECT count(*) FROM sender_choice) + (SELECT count(*) FROM mail_tasks)", [])? == 0
+    } catch { sqlite.SqliteError { .. } => false }
+}
+
+priv fn cm_prefs_without_session(json: str) -> Option<str> {
+    let v = std.json.decode_value_bytes(json, 16) ?? std.json.Value.Null
+    let .Object { keys, values } = v else { return .None }
+    let names: Vec<str> = []
+    let n = std.num.min<u64>(keys.len(), values.len())
+    for i in 0..n {
+        let k = keys.get(i)
+        if k != "session" { names.push(k.clone()) }
+    }
+    names.sort()
+    let out = post.Out.new()
+    out.obj()
+    for name in names {
+        out.key(name)
+        out.raw(std.json.encode(field(v, name)))
+    }
+    out.end_obj()
+    .Some(out.finish())
+}
+
+/// True when `json_path` is absent or matches default preferences once `"session"` (written
+/// automatically by `place_keep` on a fresh window's first tick/close) is ignored. Fails closed.
+pub fn migrate_prefs_untouched(json_path: str) -> bool needs { std.sys.Fs } {
+    let text = try {
+        let st = std.sys.Fs.lstat(json_path)?
+        if !(st.kind is .File) || st.len > 8_388_608 { return false }
+        std.sys.Fs.read_text(json_path)?
+    } catch {
+        std.sys.IoError { kind, .. } => return kind is .NotFound
+        std.Malformed { .. } => return false
+    }
+    let .Some(cur) = cm_prefs_without_session(text) else { return false }
+    let .Some(def) = cm_prefs_without_session(prefs_encode(Prefs {})) else { return false }
+    cur == def
+}
+
+/// Swaps an untouched empty store, its SQLite sidecars, and default-only `.json` aside to
+/// `bak_base*` so migration can run safely without losing anything if it fails.
+pub fn migrate_swap_empty(db_path: str, bak_base: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    cm_remove_db_files(bak_base)
+    cm_remove_quiet("${bak_base}.json")
+    let moved: Vec<str> = []
+    let suffixes: Vec<str> = ["", "-wal", "-shm", "-journal", ".json"]
+    for sfx in suffixes {
+        let src = "${db_path}${sfx}"
+        let dst = "${bak_base}${sfx}"
+        let res: Result<bool, ()> = try {
+            std.sys.Fs.rename(src, dst)?
+            .Ok(true)
+        } catch {
+            std.sys.IoError { kind, .. } => if kind is .NotFound { .Ok(false) } else { .Err(()) }
+        }
+        match res {
+            .Ok(true) => moved.push(sfx.clone())
+            .Ok(false) => if sfx == "" { return .None }
+            .Err(()) => {
+                migrate_restore_empty(db_path, bak_base, moved)
+                return .None
+            }
+        }
+    }
+    .Some(move moved)
+}
+
+pub fn migrate_restore_empty(db_path: str, bak_base: str, moved: Vec<str>) needs { std.sys.Fs } {
+    cm_remove_db_files(db_path)
+    for sfx in moved {
+        let _ = try std.sys.Fs.rename("${bak_base}${sfx}", "${db_path}${sfx}")
+    }
+}
+
+pub fn migrate_drop_empty(bak_base: str, moved: Vec<str>) needs { std.sys.Fs } {
+    for sfx in moved { cm_remove_quiet("${bak_base}${sfx}") }
+}
+
 /// Migrates a Rust/Rune Crypt profile's database and preferences non-destructively into
 /// `dst_db_path` (and `<dst_db_path>.json`). Never modifies `src_dir`.
 pub fn migrate_rust_profile(src_dir: str, dst_db_path: str) -> post.MigrateReport
-    needs { sqlite.SqliteSys, std.sys.Fs, std.sys.Time } {
+    needs { sqlite.SqliteSys, std.sys.Fs, std.sys.Clock } {
     let rep: post.MigrateReport = post.migrate_rust_db(src_dir, dst_db_path)
     if !rep.ok { return rep }
     let pref_warnings: Vec<str> = post.migrate_prefs(src_dir, dst_db_path)
@@ -130,7 +223,7 @@ pub fn migrate_rust_profile(src_dir: str, dst_db_path: str) -> post.MigrateRepor
 /// Copies an earlier Blood Crypt preview profile (`mail.sqlite3`, `mail.sqlite3.json`,
 /// `mail.sqlite3.pictures`) non-destructively into `dst_dir` via `.migrating` staging files.
 pub fn migrate_blood_preview(src_dir: str, dst_dir: str) -> post.MigrateReport
-    needs { sqlite.SqliteSys, std.sys.Fs, std.sys.Time } {
+    needs { sqlite.SqliteSys, std.sys.Fs, std.sys.Clock } {
     let rep: post.MigrateReport = post.MigrateReport { from_kind: "blood-preview" }
     let sdir: str = cm_trim_slash(src_dir)
     let ddir: str = cm_trim_slash(dst_dir)
@@ -279,7 +372,7 @@ pub fn migrate_cli_error(msg: str) -> u8 needs { std.sys.Stdio } {
 /// Blood preview (`mail.sqlite3`), printing the JSON `MigrateReport` to stdout and returning
 /// 0 on success or 1 on failure.
 pub fn migrate_cli(src_dir: str, dst_db_path: str) -> u8
-    needs { sqlite.SqliteSys, std.sys.Fs, std.sys.Time, std.sys.Stdio } {
+    needs { sqlite.SqliteSys, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let sdir: str = cm_trim_slash(src_dir)
     let dst_dir: str = std.path.parent(dst_db_path) ?? "."
     if sdir.len() == 0 || dst_dir.len() == 0 {

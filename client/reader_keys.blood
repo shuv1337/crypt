@@ -106,7 +106,7 @@ fn rk_first_unread_index(s: Shell) -> Option<u64> {
 
 /// Binds fixed reader navigation keys (never while typing, composing, finding, or under a sheet).
 /// Customizable reader keys (`n`, `⇧P`, `o`, `⇧O`, `i`, `q`, `⇧C`) are bound via `keymap_bind_all`.
-pub fn rk_keys(s: Shell, mut b: KeyBinder, mut v: ui.slab.View<Act>) {
+pub fn rk_keys(s: Shell, mut b: KeyBinder, mut v: ui.View<Act>) {
     if !s.reader.open || s.reader.messages.len() == 0 || s.typing || s.covered() || s.folders_open { return }
     // Shift-N: first unread/new message; Shift-L: newest (last) message.
     fixed_letter(mut b, mut v, 'N', Act.ReaderKey { act: RkAct.FirstUnread })
@@ -121,7 +121,7 @@ pub fn rk_keys(s: Shell, mut b: KeyBinder, mut v: ui.slab.View<Act>) {
 }
 
 /// Scrolls the reader so `s.reader.msg_cursor` is visible (`shell.blood` `prepare`).
-pub fn rk_reveal(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell) -> bool needs { ui.WindowHost } {
+pub fn rk_reveal(mut s: Shell, mut w: ui.Scene<Act>, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
     if !s.reader.msg_reveal { return false }
     s.reader.msg_reveal = false
     if !s.reader.open || s.draft.open || s.reader.msg_cursor < 0 { return false }

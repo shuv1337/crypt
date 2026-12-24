@@ -17,7 +17,7 @@ fn sig_test_shell() -> Shell {
 test "signature image settings and exact composer suffix" {
     let s = sig_test_shell()
     let prefs = Prefs {}
-    prefs_decode(mut prefs, prefs_encode(s.prefs))
+    prefs_decode_value(mut prefs, json_value(prefs_encode(s.prefs)))
     assert signature_image(prefs, "MIRA@example.invalid") == SIG_TEST_PNG
     assert signature_attached(s)
     assert wire_command(s, Req { kind: .SendDraft }).contains(SIG_TEST_PNG)
@@ -149,7 +149,7 @@ test "signature image renders in Crypt paper reader without being hidden or fold
     rich_set(mut msg)
     // A page's pictures are known once it is laid out.
     let widths = page.Widths.new()
-    assert page_lay(mut msg, page.Pane { w: 720.0, pal: paper.palette(false) }, page.Faces {}, mut widths, page.TableMeasure {})
+    provide { page.Measure = page.TableMeasureLayer(1.0) } { assert page_lay(mut msg, page.Pane { w: 720.0, pal: paper.palette(false) }, page.Faces {}, mut widths) }
     assert msg.rich
     assert !msg.quote.found
     assert pic_wants(msg.doc).len() == 1
@@ -352,7 +352,7 @@ test "pump dispatches Work.CheckIncoming when idle and due without setting waiti
         s.clock.now_ms = 200_000
         s.next_incoming = 150_000
         s.dir.network = "Unmetered"
-        let w = ui.slab.Window.open<Act>(64, 800.0, 600.0)
+        let w = ui.Scene.open<Act>(64, 800.0, 600.0)
         let cmds = std.sync.Channel.new<Work>(4)
         let ro_cmds = std.sync.Channel.new<Work>(1)
         let evs = std.sync.Channel.new<MailEvent>(4)
@@ -393,7 +393,7 @@ priv layer GmailSameMessage: provider.MailWire {
     fn write(conn: u64, bytes: [u8], timeout_ms: u64) fails { provider.WireFault } {}
     fn read(conn: u64, max: u64, timeout_ms: u64) -> Vec<u8> fails { provider.WireFault } {
         let body = "{\"id\":\"m1\",\"threadId\":\"t1\",\"labelIds\":[\"INBOX\"],\"internalDate\":\"1700000000000\"}"
-        std.text.to_bytes("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n${body}")
+        std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n${body}")
     }
     fn close(conn: u64) {}
 }
@@ -413,7 +413,7 @@ test "a first sync paused for another account goes on from the messages it store
             host: "gmail.googleapis.com", port: 443, smtp_host: "", smtp_port: 0,
             send: false, write: false, folder: "INBOX",
         }
-        let raw = std.text.to_bytes("From: a@example.invalid\r\nSubject: One\r\n\r\nBody\r\n")
+        let raw = std.bytes.of_str("From: a@example.invalid\r\nSubject: One\r\n\r\nBody\r\n")
         let result = Transfer {}
         prepare_pull(mut db, gmail)?
         let page = post.SyncBatch { account: "g", reset: true, end: .More { cursor: "list:5:" } }

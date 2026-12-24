@@ -3,21 +3,21 @@ namespace crypt
 /// The guide lists what `draw_keys` binds (keys.blood). A command's line shows the key the
 /// person's keymap gives it (keymap.blood): a preset's, or their own. A fixed key's line shows
 /// the key itself.
-fn guide_line(mut v: ui.slab.View<Act>, k: Look, name: str, caps: str) {
-    let row = v.aligned(name, .Fill, .Fixed(29.0), 8.0, .Center)
+fn guide_line(mut v: ui.View<Act>, k: Look, name: str, caps: str) {
+    let row = v.open_row(name, ui.Box { w: .Fill, h: .Fixed(29.0), gap: 8.0, align: .Center })
     line(mut v, "name", name, .Fill, 18.0, font(PT_META, ui.FACE_REGULAR), k.text)
     pal_caps(k, caps, mut v)
     v.end(move row)
 }
 
 /// A command's line: its name and its first key. A command whose keys are off has no line.
-fn guide_cmd(mut v: ui.slab.View<Act>, k: Look, m: Keymap, id: str) {
+fn guide_cmd(mut v: ui.View<Act>, k: Look, m: Keymap, id: str) {
     let caps = keymap_hint(m, id)
     if caps == "" { return }
     guide_line(mut v, k, keymap_label(id), caps)
 }
 
-fn guide_browse(mut v: ui.slab.View<Act>, k: Look, m: Keymap) {
+fn guide_browse(mut v: ui.View<Act>, k: Look, m: Keymap) {
     guide_cmd(mut v, k, m, "next")
     guide_cmd(mut v, k, m, "previous")
     guide_cmd(mut v, k, m, "open")
@@ -36,7 +36,7 @@ fn guide_browse(mut v: ui.slab.View<Act>, k: Look, m: Keymap) {
     guide_line(mut v, k, "Settings", "⌘ ,")
 }
 
-fn guide_mail(mut v: ui.slab.View<Act>, k: Look, m: Keymap) {
+fn guide_mail(mut v: ui.View<Act>, k: Look, m: Keymap) {
     guide_cmd(mut v, k, m, "archive")
     extra_guide_mail(mut v, k)
     guide_cmd(mut v, k, m, "star")
@@ -55,7 +55,7 @@ fn guide_mail(mut v: ui.slab.View<Act>, k: Look, m: Keymap) {
     guide_cmd(mut v, k, m, "watch")
 }
 
-fn guide_write(mut v: ui.slab.View<Act>, k: Look, m: Keymap) {
+fn guide_write(mut v: ui.View<Act>, k: Look, m: Keymap) {
     guide_cmd(mut v, k, m, "compose")
     guide_cmd(mut v, k, m, "reply")
     guide_cmd(mut v, k, m, "reply_all")
@@ -80,7 +80,7 @@ fn guide_write(mut v: ui.slab.View<Act>, k: Look, m: Keymap) {
     guide_line(mut v, k, "Close draft", "Esc")
 }
 
-fn guide_read(mut v: ui.slab.View<Act>, k: Look, m: Keymap) {
+fn guide_read(mut v: ui.View<Act>, k: Look, m: Keymap) {
     guide_cmd(mut v, k, m, "next_message")
     if keymap_overridden(m, "previous_message") || keymap_overridden(m, "pin") {
         guide_cmd(mut v, k, m, "previous_message")
@@ -114,7 +114,7 @@ fn place_caps(p: Place) -> str {
 
 /// Opening folders with G gives the second key to the folders alone.
 /// In particular # and ! navigate here; they never act on the row behind.
-fn folder_shortcuts(s: Shell, mut v: ui.slab.View<Act>, k: Look, show: bool) {
+fn folder_shortcuts(s: Shell, mut v: ui.View<Act>, k: Look, show: bool) {
     for i in 0..s.dir.places.len() {
         let place = s.dir.places[i]
         if !place.unified { break }
@@ -137,13 +137,13 @@ fn folder_shortcuts(s: Shell, mut v: ui.slab.View<Act>, k: Look, show: bool) {
     extra_go_shortcuts(s, mut v, k, show)
 }
 
-fn guide_section(mut v: ui.slab.View<Act>, k: Look, title: str) {
-    let row = v.aligned(title, .Fill, .Fixed(36.0), 0.0, .Center)
+fn guide_section(mut v: ui.View<Act>, k: Look, title: str) {
+    let row = v.open_row(title, ui.Box { w: .Fill, h: .Fixed(36.0), gap: 0.0, align: .Center })
     label(mut v, "title", title, font(PT_CONTROL, ui.FACE_SEMIBOLD), k.text)
     v.end(move row)
 }
 
-fn guide_left(s: Shell, mut v: ui.slab.View<Act>, k: Look) {
+fn guide_left(s: Shell, mut v: ui.View<Act>, k: Look) {
     guide_section(mut v, k, "Navigate")
     guide_browse(mut v, k, s.prefs.keymap)
     // The text size's chords, where the window can take one (text_size_view.blood).
@@ -153,7 +153,7 @@ fn guide_left(s: Shell, mut v: ui.slab.View<Act>, k: Look) {
     guide_write(mut v, k, s.prefs.keymap)
 }
 
-fn guide_right(s: Shell, mut v: ui.slab.View<Act>, k: Look) {
+fn guide_right(s: Shell, mut v: ui.View<Act>, k: Look) {
     guide_section(mut v, k, "Organize")
     guide_mail(mut v, k, s.prefs.keymap)
     v.spacer("gap-right", .Fill, .Fixed(16.0))
@@ -165,7 +165,7 @@ fn guide_right(s: Shell, mut v: ui.slab.View<Act>, k: Look) {
     folder_shortcuts(s, mut v, k, true)
 }
 
-fn draw_shortcuts(s: Shell, k: Look, mut v: ui.slab.View<Act>) {
+fn draw_shortcuts(s: Shell, k: Look, mut v: ui.View<Act>) {
     let width = std.num.min<f32>(720.0, ui.nonneg_f32(s.vw - 40.0))
     let wide = width >= 612.0
     let side = ui.nonneg_f32((s.vw - width) * 0.5)
@@ -173,28 +173,28 @@ fn draw_shortcuts(s: Shell, k: Look, mut v: ui.slab.View<Act>) {
     let top = ui.nonneg_f32((s.vh - height) * 0.5)
     let layer = sheet_layer(mut v, "shortcuts", k)
     let _ = pane_hit(mut v, "close", "Close keyboard shortcuts", ui.Color.clear(), ui.Color.clear(), s.hover, 0.0, .Shortcuts)
-    let pad = v.col("position", .Fill, .Fill, 0.0)
-    v.pad(insets(side, top, side, top))
-    let sheet = v.col("sheet", .Fill, .Fill, 0.0)
-    v.style(sheet_style(k))
+    let pad = v.open_col("position", ui.Box { w: .Fill, h: .Fill, gap: 0.0 })
+    paper.v_pad(mut v, insets(side, top, side, top))
+    let sheet = v.open_col("sheet", ui.Box { w: .Fill, h: .Fill, gap: 0.0 })
+    paper.v_style(mut v, sheet_style(k))
     v.describe_dialog()
     v.describe(0, "Keyboard shortcuts")
-    let title = v.aligned("title", .Fill, .Fixed(58.0), 0.0, .Center)
-    v.pad(insets(24.0, 0.0, 24.0, 0.0))
+    let title = v.open_row("title", ui.Box { w: .Fill, h: .Fixed(58.0), gap: 0.0, align: .Center })
+    paper.v_pad(mut v, insets(24.0, 0.0, 24.0, 0.0))
     label(mut v, "heading", "Keyboard shortcuts", font(17.0, ui.FACE_SEMIBOLD), k.text)
     v.spacer("gap", .Fill, .Hug)
-    let close = v.stack("escape", .Fixed(42.0), .Fixed(32.0))
+    let close = v.open_stack("escape", ui.Box { w: .Fixed(42.0), h: .Fixed(32.0) })
     let _ = pane_hit(mut v, "button", "Close keyboard shortcuts", ui.Color.clear(), k.sheet_lift, s.hover, R_SHEET_ROW, .Shortcuts)
-    let cap = v.aligned("key", .Fill, .Fill, 0.0, .Center)
+    let cap = v.open_row("key", ui.Box { w: .Fill, h: .Fill, gap: 0.0, align: .Center })
     v.decorative()
-    v.pad(insets(4.0, 0.0, 0.0, 0.0))
+    paper.v_pad(mut v, insets(4.0, 0.0, 0.0, 0.0))
     keycap(mut v, "esc", "Esc", k)
     v.end(move cap)
     v.end(move close)
     v.end(move title)
     rule(mut v, "separator", k.hair)
-    let body = v.scroll("all", .Fill, .Fill, 0.0)
-    v.pad(insets(24.0, 6.0, 24.0, 20.0))
+    let body = v.open_scroll("all", ui.Box { w: .Fill, h: .Fill, gap: 0.0 })
+    paper.v_pad(mut v, insets(24.0, 6.0, 24.0, 20.0))
     if shelf_showing(s) {
         guide_section(mut v, k, "Files")
         guide_line(mut v, k, "Preview file", "Space")
@@ -212,11 +212,11 @@ fn draw_shortcuts(s: Shell, k: Look, mut v: ui.slab.View<Act>) {
         guide_line(mut v, k, "Close preview", "Space")
         guide_line(mut v, k, "Back", "Esc")
     } else if wide {
-        let columns = v.row("columns", .Fill, .Hug, 46.0)
-        let left = v.col("left", .Fill, .Hug, 0.0)
+        let columns = v.open_row("columns", ui.Box { w: .Fill, h: .Hug, gap: 46.0 })
+        let left = v.open_col("left", ui.Box { w: .Fill, h: .Hug, gap: 0.0 })
         guide_left(s, mut v, k)
         v.end(move left)
-        let right = v.col("right", .Fill, .Hug, 0.0)
+        let right = v.open_col("right", ui.Box { w: .Fill, h: .Hug, gap: 0.0 })
         guide_right(s, mut v, k)
         v.end(move right)
         v.end(move columns)

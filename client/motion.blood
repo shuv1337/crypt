@@ -21,8 +21,7 @@ const MOT_STEP_MS: u64 = 8
 
 /// Runs a capture with the steps it is to be filmed in.
 pub fn motion_main() -> u8
-    needs { provider.NativeMail, provider.MailWire, ui.WindowHost, NativeDesktop, NativeKeychain, NativeBg, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Env, std.sys.Net, std.sys.Poll,
-            std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Zone, std.sys.Dns, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Sleep, std.sys.Signals } {
+    needs { provider.NativeMail, provider.MailWire, ui.WindowHost, NativeDesktop, NativeKeychain, NativeBg, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Signals } {
     let .Some(l) = parse_launch() else { usage(); return 2 }
     l.motion = std.sys.Env.var("CRYPT_MOTION") ?? ""
     if !(l.mode is .Capture) || l.profile == "" || l.online || l.motion == "" { return 2 }
@@ -38,7 +37,7 @@ struct Motion {
 }
 
 /// The steps `l.motion` names, after a capture's gestures. False when one can't be read or drawn.
-fn motion_run(l: Launch, mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell, mut p: Pump, now: u64, ns: u64,
+fn motion_run(l: Launch, mut s: Shell, mut w: ui.Scene<Act>, mut sh: ui.Window, mut p: Pump, now: u64, ns: u64,
               tx: std.sync.Sink<Work>, ro_tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
               fetch: std.sync.Sink<PhotoJob>, loaded: std.sync.Channel<PhotoReply>,
               look: std.sync.Sink<PhotoLook>, known: std.sync.Channel<PhotoKnown>) -> bool
@@ -102,7 +101,7 @@ fn motion_click(at: str) -> Option<Gesture> {
 }
 
 /// One turn of the window's loop, `dt` later.
-priv fn motion_step(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell, mut p: Pump, mut at: Motion, dt: u64,
+priv fn motion_step(mut s: Shell, mut w: ui.Scene<Act>, mut sh: ui.Window, mut p: Pump, mut at: Motion, dt: u64,
               tx: std.sync.Sink<Work>, ro_tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
               fetch: std.sync.Sink<PhotoJob>, loaded: std.sync.Channel<PhotoReply>,
               look: std.sync.Sink<PhotoLook>, known: std.sync.Channel<PhotoKnown>) -> bool

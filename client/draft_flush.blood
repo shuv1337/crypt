@@ -26,7 +26,7 @@ fn draft_error(fault: provider.ProviderError) -> post.DraftOutcome {
 }
 
 fn draft_finish(mut db: sqlite.Db, job: post.DraftJob, answer: post.DraftOutcome, mut result: Transfer) -> bool
-    needs { sqlite.SqliteSys, std.sys.Time } fails { sqlite.SqliteError, post.Fault } {
+    needs { sqlite.SqliteSys, std.sys.Clock } fails { sqlite.SqliteError, post.Fault } {
     let _ = post.draft_jobs_finish(mut db, job.id, job.attempt, answer, wall_ms())?
     if (answer is .Saved { .. } | .Retired) || (answer is .Gone && job.work is .Retire) {
         result.drafts += 1
@@ -70,7 +70,7 @@ fn google_draft(mut link: provider.GmailLink, login: SignIn, job: post.DraftJob,
 }
 
 fn flush_google_drafts(mut db: sqlite.Db, mut link: provider.GmailLink, login: SignIn, mut result: Transfer, scope: post.DraftScope)
-    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time } fails { sqlite.SqliteError, post.Fault } {
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock } fails { sqlite.SqliteError, post.Fault } {
     let limit: u64 = if scope is .Save { .. } { 1 } else { DRAFT_BATCH }
     for _i in 0..limit {
         let .Some(job) = post.draft_jobs_claim(mut db, login.account, wall_ms(), scope)? else { break }
@@ -142,7 +142,7 @@ fn imap_draft(mut link: provider.ImapLink, job: post.DraftJob, previous: Option<
 }
 
 fn flush_imap_drafts(mut db: sqlite.Db, mut link: provider.ImapLink, login: SignIn, mut result: Transfer, scope: post.DraftScope)
-    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time } fails { sqlite.SqliteError, post.Fault } {
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock } fails { sqlite.SqliteError, post.Fault } {
     let limit: u64 = if scope is .Save { .. } { 1 } else { DRAFT_BATCH }
     for _i in 0..limit {
         let .Some(job) = post.draft_jobs_claim(mut db, login.account, wall_ms(), scope)? else { break }
@@ -159,7 +159,7 @@ fn flush_imap_drafts(mut db: sqlite.Db, mut link: provider.ImapLink, login: Sign
 
 /// A draft-only session never applies flags or releases a submission.
 fn provider_drafts(mut db: sqlite.Db, sessions: Vec<SignIn>, account: str, scope: post.DraftScope) -> Transfer
-    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
     for login in sessions {
         if login.account != account { continue }
@@ -186,7 +186,7 @@ fn provider_drafts(mut db: sqlite.Db, sessions: Vec<SignIn>, account: str, scope
 
 /// CleanDrafts only retires due provider copies.
 fn clean_drafts(mut db: sqlite.Db, sessions: Vec<SignIn>, account: str) -> str
-    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
     let result = provider_drafts(mut db, sessions, account, .Retire)?
     if result.unresolved != 0 && result.drafts == 0 { fail post.stale() }
@@ -197,10 +197,10 @@ fn clean_drafts(mut db: sqlite.Db, sessions: Vec<SignIn>, account: str) -> str
 /// provider operation can still carry useful status (including a conflict),
 /// so return the draft's actual server state after the handoff.
 fn upload_draft(mut db: sqlite.Db, sessions: Vec<SignIn>, account: str, id: str, revision: i64) -> str
-    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time } {
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock } {
     try {
-        let live = post.path_state(mut db)?
-        if live.path == "Offline" { fail post.offline() }
+        let live = post.path_state(db)
+        if live.offline() { fail post.offline() }
         if live.limited() { fail post.refusal("Unavailable", "limitedNetwork") }
         if !post.draft_can_save(mut db, account, id, revision, wall_ms())? { fail post.stale() }
         let scope = post.DraftScope.Save { id: id.clone(), revision }

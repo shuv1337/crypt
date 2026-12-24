@@ -12,7 +12,7 @@ namespace depot
 pub const PROTOCOL: u64 = 1
 
 /// What `hello` and `/api/info` call this build.
-pub const VERSION: str = "0.3.1"
+pub const VERSION: str = "0.3.2"
 
 /// The largest message either side takes: a WebSocket message or a `/api/command` body.
 pub const FRAME_LIMIT: u64 = 33_554_432
@@ -219,7 +219,7 @@ fn read_envelope(text: [u8]) -> Envelope fails { std.json.Bad, std.Malformed } {
             if e.key == Word.Fits { e.intent = f.value.as_str()? }
         } else if f.key_eq("command") {
             e.commands += 1
-            if e.commands == 1 { e.command = std.bytes.to_str_view(f.value.raw()?)? }
+            if e.commands == 1 { e.command = std.bytes.to_str(f.value.raw()?)? }
         }
     }
     e.trailing = !c.at_end()

@@ -2,7 +2,7 @@ namespace crypt
 
 /// Decode once on the worker. Files go straight from the MIME decoder to
 /// SQLite, without a base64/JSON round trip and without losing the source.
-pub fn import_file(mut db: sqlite.Db, path: str) -> str needs { std.sys.Fs, std.sys.Time, sqlite.SqliteSys } {
+pub fn import_file(mut db: sqlite.Db, path: str) -> str needs { std.sys.Fs, std.sys.Clock, sqlite.SqliteSys } {
     let invalid = "{\"err\":\"Invalid\"}"
     let .Some(raw) = read_bounded(path, MAX_COMMAND) else { return invalid }
     let .Some(m) = letter.decode(raw.view_of()) else { return invalid }
@@ -24,6 +24,7 @@ pub fn import_file(mut db: sqlite.Db, path: str) -> str needs { std.sys.Fs, std.
         post.import_original(mut db, mail, raw.view_of(), m.id, m.references, now)?
         "{\"ok\":\"Configured\"}"
     } catch {
+        post.Fault { kind: .Busy, .. } => "{\"err\":\"Busy\"}"
         post.Fault { .. } => invalid
         sqlite.SqliteError { .. } => "{\"err\":\"Storage\"}"
     }

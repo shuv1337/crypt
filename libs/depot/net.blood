@@ -42,7 +42,7 @@ pub struct Sockets {
     priv hooks_listener: i32 = -1
     /// Each slot's descriptor, `-1` while the slot is free.
     priv fds: Vec<i32>
-    /// The readiness each slot is watched for (`std.sys.READABLE | std.sys.WRITABLE`).
+    /// The readiness each slot is watched for (`POLL_READ | POLL_WRITE`).
     priv watching: Vec<u8>
     priv free: Vec<u64>
     /// Slots released this turn: reusable only after `end_turn`.
@@ -67,7 +67,7 @@ pub fn Sockets.open(listener: std.os.Fd, max: u64) -> Sockets needs { std.sys.Ne
     std.sys.Net.set_nonblocking(listener, true)?
     let poll: std.sys.Poller = std.sys.Poll.open()?
     try {
-        std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: 0 }, std.sys.interest(std.sys.READABLE))?
+        std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
     } catch {
         err => {
             std.sys.Poll.close(mut poll) ?? ()
@@ -87,7 +87,7 @@ pub fn Sockets.watch_hooks_raw(mut s: Sockets, raw: i32) needs { std.sys.Net, st
     let f: std.os.Fd = std.os.from_raw(raw)
     defer { let _ = std.os.into_raw(move f) }
     std.sys.Net.set_nonblocking(f, true)?
-    std.sys.Poll.register(mut s.poll, raw, std.sys.Token { raw: NET_TOKEN_HOOKS }, std.sys.interest(std.sys.READABLE))?
+    std.sys.Poll.register(mut s.poll, raw, std.sys.Token { raw: NET_TOKEN_HOOKS }, std.sys.Interest.of(.Readable))?
     s.hooks_listener = raw
 }
 
@@ -106,7 +106,7 @@ pub fn Sockets.wait(mut s: Sockets, now_ms: u64, until_ms: Option<u64>) -> u64 n
     let delay: Option<u64> = if until_ms is .Some(at) { .Some(at.saturating_sub(now_ms)) } else { .None }
     if s.listener >= 0 && s.resume_ms != 0 && now_ms >= s.resume_ms {
         s.resume_ms = try {
-            std.sys.Poll.register(mut s.poll, s.listener, std.sys.Token { raw: NET_TOKEN_MAIN }, std.sys.interest(std.sys.READABLE))?
+            std.sys.Poll.register(mut s.poll, s.listener, std.sys.Token { raw: NET_TOKEN_MAIN }, std.sys.Interest.of(.Readable))?
             0
         } catch {
             std.sys.IoError { .. } => now_ms.checked_add(NET_RETRY_MS) ?? std.u64.MAX
@@ -114,7 +114,7 @@ pub fn Sockets.wait(mut s: Sockets, now_ms: u64, until_ms: Option<u64>) -> u64 n
     }
     if s.hooks_listener >= 0 && s.hooks_resume_ms != 0 && now_ms >= s.hooks_resume_ms {
         s.hooks_resume_ms = try {
-            std.sys.Poll.register(mut s.poll, s.hooks_listener, std.sys.Token { raw: NET_TOKEN_HOOKS }, std.sys.interest(std.sys.READABLE))?
+            std.sys.Poll.register(mut s.poll, s.hooks_listener, std.sys.Token { raw: NET_TOKEN_HOOKS }, std.sys.Interest.of(.Readable))?
             0
         } catch {
             std.sys.IoError { .. } => now_ms.checked_add(NET_RETRY_MS) ?? std.u64.MAX
@@ -183,7 +183,7 @@ fn net_accept_from(mut s: Sockets, which: i32, hooks: bool, now_ms: u64) -> Acce
         }
         let slot: u64 = if s.free.len() > 0 { s.free[s.free.len() - 1] } else { s.fds.len() }
         try {
-            std.sys.Poll.register(mut s.poll, raw, std.sys.Token { raw: slot + NET_TOKEN_PEER_BASE }, std.sys.interest(std.sys.READABLE))?
+            std.sys.Poll.register(mut s.poll, raw, std.sys.Token { raw: slot + NET_TOKEN_PEER_BASE }, std.sys.Interest.of(.Readable))?
         } catch {
             std.sys.IoError { .. } => {
                 std.sys.Net.close(move std.os.from_raw(raw)) ?? ()
@@ -193,11 +193,11 @@ fn net_accept_from(mut s: Sockets, which: i32, hooks: bool, now_ms: u64) -> Acce
         // Only a watched socket consumes a slot.
         if slot == s.fds.len() {
             s.fds.push(raw)
-            s.watching.push(std.sys.READABLE)
+            s.watching.push(POLL_READ)
         } else {
             s.free.truncate(s.free.len() - 1)
             s.fds[slot] = raw
-            s.watching[slot] = std.sys.READABLE
+            s.watching[slot] = POLL_READ
         }
         s.open += 1
         return .Peer { slot }
@@ -286,13 +286,23 @@ pub fn Sockets.write(mut s: Sockets, slot: u64, tx: std.bytes.Bytes, from: u64) 
     net_progress(at - from, .Blocked)
 }
 
-/// Watches `slot` for `bits` (`std.sys.READABLE`, `std.sys.WRITABLE` or both), asking the queue
+/// Watches `slot` for `bits` (`POLL_READ`, `POLL_WRITE` or both), asking the queue
 /// only when that changed. False when the queue refuses: the caller releases the slot.
+const POLL_READ: u8 = 1
+const POLL_WRITE: u8 = 2
+
+priv fn net_interest(bits: u8) -> std.sys.Interest {
+    let out = std.sys.Interest.empty()
+    if (bits & POLL_READ) != 0 { out = out.with(.Readable) }
+    if (bits & POLL_WRITE) != 0 { out = out.with(.Writable) }
+    out
+}
+
 pub fn Sockets.watch(mut s: Sockets, slot: u64, bits: u8) -> bool needs { std.sys.Poll } {
-    if !net_live(s, slot) || bits == 0 || (bits & (std.sys.READABLE | std.sys.WRITABLE)) != bits { return false }
+    if !net_live(s, slot) || bits == 0 || (bits & (POLL_READ | POLL_WRITE)) != bits { return false }
     if s.watching[slot] == bits { return true }
     try {
-        std.sys.Poll.modify(mut s.poll, s.fds[slot], std.sys.Token { raw: slot + NET_TOKEN_PEER_BASE }, std.sys.interest(bits))?
+        std.sys.Poll.modify(mut s.poll, s.fds[slot], std.sys.Token { raw: slot + NET_TOKEN_PEER_BASE }, net_interest(bits))?
     } catch {
         std.sys.IoError { .. } => return false
     }

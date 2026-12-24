@@ -73,30 +73,30 @@ fn emoji_set(text: str, pt: f32) -> EmojiSet {
 }
 
 /// A label with emoji in it, in the box `line` and `label` (tokens.blood) give one without.
-pub fn emoji_line(mut v: ui.slab.View<Act>, key: str, text: str, w: ui.slab.Len, h: ui.slab.Len, f: ui.slab.Font, color: ui.Color) {
+pub fn emoji_line(mut v: ui.View<Act>, key: str, text: str, w: ui.Sizing, h: ui.Sizing, f: ui.Font, color: ui.Color) {
     let pt = f.effective_pt()
     let set = emoji_set(text, pt)
-    let left = ui.slab.Font.aligned(pt, f.face, ui.TextAlign.Left)
-    let cell = v.col(key, w, h, 0.0)
-    v.style(ui.slab.Style { clip_children: true })
-    let across = v.row("across", .Fill, .Hug, 0.0)
+    let left = ui.Font.aligned(pt, f.face, ui.TextAlign.Left)
+    let cell = v.open_col(key, ui.Box { w: w, h: h, gap: 0.0 })
+    paper.v_style(mut v, ui.Style { clip_children: true })
+    let across = v.open_row("across", ui.Box { w: .Fill, h: .Hug, gap: 0.0 })
     if !(f.align is .Left) { v.spacer("before", .Fill, .Fixed(1.0)) }
-    let box = v.stack("t", if f.align is .Left { .Fill } else { .Hug }, .Hug)
-    v.text_box("words", set.words, .Fill, .Hug, left)
+    let box = v.open_stack("t", ui.Box { w: if f.align is .Left { .Fill } else { .Hug }, h: .Hug })
+    v.text_box("words", set.words, .Fill, .Hug, v.style(ui.Style { font: left }))
     ink(mut v, color)
-    let over = v.stack("over", .Fill, .Fixed(pt * EMO_SEEN))
-    v.style(ui.slab.Style { clip_children: true })
+    let over = v.open_stack("over", ui.Box { w: .Fill, h: .Fixed(pt * EMO_SEEN) })
+    paper.v_style(mut v, ui.Style { clip_children: true })
     v.decorative()
     let side = pt * (if pt < EMO_LARGE { EMO_SIDE } else { EMO_SIDE_LARGE })
     for k in 0..std.num.min<u64>(set.at.len(), EMO_MOST) {
         let (a, b, end) = set.at[k]
-        let spot = v.col_ix(k, .Hug, .Hug, 0.0)
-        v.text_box("to", set.words[0..end], .Fill, .Hug, left)
+        let spot = v.open_col_ix(k, ui.Box { w: .Hug, h: .Hug, gap: 0.0 })
+        v.text_box("to", set.words[0..end], .Fill, .Hug, v.style(ui.Style { font: left }))
         // The middle of an emoji is the middle of its line.
-        v.style(ui.slab.Style { ink_color: .Some(ui.Color.clear()), pad: insets(0.0, 0.0, 0.0, (side - pt * EMO_LINE) / 2.0) })
-        let end_of = v.aligned("end", .Fill, .Fixed(0.0), 0.0, .End)
+        paper.v_style(mut v, ui.Style { color: .Some(ui.Color.clear()), pad: insets(0.0, 0.0, 0.0, (side - pt * EMO_LINE) / 2.0) })
+        let end_of = v.open_row("end", ui.Box { w: .Fill, h: .Fixed(0.0), gap: 0.0, align: .End })
         v.spacer("lead", .Fill, .Fixed(0.0))
-        v.icon("emoji", text[a..b], ui.slab.Size { w: side, h: side }, ui.slab.IconSpec { kind: .Emoji, tint: .Native {} })
+        v.icon("emoji", text[a..b], ui.Size { w: side, h: side }, ui.IconSpec { kind: .Emoji, tint: .Native {} })
         v.end(move end_of)
         v.end(move spot)
     }
@@ -109,7 +109,7 @@ pub fn emoji_line(mut v: ui.slab.View<Act>, key: str, text: str, w: ui.slab.Len,
 
 /// The lines `text` breaks into where it is set `width` wide, for a heading with emoji: a label is one line. None when
 /// a word alone is wider.
-fn emoji_lines(text: str, f: ui.slab.Font, width: f32, sh: ui.WindowShell) -> Vec<str> needs { ui.WindowHost } {
+fn emoji_lines(text: str, f: ui.Font, width: f32, sh: ui.Window) -> Vec<str> needs { ui.WindowHost } {
     let out: Vec<str> = []
     let from: u64 = 0
     let to: u64 = 0
@@ -139,7 +139,7 @@ pub struct Heading { of: u64 = 0, lines: Vec<str> = [] }
 
 /// Before a frame (shell.blood `prepare`): the lines of the subject for the column it stands in, `width` wide. True
 /// when they changed.
-pub fn emoji_heading(mut s: Shell, f: ui.slab.Font, width: f32, sh: ui.WindowShell) -> bool needs { ui.WindowHost } {
+pub fn emoji_heading(mut s: Shell, f: ui.Font, width: f32, sh: ui.Window) -> bool needs { ui.WindowHost } {
     if !s.reader.open || !emoji_in(s.reader.title) {
         if s.reader.heading.of != 0 { s.reader.heading = Heading {} }
         return false

@@ -65,7 +65,6 @@ pub struct CheckResult {
 
 /// One request of the service about a test (`ReqKind.Check`). The command's JSON is written
 /// when it is sent (`cd_command`).
-@derive(Clone)
 pub enum CheckAsk {
     /// `{"BeginSendCheck":{"from":…,"to":…,"reply":false}}`, answered `{"Submission":{…}}`:
     /// a first message from account `from` to account `to`'s own address, held.
@@ -82,7 +81,6 @@ pub enum CheckAsk {
 /// number: the directory can be read again between a row's drawing and its press. What is
 /// done with a test once it is in the outbox is the outbox's own (`OutAct.CheckTest`,
 /// `OutAct.CancelTest`, and its "Send this message…").
-@derive(Clone)
 pub enum CheckStep {
     /// The command menu as the accounts a test can be sent from.
     Open
@@ -296,7 +294,7 @@ fn cd_queue(mut s: Shell, from: str, to: str) {
     }
     s.check.queueing = true
     let ask = CheckAsk.Begin { from: from.clone(), to: to.clone() }
-    s.net.queue.push(Req { kind: ReqKind.Check { ask }, epoch: 0, tries: 2 })
+    request_once(mut s, ReqKind.Check { ask })
 }
 
 /// One menu back (Backspace in the menu's empty field): the question to who receives the
@@ -336,7 +334,7 @@ pub fn cd_confirm(mut s: Shell, id: i64) {
 /// Asks once for held test `op` to be discarded.
 fn cd_discard(mut s: Shell, op: i64) {
     if s.out.at(op) is .Some(i) { s.out.items[i].busy = true }
-    s.net.queue.push(Req { kind: ReqKind.Check { ask: CheckAsk.Discard { op } }, epoch: 0, tries: 2 })
+    request_once(mut s, ReqKind.Check { ask: CheckAsk.Discard { op } })
 }
 
 /// "Cancel test" (`OutAct.CancelTest`): the held test is taken back. Nothing is sent, and
@@ -374,13 +372,7 @@ pub fn cd_undo(mut s: Shell, op: i64) -> bool {
 /// The hold's Undo no longer reaches test `op`.
 fn cd_disarm(mut s: Shell, op: i64) {
     if s.check.held == op { s.check.held = 0 }
-    if s.out.undo_id == op { s.out.undo_id = 0 }
-    if s.net.held_send == op {
-        s.net.held_send = 0
-        s.net.held_draft = ""
-        s.net.held_signature = ""
-        if s.notice.does == NoticeDo.UndoSend { s.notice.on = false }
-    }
+    clear_held_send(mut s, op, true)
 }
 
 /// A test just queued, said as the ordinary Send says a held message and with the same

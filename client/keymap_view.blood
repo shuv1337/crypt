@@ -19,37 +19,36 @@ fn kmv_issue_shown(s: Shell) -> bool {
 
 /// One preset in the well of three: a key's face while it is the one in force, else quiet words
 /// on the well's floor (`bcn_cell`).
-fn kmv_cell(s: Shell, k: Look, key: str, preset: KeyPreset, mut v: ui.slab.View<Act>) {
+fn kmv_cell(s: Shell, k: Look, key: str, preset: KeyPreset, mut v: ui.View<Act>) {
     let chosen = s.prefs.keymap.preset == preset
     let weight = if chosen { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }
-    v.button_box(key, keymap_preset_name(preset), .Fill, .Fill, font_mid(PT_META, weight),
-        kmv_act(KeymapAct.Preset { preset, again: false }))
+    v.button_box(key, keymap_preset_name(preset), .Fill, .Fill, v.style(ui.Style { font: font_mid(PT_META, weight) }), kmv_act(KeymapAct.Preset { preset, again: false }))
     let id = v.last_id()
     if chosen {
         let face = key_style(k, false, false, R_CELL)
-        v.style(ui.slab.Style { pad: insets(4.0, 5.0, 4.0, 5.0), focus_for: id, ..face })
+        paper.v_style(mut v, ui.Style { pad: insets(4.0, 5.0, 4.0, 5.0), focus_for: id, ..face })
     } else {
-        v.style(ui.slab.Style {
-            fill_color: .Some(ui.Color.clear()), ink_color: .Some(if id == s.hover { k.text } else { k.muted })
+        paper.v_style(mut v, ui.Style {
+            bg: .Some(ui.Color.clear()), color: .Some(if id == s.hover { k.text } else { k.muted })
             pad: insets(4.0, 5.0, 4.0, 5.0), radius: R_CELL, focus_for: id
         })
     }
-    v.describe(if chosen { ui.slab.SELECTABLE | ui.slab.SELECTED } else { ui.slab.SELECTABLE }, "Shortcut preset")
+    v.describe(if chosen { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "Shortcut preset")
 }
 
 /// The preset row: "Shortcuts" and a 300 pt well of three cells, or the well across the whole
 /// row in a narrow sheet so "Superhuman" never wraps.
-fn kmv_preset(s: Shell, k: Look, inner: f32, mut v: ui.slab.View<Act>) {
+fn kmv_preset(s: Shell, k: Look, inner: f32, mut v: ui.View<Act>) {
     let roomy = inner >= KMV_WIDE_FROM
-    let wide: ui.slab.Len = if roomy { .Fixed(KMV_CELLS_W) } else { .Fill }
-    let row = v.aligned("keymap-preset", .Fill, .Fixed(PRF_ROW_H), 12.0, .Center)
+    let wide: ui.Sizing = if roomy { .Fixed(KMV_CELLS_W) } else { .Fill }
+    let row = v.open_row("keymap-preset", ui.Box { w: .Fill, h: .Fixed(PRF_ROW_H), gap: 12.0, align: .Center })
     if roomy {
         label(mut v, "name", "Shortcuts", font(PT_CONTROL, ui.FACE_REGULAR), k.text)
         v.spacer("gap", .Fill, .Fixed(1.0))
     }
-    let cells = v.row("cells", wide, .Fixed(34.0), 0.0)
+    let cells = v.open_row("cells", ui.Box { w: wide, h: .Fixed(34.0), gap: 0.0 })
     let floor = well_style(k, k.well_sheet, R_WELL)
-    v.style(ui.slab.Style { pad: ui.slab.Insets.all(3.0), ..floor })
+    paper.v_style(mut v, ui.Style { pad: ui.Insets.all(3.0), ..floor })
     kmv_cell(s, k, "crypt", KeyPreset.Crypt, mut v)
     kmv_cell(s, k, "gmail", KeyPreset.Gmail, mut v)
     kmv_cell(s, k, "superhuman", KeyPreset.Superhuman, mut v)
@@ -58,14 +57,14 @@ fn kmv_preset(s: Shell, k: Look, inner: f32, mut v: ui.slab.View<Act>) {
 }
 
 /// The row that opens the shortcut editor, with a count of changed commands when any are.
-fn kmv_open(s: Shell, k: Look, mut v: ui.slab.View<Act>) {
+fn kmv_open(s: Shell, k: Look, mut v: ui.View<Act>) {
     let n = s.prefs.keymap.overrides.len()
     let said = if n > 0 { "Customize keyboard shortcuts, ${n} changed" } else { "Customize keyboard shortcuts" }
-    let cell = v.col("keymap-open", .Fill, .Fixed(PRF_ACCOUNT_H), 0.0)
-    let box = v.stack("row", .Fill, .Fill)
+    let cell = v.open_col("keymap-open", ui.Box { w: .Fill, h: .Fixed(PRF_ACCOUNT_H), gap: 0.0 })
+    let box = v.open_stack("row", ui.Box { w: .Fill, h: .Fill })
     let id = hit(mut v, "open", said, ui.Color.clear(), k.sheet_lift, s.hover, R_SHEET_ROW, kmv_act(KeymapAct.Menu))
     let tone = if id == s.hover { k.text } else { k.muted }
-    let words = v.aligned("words", .Fill, .Fill, 8.0, .Center)
+    let words = v.open_row("words", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center })
     v.decorative()
     symbol(mut v, "glyph", "keyboard", 16.0, 13.0, tone)
     line(mut v, "name", "Customize shortcuts…", .Fill, LH_CONTROL, font(PT_CONTROL, ui.FACE_MEDIUM), tone)
@@ -78,13 +77,13 @@ fn kmv_open(s: Shell, k: Look, mut v: ui.slab.View<Act>) {
 }
 
 /// The row that drops every custom shortcut back to the active preset.
-fn kmv_reset(s: Shell, k: Look, mut v: ui.slab.View<Act>) {
+fn kmv_reset(s: Shell, k: Look, mut v: ui.View<Act>) {
     let name = keymap_preset_name(s.prefs.keymap.preset)
-    let cell = v.col("keymap-reset", .Fill, .Fixed(PRF_ACCOUNT_H), 0.0)
-    let box = v.stack("row", .Fill, .Fill)
+    let cell = v.open_col("keymap-reset", ui.Box { w: .Fill, h: .Fixed(PRF_ACCOUNT_H), gap: 0.0 })
+    let box = v.open_stack("row", ui.Box { w: .Fill, h: .Fill })
     let id = hit(mut v, "reset", "Reset shortcuts to the ${name} preset", ui.Color.clear(), k.sheet_lift,
         s.hover, R_SHEET_ROW, kmv_act(KeymapAct.Reset { again: false }))
-    let words = v.aligned("words", .Fill, .Fill, 10.0, .Center)
+    let words = v.open_row("words", ui.Box { w: .Fill, h: .Fill, gap: 10.0, align: .Center })
     v.decorative()
     line(mut v, "name", "Reset shortcuts", .Fill, LH_CONTROL, font(PT_CONTROL, ui.FACE_REGULAR),
         if id == s.hover { k.text } else { k.muted })
@@ -102,12 +101,12 @@ pub fn keymap_prefs_height(s: Shell) -> f32 {
 
 /// Settings › Keyboard (`prf_content`): the preset well, any preset refusal, the way into the
 /// shortcut editor, and Reset while any command is changed.
-pub fn keymap_prefs(s: Shell, k: Look, inner: f32, mut v: ui.slab.View<Act>) {
+pub fn keymap_prefs(s: Shell, k: Look, inner: f32, mut v: ui.View<Act>) {
     prf_heading(k, "keyboard", "Keyboard", mut v)
     kmv_preset(s, k, inner, mut v)
     if kmv_issue_shown(s) {
-        let cell = v.col("keymap-issue", .Fill, .Fixed(KMV_ISSUE_H), 0.0)
-        v.pad(insets(0.0, 4.0, 0.0, 0.0))
+        let cell = v.open_col("keymap-issue", ui.Box { w: .Fill, h: .Fixed(KMV_ISSUE_H), gap: 0.0 })
+        paper.v_pad(mut v, insets(0.0, 4.0, 0.0, 0.0))
         line(mut v, "words", s.keydesk.issue, .Fill, LH_ROW, font(PT_META, ui.FACE_REGULAR), k.warn)
         v.end(move cell)
     }

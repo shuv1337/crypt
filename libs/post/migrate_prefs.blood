@@ -56,7 +56,7 @@ priv fn mp_bool(v: std.json.Value, key: str) -> Option<bool> {
 
 priv fn mp_int(v: std.json.Value, key: str) -> Option<i64> {
     match field(v, key) {
-        .Number { value } => try { .Some(std.num.parse_i64(value.text)?) } catch { _ => .None },
+        .Number { value } => try { .Some(std.num.parse_i64(value.text)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None },
         _ => .None,
     }
 }
@@ -583,6 +583,7 @@ pub fn migrate_prefs_write(dst_db_path: str, prefs: MigratedPrefs) -> Vec<str> n
 /// from `src_dir` into `<dst_db_path>.json`.
 pub fn migrate_prefs(src_dir: str, dst_db_path: str) -> Vec<str> needs { sqlite.SqliteSys, std.sys.Fs } {
     let flat_map: Map<str, str> = Map.new()
+    let map_warn: Option<str> = .None
     if (std.sys.Fs.exists(dst_db_path) ?? false) {
         try {
             let db: sqlite.Db = sqlite.Db.open_readonly(dst_db_path)?
@@ -595,9 +596,13 @@ pub fn migrate_prefs(src_dir: str, dst_db_path: str) -> Vec<str> needs { sqlite.
                 }
             }
         } catch {
-            sqlite.SqliteError { .. } => ()
+            sqlite.SqliteError { message, .. } => {
+                map_warn = .Some("Could not read migrated_mailbox_map from ${dst_db_path}: ${message}")
+            }
         }
     }
     let prefs: MigratedPrefs = migrate_prefs_read(src_dir, flat_map)
-    migrate_prefs_write(dst_db_path, prefs)
+    let warnings = migrate_prefs_write(dst_db_path, prefs)
+    if map_warn is .Some(w) { warnings.push(w) }
+    warnings
 }

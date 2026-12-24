@@ -1,0 +1,143 @@
+namespace post
+
+const SY_NOW: u64 = 1_800_000_000_000
+
+test "sy_places, sy_apply, sy_progress, sy_known, flags, removals, and idempotent replay" {
+    provide { sqlite.SqliteSys } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        init(mut db)?
+        let _ = account_put(mut db, Remote {
+            account: "im", kind: .Imap, address: "u@example.invalid", owner: "u@example.invalid", name: "U",
+            imap: Endpoint { host: "imap.example.invalid", port: 993, user: "u" },
+            smtp: Endpoint { host: "smtp.example.invalid", port: 465, user: "u" },
+        }, SY_NOW)?
+
+        let _ = sy_places(mut db, "im", [
+            Place { key: "INBOX", remote: "INBOX", role: .Inbox, name: "Inbox" },
+            Place { key: "Work", remote: "Work", role: .Custom, name: "Work" },
+        ], true, SY_NOW)?
+        assert sy_place_list(mut db, "im")?.len() == 2
+
+        // Partial listing keeps omitted places; complete listing removes them.
+        let _ = sy_places(mut db, "im", [Place { key: "INBOX", remote: "INBOX", role: .Inbox, name: "Inbox" }], false, SY_NOW)?
+        assert sy_place_list(mut db, "im")?.len() == 2
+        let _ = sy_places(mut db, "im", [Place { key: "INBOX", remote: "INBOX", role: .Inbox, name: "Inbox" }], true, SY_NOW)?
+        assert sy_place_list(mut db, "im")?.len() == 1
+
+        // Present reports missing key; More stores cursor.
+        let r1 = sy_apply(mut db, SyncBatch {
+            account: "im", place: "INBOX", validity: 1,
+            items: [.Present { key: "k1" }],
+            end: .More { cursor: "1:1:0" },
+        }, SY_NOW)?
+        assert r1.missing.len() == 1 && r1.missing[0] == "k1"
+        assert sy_progress(mut db, "im", "INBOX")?.cursor == "1:1:0"
+
+        // Delivering Mail stores it; replaying is idempotent; Flags updates it; Removed deletes it.
+        let mail = SyncMail {
+            key: "k1", uid: 1, mid: "<m1@example.invalid>", thread: "t1",
+            sender: "S", address: "s@example.invalid", to: "u@example.invalid",
+            subject: "Hi", date: SY_NOW.to_i64(), text: "Hello", unread: true, starred: false,
+        }
+        let r2 = sy_apply(mut db, SyncBatch {
+            account: "im", place: "INBOX", validity: 1,
+            items: [.Mail { mail: mail.clone() }],
+            end: .Complete { checkpoint: "1:1:10" },
+        }, SY_NOW)?
+        assert r2.stored == 1
+        assert sy_progress(mut db, "im", "INBOX")?.checkpoint == "1:1:10"
+        assert sy_known(mut db, "im", "INBOX")?.len() == 1
+
+        let r_dup = sy_apply(mut db, SyncBatch {
+            account: "im", place: "INBOX", validity: 1,
+            items: [.Mail { mail }],
+            end: .Open,
+        }, SY_NOW)?
+        assert r_dup.stored == 0
+
+        let _ = sy_apply(mut db, SyncBatch {
+            account: "im", place: "INBOX", validity: 1,
+            items: [.Flags { key: "k1", unread: false, starred: true }],
+            end: .Open,
+        }, SY_NOW)?
+        let known = sy_known(mut db, "im", "INBOX")?
+        assert known.len() == 1 && !known[0].unread && known[0].starred
+
+        let r_rem = sy_apply(mut db, SyncBatch {
+            account: "im", place: "INBOX", validity: 1,
+            items: [.Removed { key: "k1" }],
+            end: .Open,
+        }, SY_NOW)?
+        assert r_rem.removed == 1 && sy_known(mut db, "im", "INBOX")?.len() == 0
+    }
+}
+
+test "sync_places preserves IMAP hierarchy delimiters (dot, NIL, literal slash) (#78)" {
+    provide { sqlite.SqliteSys } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        init(mut db)?
+        let _ = account_put(mut db, Remote {
+            account: "hov", kind: .Imap, address: "u@hover.invalid", owner: "u@hover.invalid", name: "H",
+            imap: Endpoint { host: "mail.hover.invalid", port: 993, user: "u" },
+            smtp: Endpoint { host: "mail.hover.invalid", port: 465, user: "u" },
+        }, SY_NOW)?
+
+        let _ = sync_places(mut db, "hov", [
+            Place { key: "INBOX", remote: "INBOX", role: .Inbox, name: "Inbox", delimiter: .Some(".") },
+            Place { key: "k_tr", remote: "Travel", role: .Custom, name: "Travel", delimiter: .Some(".") },
+            Place { key: "k_26", remote: "Travel.2026", role: .Custom, name: "Travel.2026", delimiter: .Some(".") },
+            Place { key: "k_rm", remote: "Travel.2026.Rome", role: .Custom, name: "Travel.2026.Rome", delimiter: .Some(".") },
+            Place { key: "k_q", remote: "Travel.Q1/Q2", role: .Custom, name: "Travel.Q1/Q2", delimiter: .Some(".") },
+            Place { key: "k_nil", remote: "Flat/Name", role: .Custom, name: "Flat/Name", delimiter: .Some("") },
+            Place { key: "k_fl", remote: "Flat", role: .Custom, name: "Flat", delimiter: .Some("") },
+        ], true, SY_NOW)?
+
+        let out = Out.new()
+        q_directory(mut db, std.json.Value.Null, SY_NOW, mut out)?
+        let dir = out.finish()
+        assert dir.contains("\"name\":\"Travel.2026.Rome\"")
+        assert dir.contains("\"leaf\":\"Rome\",\"depth\":2,\"delimiter\":\".\"")
+        assert dir.contains("\"leaf\":\"Q1/Q2\",\"depth\":1,\"delimiter\":\".\"")
+        assert dir.contains("\"name\":\"Flat/Name\"") && dir.contains("\"leaf\":\"Flat/Name\",\"depth\":0,\"delimiter\":\"\"")
+
+        // Re-syncing with delimiter: None preserves stored delimiters and does not bump revision.
+        let rev_before = revision(mut db)?
+        let _ = sync_places(mut db, "hov", [
+            Place { key: "k_tr", remote: "Travel", role: .Custom, name: "Travel" },
+        ], false, SY_NOW)?
+        assert revision(mut db)? == rev_before
+        let delims = filing_delimiters(mut db)?
+        let tr_id = find_text(mut db, "SELECT id FROM mailboxes WHERE account='hov' AND name='Travel'", [])? ?? ""
+        assert delims.lookup(tr_id) == .Some(".")
+
+        // Updating a delimiter without changing places bumps revision once, then stabilizes.
+        let _ = sync_places(mut db, "hov", [
+            Place { key: "k_fl", remote: "Flat", role: .Custom, name: "Flat", delimiter: .Some("/") },
+        ], false, SY_NOW)?
+        let rev_after = revision(mut db)?
+        assert rev_after == rev_before + 1
+        let _ = sync_places(mut db, "hov", [
+            Place { key: "k_fl", remote: "Flat", role: .Custom, name: "Flat", delimiter: .Some("/") },
+        ], false, SY_NOW)?
+        assert revision(mut db)? == rev_after
+
+        // Assigning a dot-delimited folder to archive clears places.mailbox; delimiter must remain via custom_box.
+        let q_id = find_text(mut db, "SELECT id FROM mailboxes WHERE account='hov' AND name='Travel.Q1/Q2'", [])? ?? ""
+        let f_out = Out.new()
+        let f_args = std.json.decode_value_bytes("{\"account\":\"hov\",\"role\":\"archive\",\"mailbox\":\"${q_id}\"}", 8) ?? std.json.Value.Null
+        filing_set(mut db, f_args, false, SY_NOW, mut f_out)?
+        assert filing_delimiters(mut db)?.lookup(q_id) == .Some(".")
+
+        // complete: true prunes removed places from imap_delimiter.
+        let _ = sync_places(mut db, "hov", [
+            Place { key: "INBOX", remote: "INBOX", role: .Inbox, name: "Inbox", delimiter: .Some(".") },
+        ], true, SY_NOW)?
+        assert get_int(mut db, "SELECT count(*) FROM imap_delimiter WHERE account='hov'", [])? == 1
+
+        // Missing imap_delimiter table (older DB opened read-only) returns empty safely.
+        exec(mut db, "DROP TABLE imap_delimiter", [])?
+        assert filing_delimiters(mut db)?.len() == 0
+    }
+}

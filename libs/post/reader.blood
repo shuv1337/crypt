@@ -39,7 +39,7 @@ priv struct rd_File {
 priv fn rd_thread(mut db: sqlite.Db, key: Key) -> rd_Thread needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     let st = db.prepare("SELECT t.subject, t.category, a.address, t.messages,
         (SELECT count(*) FROM messages m WHERE m.account = t.account AND m.thread = t.id AND m.text <> '')
-        FROM threads t JOIN accounts a ON a.id = t.account WHERE t.account = ?1 AND t.id = ?2")?
+        FROM threads t JOIN accounts a ON a.id = t.account WHERE t.account = ?1 AND t.id = ?2 AND t.messages > 0")?
     defer { let _ = try st.close() }
     bind(mut st, [.Text(key.account.clone()), .Text(key.id.clone())])?
     if !st.step()? { fail invalid() }

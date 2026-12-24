@@ -42,32 +42,32 @@ pub fn glance_shown(s: Shell, msg: Message) -> bool {
 }
 
 /// The fact `msg` carries, in the open column over its text, `measure` wide.
-pub fn draw_glance(s: Shell, k: Look, msg: Message, measure: f32, mut v: ui.slab.View<Act>) {
+pub fn draw_glance(s: Shell, k: Look, msg: Message, measure: f32, mut v: ui.View<Act>) {
     if !glance_shown(s, msg) { return }
     let room = ui.nonneg_f32(measure - GLV_GLYPH - GLV_GAP)
     let said = glance_said(msg.glance, rd_sender(msg), s.clock, room)
     if said.title.len() == 0 { return }
-    let box = v.row("glance", .Fill, .Hug, GLV_GAP)
-    v.pad(insets(0.0, 0.0, 0.0, GLV_UNDER))
+    let box = v.open_row("glance", ui.Box { w: .Fill, h: .Hug, gap: GLV_GAP })
+    paper.v_pad(mut v, insets(0.0, 0.0, 0.0, GLV_UNDER))
     v.describe(0, said.label)
     // The glyph sits on the fact's first line.
-    let mark = v.col("mark", .Fixed(GLV_GLYPH), .Hug, 0.0)
-    v.pad(insets(0.0, 3.0, 0.0, 0.0))
+    let mark = v.open_col("mark", ui.Box { w: .Fixed(GLV_GLYPH), h: .Hug, gap: 0.0 })
+    paper.v_pad(mut v, insets(0.0, 3.0, 0.0, 0.0))
     symbol(mut v, "glyph", glv_glyph(msg.glance), GLV_GLYPH, 13.0, k.muted)
     v.end(move mark)
-    let words = v.col("words", .Fill, .Hug, GLV_PITCH)
-    v.text_box("fact", said.title, .Fill, .Hug, font(PT_BODY, ui.FACE_SEMIBOLD))
+    let words = v.open_col("words", ui.Box { w: .Fill, h: .Hug, gap: GLV_PITCH })
+    v.text_box("fact", said.title, .Fill, .Hug, v.style(ui.Style { font: font(PT_BODY, ui.FACE_SEMIBOLD) }))
     ink(mut v, k.text)
     if said.detail.len() > 0 {
-        v.text_box("detail", said.detail, .Fill, .Hug, font(PT_BODY, ui.FACE_REGULAR))
+        v.text_box("detail", said.detail, .Fill, .Hug, v.style(ui.Style { font: font(PT_BODY, ui.FACE_REGULAR) }))
         ink(mut v, k.body)
     }
     if said.place.len() > 0 {
-        v.text_box("place", said.place, .Fill, .Hug, font(PT_BODY, ui.FACE_REGULAR))
+        v.text_box("place", said.place, .Fill, .Hug, v.style(ui.Style { font: font(PT_BODY, ui.FACE_REGULAR) }))
         ink(mut v, k.body)
     }
     if said.quiet.len() > 0 {
-        v.text_box("quiet", said.quiet, .Fill, .Hug, font(PT_META, ui.FACE_REGULAR))
+        v.text_box("quiet", said.quiet, .Fill, .Hug, v.style(ui.Style { font: font(PT_META, ui.FACE_REGULAR) }))
         ink(mut v, k.muted)
     }
     v.end(move words)

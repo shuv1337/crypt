@@ -1,0 +1,84 @@
+namespace provider
+
+test "smtp_strip_bcc drops outer, folded, and mixed-case Bcc headers while keeping body text" {
+    let raw = b"From: a@example.invalid\r\nbCc: hidden@example.invalid,\r\n\tsecond@example.invalid\r\nTo: b@example.invalid\r\nSubject: Hi\r\n\r\nBcc: visible-in-body@example.invalid\r\n"
+    let .Some(cleaned) = smtp_strip_bcc(raw) else { assert false; return }
+    let text = std.text.from_utf8_slice(cleaned.view_of())?
+    assert !text.contains("hidden@example.invalid") && !text.contains("second@example.invalid")
+    assert text.contains("From: a@example.invalid\r\nTo: b@example.invalid\r\nSubject: Hi\r\n\r\n")
+    assert text.contains("Bcc: visible-in-body@example.invalid\r\n")
+    assert smtp_strip_bcc(b"From: a@example.invalid\r\nno separator") is .None
+}
+
+test "smtp_dot_stuff doubles leading dots only and smtp_classify maps status codes" {
+    let stuffed = smtp_dot_stuff(b".first\r\nmid.dot\r\n..two\r\nok")
+    let stext = std.text.from_utf8_slice(stuffed.view_of())?
+    assert stext.starts_with("..first\r\nmid.dot\r\n...two\r\nok")
+
+    assert smtp_classify(535, "5.7.139", "SmtpClientAuthentication is disabled") == .SendRejected(.SubmissionDisabled)
+    assert smtp_classify(535, "5.7.8", "Bad credentials") == .SendRejected(.SignInNeeded)
+    assert smtp_classify(552, "5.3.4", "Message too big") == .SendRejected(.MessageTooLarge)
+    assert smtp_classify(550, "5.1.8", "Bad sender") == .SendRejected(.SenderNotAllowed)
+    assert smtp_classify(550, "5.1.1", "User unknown") == .SendRejected(.RecipientRefused)
+    assert smtp_classify(451, "4.7.1", "Try later") == .SendRejected(.RateLimited { retry_after: .None })
+    assert smtp_classify(421, "", "Service closing") == .Refused
+    assert smtp_classify(500, "", "Syntax error") is .SendRejected(.ServerSaidNo { .. })
+}
+
+test "SmtpSession enforces STARTTLS before auth, aborts on rejected recipient, and tracks uncertain sends" {
+    let s = SmtpSession.new(SmtpConfig { secure: false })
+    s.receive(b"220 mail.example ESMTP\r\n")?
+    let _ = s.take_output()
+    s.receive(b"250-mail.example\r\n250 STARTTLS\r\n")?
+    let out1 = s.take_output()
+    let o1s = std.text.from_utf8_slice(out1.view_of())?
+    assert o1s.starts_with("STARTTLS\r\n")
+    s.receive(b"220 Go ahead\r\n")?
+    assert s.wants_tls() && !s.ready()
+    let refused_auth = try { s.authenticate("PLAIN", b"")?; false } catch { ProviderError.Protocol => true, _ => ? }
+    assert refused_auth
+
+    // After STARTTLS, one rejected recipient must abort without issuing DATA.
+    let s2 = SmtpSession.after_starttls(SmtpConfig { secure: true })
+    let _ = s2.take_output()
+    s2.receive(b"250-mail.example\r\n250-PIPELINING\r\n250 SIZE 10485760\r\n")?
+    assert s2.ready() && s2.size_limit() == .Some(10485760)
+    let env = Envelope { from: "a@example.invalid", to: ["ok@example.invalid", "bad@example.invalid"] }
+    s2.submit(env, b"From: a@example.invalid\r\nTo: ok@example.invalid\r\n\r\nHi\r\n")?
+    let _ = s2.take_output()
+    s2.receive(b"250 OK\r\n")?
+    let _ = s2.take_output()
+    s2.receive(b"250 OK\r\n")?
+    let _ = s2.take_output()
+    let _ = try s2.receive(b"550 5.1.1 User unknown\r\n")
+    let after_rcpt = s2.take_output()
+    let ars = std.text.from_utf8_slice(after_rcpt.view_of())?
+    assert !ars.contains("DATA\r\n")
+    assert s2.delivery() is .Some(.Rejected { .. })
+
+    // Transport close before DATA body completes is NotSent; after final CRLF.CRLF is Uncertain.
+    let s3 = SmtpSession.after_starttls(SmtpConfig { secure: true })
+    let _ = s3.take_output()
+    s3.receive(b"250 mail.example\r\n")?
+    s3.submit(Envelope { from: "a@example.invalid", to: ["b@example.invalid"] }, b"From: a@example.invalid\r\n\r\nHi\r\n")?
+    let _ = s3.take_output()
+    s3.receive(b"250 OK\r\n")?
+    let _ = s3.take_output()
+    s3.transport_closed()
+    assert s3.delivery() is .Some(.NotSent { .. })
+
+    let s4 = SmtpSession.after_starttls(SmtpConfig { secure: true })
+    let _ = s4.take_output()
+    s4.receive(b"250 mail.example\r\n")?
+    s4.submit(Envelope { from: "a@example.invalid", to: ["b@example.invalid"] }, b"From: a@example.invalid\r\n\r\nHi\r\n")?
+    let _ = s4.take_output()
+    s4.receive(b"250 OK\r\n")?
+    let _ = s4.take_output()
+    s4.receive(b"250 OK\r\n")?
+    let _ = s4.take_output()
+    s4.receive(b"354 End data\r\n")?
+    let body_out = s4.take_output()
+    assert body_out.len() > 0
+    s4.transport_closed()
+    assert s4.delivery() is .Some(.Uncertain)
+}

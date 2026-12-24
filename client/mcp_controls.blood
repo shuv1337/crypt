@@ -21,7 +21,7 @@ pub fn mcp_controls_defs(mut out: post.Out) {
     mcpc_pstr(mut out, "account", "", "Account id from list_accounts.")
     mcpc_pint(mut out, "start_ms", false, 0, false, 0, "Start in Unix milliseconds (inclusive).")
     mcpc_pint(mut out, "end_ms", false, 0, false, 0, "End in Unix milliseconds (exclusive).")
-    mcpc_penum(mut out, "format", ["json", "ics"], "Output format (default json).")
+    mcpc_penum(mut out, "format", ["json"], "Output format (json only).")
     mcpc_close(mut out, ["account", "start_ms", "end_ms"], "Mail", "read", false, false)
 
     mcpc_open(mut out, "list_tasks", "List tasks",
@@ -136,9 +136,9 @@ pub fn mcp_controls_defs(mut out: post.Out) {
 /// Dispatches read/state and account/preference control tools.
 pub fn mcp_controls_call(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
     cfg: McpConfig, policy: AgentPolicy, name: str, args: std.json.Value) -> McpCall
-    needs { std.sys.Fs, std.sys.Time, std.sys.Zone } {
+    needs { std.sys.Fs, std.sys.Clock } {
     match name {
-        "current_view" => ctrl_current_view(cfg, args)
+        "current_view" => ctrl_current_view(cfg, policy, args)
         "read_morning_brief" => ctrl_morning_brief(tx, rx, policy, args)
         "list_agenda" => ctrl_list_agenda(tx, rx, policy, args)
         "list_tasks" => ctrl_list_tasks(tx, rx, policy, args)
@@ -165,6 +165,58 @@ pub fn mcp_controls_call(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent
     }
 }
 
+priv fn ctrl_read_prefs_file(pfile: str) -> Result<Option<std.json.Value>, str> needs { std.sys.Fs } {
+    let text = try {
+        let st = std.sys.Fs.stat(pfile)?
+        if !(st.kind is .File) || st.len > 8_388_608 { return .Err("Preferences file is unreadable or too large.") }
+        std.sys.Fs.read_text(pfile)?
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is .NotFound { return .Ok(.None) } else { return .Err("Could not read preferences file.") }
+        std.Malformed { .. } => return .Err("Preferences file is not valid UTF-8.")
+    }
+    let parsed = try { std.json.decode_value_bytes(text, 32)? } catch {
+        std.json.Bad { .. } => return .Err("Preferences file contains malformed JSON.")
+    }
+    if !(parsed is .Object { .. }) { return .Err("Preferences file must contain a JSON object.") }
+    .Ok(.Some(parsed))
+}
+
+/// Validated preference update parsed at the `set_preference` boundary.
+/// `update_channel` is intentionally excluded so agents cannot switch release channels.
+priv enum PrefPatch {
+    AutoImages { on: bool }
+    AutoArchiveSignin { on: bool }
+    File { key: str, value: std.json.Value }
+}
+
+priv fn ctrl_parse_pref_patch(args: std.json.Value) -> Result<PrefPatch, str> {
+    if !mcpc_only(args, ["key", "value"]) { return .Err("Unknown argument for set_preference.") }
+    let .Some(key) = mcpc_str(args, "key", 128) else { return .Err("key must be a string.") }
+    if key.len() == 0 || !mcpc_has(args, "value") { return .Err("key and value are required.") }
+    let val = field(args, "value")
+    if key == "auto_images" {
+        let .Bool { value: on } = val else { return .Err("auto_images must be true or false.") }
+        return .Ok(.AutoImages { on })
+    }
+    if key == "auto_archive_signin_codes" {
+        let .Bool { value: on } = val else { return .Err("auto_archive_signin_codes must be true or false.") }
+        return .Ok(.AutoArchiveSignin { on })
+    }
+    let ok = match key {
+        "dark" | "split" | "group_feed" | "code_done_on_copy" | "alerts" | "menu_bar"
+        | "keep_running" | "auto_sync" | "contact_pictures" | "gravatar" | "sidebar"
+        | "sidebar_all" => val is .Bool { .. }
+        "density" | "split_width" => val is .Number { .. }
+        "layout" | "appearance" | "theme" | "accent" | "text_size" | "alert_for"
+        | "badge" => val is .Str { .. }
+        "sidebar_open" | "pinned_labels" | "signatures" | "snippets" | "spaces" => val is .List { .. }
+        "keys" | "session" => val is .Object { .. }
+        _ => false
+    }
+    if !ok { return .Err("Unknown preference key or invalid value type for \"${key}\".") }
+    .Ok(.File { key, value: val })
+}
+
 priv fn ctrl_prefs_file(cfg: McpConfig) -> str {
     if cfg.prefs_path.len() > 0 { return cfg.prefs_path.clone() }
     if cfg.profile_dir.len() > 0 {
@@ -174,16 +226,26 @@ priv fn ctrl_prefs_file(cfg: McpConfig) -> str {
     ""
 }
 
-priv fn ctrl_current_view(cfg: McpConfig, args: std.json.Value) -> McpCall needs { std.sys.Fs } {
+priv fn ctrl_current_view(cfg: McpConfig, policy: AgentPolicy, args: std.json.Value) -> McpCall needs { std.sys.Fs } {
     if !mcpc_only(args, []) { return .Invalid { sentence: "current_view takes no arguments." } }
-    if view_state_load(cfg.profile_dir) is .Some(snap) {
-        return .Done { json: view_state_json(snap) }
+    let .Some(snap) = view_state_load(cfg.profile_dir) else {
+        return .Done { json: view_state_json(ViewSnapshot {}) }
     }
-    .Done { json: view_state_json(ViewSnapshot {}) }
+    if !policy.scope.is_all() {
+        if ((snap.account.len() > 0 || snap.conversation.len() > 0) && !agent_scope_allows(policy, snap.account))
+            || (snap.mailbox.len() > 0 && !agent_scope_allows_mailbox(policy, snap.mailbox)) {
+            return .Done { json: view_state_json(ViewSnapshot {}) }
+        }
+        if snap.mailbox.len() == 0 || snap.mailbox.starts_with("@") {
+            snap.unread = 0
+            snap.total = 0
+        }
+    }
+    .Done { json: view_state_json(snap) }
 }
 
 priv fn ctrl_morning_brief(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
-    policy: AgentPolicy, args: std.json.Value) -> McpCall needs { std.sys.Time, std.sys.Zone } {
+    policy: AgentPolicy, args: std.json.Value) -> McpCall needs { std.sys.Clock } {
     if !mcpc_only(args, ["account", "since_ms"]) { return .Invalid { sentence: "Unknown argument for read_morning_brief." } }
     let .Some(account) = mcpc_str(args, "account", 256) else { return .Invalid { sentence: "account must be a string." } }
     if account.len() > 0 && !agent_scope_allows(policy, account) {
@@ -236,9 +298,10 @@ priv fn ctrl_list_agenda(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent
     if account.len() == 0 { return .Invalid { sentence: "account is required." } }
     if !agent_scope_allows(policy, account) { return .Refused { sentence: "Account is outside client scope." } }
     let .Some(start_ms) = mcpc_i64(args, "start_ms", -62135596800000) else { return .Invalid { sentence: "start_ms must be an integer." } }
+    if start_ms == std.i64.MAX { return .Invalid { sentence: "start_ms is too large." } }
     let .Some(end_ms) = mcpc_i64(args, "end_ms", start_ms + 1) else { return .Invalid { sentence: "end_ms must be greater than start_ms." } }
-    let .Some(fmt) = mcpc_str(args, "format", 16) else { return .Invalid { sentence: "format must be json or ics." } }
-    if fmt.len() > 0 && fmt != "json" && fmt != "ics" { return .Invalid { sentence: "format must be json or ics." } }
+    let .Some(fmt) = mcpc_str(args, "format", 16) else { return .Invalid { sentence: "format must be json." } }
+    if fmt.len() > 0 && fmt != "json" { return .Invalid { sentence: "Only json format is supported." } }
     let cmd = "{\"Agenda\":{\"accounts\":[${std.json.encode(account)}],\"start_ms\":${start_ms},\"end_ms\":${end_ms}}}"
     let ok = match mcpc_ask(tx, rx, cmd) { .Ok(v) => v, .Err(e) => return e }
     let agenda = field(ok, "Agenda")
@@ -303,7 +366,7 @@ priv fn ctrl_list_drafts(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent
     for i in 0..length(rows) {
         let d = wire_at(rows, i)
         let dacc = wire_string(field(d, "account"))
-        if dacc.len() > 0 && !agent_scope_allows(policy, dacc) { continue }
+        if !agent_scope_allows(policy, dacc) { continue }
         mcpc_write_scrubbed(mut out, d)
     }
     out.end_list()
@@ -369,7 +432,7 @@ priv fn ctrl_list_snoozes(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEven
             k.id = wire_string(field(row, "conversation"))
             if k.id.len() == 0 { k.id = wire_string(field(row, "thread")) }
         }
-        if k.account.len() > 0 && !agent_scope_allows(policy, k.account) { continue }
+        if !agent_scope_allows(policy, k.account) { continue }
         let link = if k.account.len() > 0 && k.id.len() > 0 { mail_link(k, "") } else { Option<str>.None }
         mcpc_write_obj_with_url(mut out, row, link)
     }
@@ -395,7 +458,7 @@ priv fn ctrl_list_follow_ups(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailE
         let acc = wire_string(field(row, "account"))
         if acc.len() == 0 { acc = wire_string(field(row, "a")) }
         let conv = wire_string(field(row, "conversation"))
-        if acc.len() > 0 && !agent_scope_allows(policy, acc) { continue }
+        if !agent_scope_allows(policy, acc) { continue }
         let link = if acc.len() > 0 && conv.len() > 0 { mail_link(Key { account: acc, id: conv }, "") } else { Option<str>.None }
         mcpc_write_obj_with_url(mut out, row, link)
     }
@@ -421,7 +484,7 @@ priv fn ctrl_list_quiet(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>
         if acc.len() == 0 { acc = wire_string(field(row, "a")) }
         let conv = wire_string(field(row, "conversation"))
         if conv.len() == 0 { conv = wire_string(field(row, "thread")) }
-        if acc.len() > 0 && !agent_scope_allows(policy, acc) { continue }
+        if !agent_scope_allows(policy, acc) { continue }
         let link = if acc.len() > 0 && conv.len() > 0 { mail_link(Key { account: acc, id: conv }, "") } else { Option<str>.None }
         mcpc_write_obj_with_url(mut out, row, link)
     }
@@ -440,7 +503,7 @@ priv fn ctrl_list_screened(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEve
     if !(val is .Object { .. }) {
         return .Done { json: "{\"screened\":${mcpc_scrub_json(val)}}" }
     }
-    if policy.scope_all { return .Done { json: mcpc_scrub_json(val) } }
+    if policy.scope.is_all() { return .Done { json: mcpc_scrub_json(val) } }
     let out = post.Out.new()
     out.obj()
     if val is .Object { keys, values } {
@@ -471,22 +534,13 @@ priv fn ctrl_list_screened(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEve
     .Done { json: out.finish() }
 }
 
-priv fn ctrl_simple_read(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
-    args: std.json.Value, cmd: str, answer_key: str, out_key: str) -> McpCall {
-    if !mcpc_only(args, []) { return .Invalid { sentence: "This tool takes no arguments." } }
-    let ok = match mcpc_ask(tx, rx, cmd) { .Ok(v) => v, .Err(e) => return e }
-    let val = field(ok, answer_key)
-    if val is .Object { .. } { return .Done { json: mcpc_scrub_json(val) } }
-    .Done { json: "{\"${out_key}\":${mcpc_scrub_json(val)}}" }
-}
-
 priv fn ctrl_list_rules(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
     policy: AgentPolicy, args: std.json.Value) -> McpCall {
     if !mcpc_only(args, []) { return .Invalid { sentence: "list_rules takes no arguments." } }
     let ok = match mcpc_ask(tx, rx, "\"Rules\"") { .Ok(v) => v, .Err(e) => return e }
     let ap = field(ok, "Autopilot")
     if !(ap is .Object { .. }) { return .Done { json: mcpc_scrub_json(ok) } }
-    if policy.scope_all { return .Done { json: mcpc_scrub_json(ap) } }
+    if policy.scope.is_all() { return .Done { json: mcpc_scrub_json(ap) } }
     let out = post.Out.new()
     out.obj()
     if ap is .Object { keys, values } {
@@ -587,11 +641,11 @@ priv fn ctrl_read_preferences(tx: std.sync.Sink<Work>, rx: std.sync.Channel<Mail
     let pfile = ctrl_prefs_file(cfg)
     let saved = std.json.Value.Null
     if pfile.len() > 0 {
-        let text = try {
-            let st = std.sys.Fs.stat(pfile)?
-            if st.kind is .File && st.len <= 8_388_608 { std.sys.Fs.read_text(pfile)? } else { "" }
-        } catch { _ => "" }
-        if text.len() > 0 { saved = std.json.decode_value_bytes(text, 32) ?? std.json.Value.Null }
+        match ctrl_read_prefs_file(pfile) {
+            .Ok(.Some(v)) => { saved = v }
+            .Ok(.None) => ()
+            .Err(sentence) => return .Refused { sentence: sentence.clone() }
+        }
     }
     let auto_images = false
     let auto_signin = false
@@ -628,8 +682,8 @@ priv fn ctrl_ask_mail(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
             if agent_scope_allows(policy, accs[i]) { kept.push(accs[i].clone()) }
         }
         accounts_json = std.json.encode(kept)
-    } else if !policy.scope_all {
-        accounts_json = std.json.encode(policy.scope_ids)
+    } else if policy.scope is .Only { ids } {
+        accounts_json = std.json.encode(ids)
     }
     let cmd = "{\"Know\":{\"Ask\":{\"question\":${std.json.encode(question)},\"accounts\":${accounts_json}}}}"
     let ok = match mcpc_ask(tx, rx, cmd) { .Ok(v) => v, .Err(e) => return e }
@@ -746,33 +800,30 @@ priv fn ctrl_allow_account_writes(tx: std.sync.Sink<Work>, rx: std.sync.Channel<
 
 priv fn ctrl_set_preference(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
     cfg: McpConfig, args: std.json.Value) -> McpCall needs { std.sys.Fs } {
-    if !mcpc_only(args, ["key", "value"]) { return .Invalid { sentence: "Unknown argument for set_preference." } }
-    let .Some(key) = mcpc_str(args, "key", 128) else { return .Invalid { sentence: "key must be a string." } }
-    if key.len() == 0 || !mcpc_has(args, "value") { return .Invalid { sentence: "key and value are required." } }
-    let val = field(args, "value")
-
-    if key == "auto_images" {
-        let .Bool { value: on } = val else { return .Invalid { sentence: "auto_images must be true or false." } }
-        let _ = match mcpc_ask(tx, rx, "{\"SetAutoImages\":${on}}") { .Ok(v) => v, .Err(e) => return e }
-        return .Done { json: "{\"ok\":true,\"key\":\"auto_images\",\"value\":${on}}" }
+    let patch = match ctrl_parse_pref_patch(args) {
+        .Ok(p) => p
+        .Err(sentence) => return .Invalid { sentence }
     }
-    if key == "auto_archive_signin_codes" {
-        let .Bool { value: on } = val else { return .Invalid { sentence: "auto_archive_signin_codes must be true or false." } }
-        let _ = match mcpc_ask(tx, rx, "{\"SetAutoArchiveSignin\":${on}}") { .Ok(v) => v, .Err(e) => return e }
-        return .Done { json: "{\"ok\":true,\"key\":\"auto_archive_signin_codes\",\"value\":${on}}" }
+    let (key, val) = match patch {
+        .AutoImages { on } => {
+            let _ = match mcpc_ask(tx, rx, "{\"SetAutoImages\":${on}}") { .Ok(v) => v, .Err(e) => return e }
+            return .Done { json: "{\"ok\":true,\"key\":\"auto_images\",\"value\":${on}}" }
+        }
+        .AutoArchiveSignin { on } => {
+            let _ = match mcpc_ask(tx, rx, "{\"SetAutoArchiveSignin\":${on}}") { .Ok(v) => v, .Err(e) => return e }
+            return .Done { json: "{\"ok\":true,\"key\":\"auto_archive_signin_codes\",\"value\":${on}}" }
+        }
+        .File { key, value } => (key, value)
     }
-
     let pfile = ctrl_prefs_file(cfg)
     if pfile.len() == 0 {
         return .Refused { sentence: "No profile preferences file is attached to this in-memory session." }
     }
-    let existing = std.json.Value.Null
-    let text = try {
-        let st = std.sys.Fs.stat(pfile)?
-        if st.kind is .File && st.len <= 8_388_608 { std.sys.Fs.read_text(pfile)? } else { "" }
-    } catch { _ => "" }
-    if text.len() > 0 { existing = std.json.decode_value_bytes(text, 32) ?? std.json.Value.Null }
-    if !(existing is .Object { .. }) { existing = json_value(prefs_encode(Prefs {})) }
+    let existing = match ctrl_read_prefs_file(pfile) {
+        .Ok(.Some(v)) => v
+        .Ok(.None) => json_value(prefs_encode(Prefs {}))
+        .Err(sentence) => return .Refused { sentence: sentence.clone() }
+    }
 
     let out = post.Out.new()
     out.obj()
@@ -783,19 +834,22 @@ priv fn ctrl_set_preference(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEv
             let k = keys.get(i)
             out.key(k)
             if k == key {
-                mcpc_write_scrubbed(mut out, val)
+                out.raw(std.json.encode(val))
                 wrote_key = true
             } else {
-                mcpc_write_scrubbed(mut out, values.get(i))
+                out.raw(std.json.encode(values.get(i)))
             }
         }
     }
     if !wrote_key {
         out.key(key)
-        mcpc_write_scrubbed(mut out, val)
+        out.raw(std.json.encode(val))
     }
     out.end_obj()
     let updated = out.finish()
+    if updated.len() > 8_388_608 {
+        return .Refused { sentence: "Preferences file would exceed the 8 MiB limit." }
+    }
     if !fs_write_atomic_0600(pfile, updated) {
         return .Refused { sentence: "Could not save preferences file." }
     }

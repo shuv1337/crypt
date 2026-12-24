@@ -68,14 +68,14 @@ priv fn google_browser(listener: std.os.Fd, mut attempt: provider.ConsentAttempt
 fn google_connect(mut db: sqlite.Db, mut logins: Vec<SignIn>, move entry: GoogleSignIn, profile_dir: str, demo: bool,
                   rx: std.sync.Channel<Work>, tx: std.sync.Sink<MailEvent>, host: u64,
                   svc_replies: std.sync.Sink<depot.Reply>) -> str
-    needs { NativeKeychain, provider.MailWire, sqlite.SqliteSys, std.sys.Net, std.sys.Poll, std.sys.Time, std.sys.Random, std.sys.Clock, MailWake } {
+    needs { NativeKeychain, provider.MailWire, sqlite.SqliteSys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, MailWake } {
     defer entry.client.wipe()
     let address = entry.address.clone()
     if demo || host == 0 || !letter.mailbox_valid(address) || !login_part(address, 320) || entry.ticket == 0 {
         return google_error("Invalid")
     }
-    let path = post.path_state(mut db) catch { _ => return google_error("Storage") }
-    if path.path == "Offline" { return google_error("Offline") }
+    let path = post.path_state(db)
+    if path.offline() { return google_error("Offline") }
     if path.limited() { return google_error("Limited") }
     let server = "gmail.googleapis.com"
     let account = login_account("gmail", server, 443, address, address)
@@ -90,7 +90,7 @@ fn google_connect(mut db: sqlite.Db, mut logins: Vec<SignIn>, move entry: Google
     }
     if slot >= LOGIN_LIMIT { return google_error("Full") }
     let access = provider.ConsentAccess.Modify
-    let listener = std.sys.Net.listen(0x7f000001, 0, 8) catch { _ => return google_error("Loopback") }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 }) catch { _ => return google_error("Loopback") }
     let port = std.sys.Net.local_port(listener) catch { _ => 0u16 }
     let lifetime = if profile_dir != "" { provider.ConsentLifetime.Offline } else { provider.ConsentLifetime.Online }
     let attempt = provider.consent_begin(entry.client, access, lifetime, port, address) catch {

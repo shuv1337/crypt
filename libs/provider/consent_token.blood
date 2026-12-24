@@ -58,7 +58,7 @@ fn consentt_refusal(status: u16, body: [u8], renewing: bool) -> ProviderError {
             401 | 403 => .Permission,
             404 => .NotFound,
             429 => .RateLimited,
-            500..=599 => .Unavailable,
+            _rp if (_rp >= 500 && _rp <= 599) => .Unavailable,
             _ => .Refused,
         }
     }

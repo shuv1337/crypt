@@ -1,5 +1,7 @@
 Package {
     name: "crypt"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio]
+    test_caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio]
     entry: "crypt.main"
     ffi: .Some { value: Ffi {
         symbols: ["blood_ui_post_event", "blood_crypt_*"]
@@ -19,18 +21,16 @@ Package {
     } }
     deps: [
         Dep { name: "ui", allow_ffi: true }
-        Dep { name: "ui_kit", allow_ffi: true }
         Dep { name: "sqlite", allow_ffi: true }
-        Dep { name: "ws", allow_ffi: true }
-        Dep { name: "depot", allow_ffi: true }
-        Dep { name: "relay", allow_ffi: true }
-        Dep { name: "post", allow_ffi: true }
+        Dep { name: "depot", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "relay", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "post", allow_ffi: true, caps: [.Clock, .Fs] }
         Dep { name: "letter" }
         Dep { name: "paper", allow_ffi: true }
         Dep { name: "page", allow_ffi: true }
         Dep { name: "scribe", allow_ffi: true }
-        Dep { name: "provider", allow_ffi: true }
-        Dep { name: "http" }
-        Dep { name: "tls" }
+        Dep { name: "provider", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", caps: [.Fs] }
     ]
 }

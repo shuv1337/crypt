@@ -42,7 +42,6 @@ pub const SIA_LIST_MAX: u64 = 64
 
 /// One sign-in app as the worker listed it (a row of its `SignInClients` answer): public
 /// metadata only.
-@derive(Clone)
 pub struct SignInApp {
     /// The entry's id in the worker's book: exactly what a rename or a removal names.
     id: str = ""
@@ -66,7 +65,6 @@ pub enum SignInAppsLoad { Idle, Asked, Here, Failed }
 
 /// One typed request of this process's own mail worker (`ReqKind.SignInApps`). It is sent
 /// as `Work.SignInApps` and has no JSON form (wire.blood `wire_command` writes none).
-@derive(Clone)
 pub enum SignInAppsAsk {
     /// The worker's `SignInClients` answer, for reading `round` of the list.
     List { round: u64 }
@@ -81,8 +79,7 @@ pub enum SignInAppsAsk {
 
 /// Every workflow of the lane (`Act.SignInApps`). The command menu's rows send these, and a
 /// headless driver sends the same ones:
-/// `ui.slab.dispatch(mut w, mut s, Act.SignInApps { act: SignInAppsAct.Open })`.
-@derive(Clone)
+/// `ui.dispatch(mut w, mut s, Act.SignInApps { act: SignInAppsAct.Open })`.
 pub enum SignInAppsAct {
     /// "Manage sign-in apps…": the command menu as this window's sign-in apps, read now.
     Open
@@ -213,7 +210,7 @@ fn sia_show(mut s: Shell) {
 fn sia_change_ask(mut s: Shell, move ask: SignInAppsAsk) {
     sia_unknown(mut s.signin_apps)
     if s.palette.open && sia_owns(s.palette.mode) { red_palette_close(mut s) }
-    s.net.queue.push(Req { kind: ReqKind.SignInApps { ask: move ask }, epoch: 0, tries: 2 })
+    request_once(mut s, ReqKind.SignInApps { ask: move ask })
 }
 
 // The menu's steps.

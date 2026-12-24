@@ -41,7 +41,7 @@
 ///       la_brief_when(item: BriefItem, c: Clock) -> str
 ///       la_brief_also(item: BriefItem) -> str
 ///   local_answers_view.blood  the rows' block of the sheet: the banner, the rows, the quiet line
-///       la_rows(s: Shell, k: Look, room: u64, mut v: ui.slab.View<Act>)
+///       la_rows(s: Shell, k: Look, room: u64, mut v: ui.View<Act>)
 namespace crypt
 
 /// The longest question, in bytes (the store refuses more than 1,024).
@@ -61,7 +61,6 @@ pub const LA_PAUSE_MS: u64 = 300
 
 /// One conversation an answer is drawn from (the store's `Asked.sources[]`), as read and
 /// checked (local_answers_wire.blood). Every word in it is the mail's own: shown, never run.
-@derive(Clone)
 pub struct AnswerSource {
     /// The conversation, by its account and id exactly as the store named it.
     key: Key = Key {}
@@ -108,7 +107,6 @@ pub enum BriefKind {
 }
 
 /// One conversation the brief names (the store's `Named`).
-@derive(Clone)
 pub struct BriefItem {
     kind: BriefKind = BriefKind.New
     key: Key = Key {}
@@ -187,7 +185,6 @@ pub struct LocalAnswers {
 
 /// A request to this process's own store (`ReqKind.Know`). Written by `la_command`, sent as
 /// `Work.LocalAnswer` (bridge.blood): typed, never a service's command.
-@derive(Clone)
 pub enum KnowAsk {
     /// `Know.Ask`: `question`, in asking `round`.
     Question { round: u64, question: str, accounts: Vec<str> }
@@ -196,7 +193,6 @@ pub enum KnowAsk {
 }
 
 /// What the person does with local answers (`Act.Know`).
-@derive(Clone)
 pub enum KnowAct {
     /// "Ask your mail": the command menu as a question's field. Nothing is asked yet.
     AskOpen

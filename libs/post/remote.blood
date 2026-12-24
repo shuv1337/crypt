@@ -129,6 +129,8 @@ pub struct Place {
     remote: str
     role: PlaceRole
     name: str = ""
+    /// IMAP hierarchy delimiter (`Some("")` for NIL, `None` to leave unchanged / default "/").
+    delimiter: Option<str> = .None
 }
 
 /// A registered place with the progress of its pull. `mailbox` is the local mailbox its mail is
@@ -442,14 +444,16 @@ pub fn tr_begin(mut db: sqlite.Db, write: bool) needs { sqlite.SqliteSys } fails
     }
 }
 
-/// Ends a transport call's transaction; a commit that fails is rolled back and fails as itself.
-pub fn tr_commit(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+/// Ends a transport call's transaction; a commit that fails is rolled back, mapping lock
+/// contention to Busy and failing any other error as itself.
+pub fn tr_commit(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     try {
         db.exec("COMMIT")?
     } catch {
         err => {
             rollback_quiet(mut db)
-            fail err
+            if is_busy(err) { fail Fault { kind: .Busy } }
+            fail sqlite.SqliteError { kind: err.kind, extended: err.extended, offset: err.offset, message: err.message.clone() }
         },
     }
 }
@@ -589,9 +593,12 @@ pub fn forget_message(mut db: sqlite.Db, rid: i64, now_ms: u64) needs { sqlite.S
         thread = st.text(1)?
     }
     exec(mut db, "UPDATE intents SET state = 'gone', settled_ms = ?2 WHERE rid = ?1 AND state IN ('queued', 'sending', 'uncertain')", [.Int(rid), .UInt(now_ms)])?
+    exec(mut db, "DELETE FROM op_label_members WHERE rid = ?1", [.Int(rid)])?
     exec(mut db, "DELETE FROM search WHERE rowid = ?1", [.Int(rid)])?
     exec(mut db, "DELETE FROM messages WHERE rid = ?1", [.Int(rid)])?
     refresh_thread(mut db, account, thread)?
+    exec(mut db, "UPDATE thread_empty SET emptied_ms = ?3 WHERE account = ?1 AND thread = ?2 AND emptied_ms = 0",
+        [.Text(account), .Text(thread), .UInt(now_ms)])?
 }
 
 // ---- Provider accounts ------------------------------------------------------------------
@@ -680,18 +687,8 @@ priv fn ac_put(mut db: sqlite.Db, r: Remote, now_ms: u64) -> bool needs { sqlite
 /// server; an account that already exists as local or sample mail, or at another provider.
 pub fn account_put(mut db: sqlite.Db, account: Remote, now_ms: u64) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     tr_begin(mut db, true)?
-    let made: bool = try {
-        ac_put(mut db, account, now_ms)?
-    } catch {
-        Fault { kind, provider, reason, seconds } => {
-            rollback_quiet(mut db)
-            fail Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }
-        },
-        err => {
-            rollback_quiet(mut db)
-            fail err
-        },
-    }
+    errdefer rollback_quiet(mut db)
+    let made: bool = ac_put(mut db, account, now_ms)?
     tr_commit(mut db)?
     made
 }
@@ -725,18 +722,8 @@ pub fn account_remote(mut db: sqlite.Db, account: str) -> Option<Remote> needs {
 /// stream and copies (a message left with no copy goes). Answers how many places were new.
 pub fn sync_places(mut db: sqlite.Db, account: str, places: Vec<Place>, complete: bool, now_ms: u64) -> u64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     tr_begin(mut db, true)?
-    let made: u64 = try {
-        filing_sync(mut db, account, places, complete, now_ms)?
-    } catch {
-        Fault { kind, provider, reason, seconds } => {
-            rollback_quiet(mut db)
-            fail Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }
-        },
-        err => {
-            rollback_quiet(mut db)
-            fail err
-        },
-    }
+    errdefer rollback_quiet(mut db)
+    let made: u64 = filing_sync(mut db, account, places, complete, now_ms)?
     tr_commit(mut db)?
     made
 }
@@ -744,18 +731,8 @@ pub fn sync_places(mut db: sqlite.Db, account: str, places: Vec<Place>, complete
 /// A provider account's registered places with the progress of each one's pull, by key.
 pub fn sync_place_list(mut db: sqlite.Db, account: str) -> Vec<PlaceState> needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     tr_begin(mut db, false)?
-    let rows: Vec<PlaceState> = try {
-        sy_place_list(mut db, account)?
-    } catch {
-        Fault { kind, provider, reason, seconds } => {
-            rollback_quiet(mut db)
-            fail Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }
-        },
-        err => {
-            rollback_quiet(mut db)
-            fail err
-        },
-    }
+    errdefer rollback_quiet(mut db)
+    let rows: Vec<PlaceState> = sy_place_list(mut db, account)?
     tr_commit(mut db)?
     rows
 }
@@ -764,18 +741,8 @@ pub fn sync_place_list(mut db: sqlite.Db, account: str) -> Vec<PlaceState> needs
 /// IMAP mailbox's place key otherwise. A stream never pulled answers the empty progress.
 pub fn sync_progress(mut db: sqlite.Db, account: str, place: str) -> SyncProgress needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     tr_begin(mut db, false)?
-    let progress: SyncProgress = try {
-        sy_progress(mut db, account, place)?
-    } catch {
-        Fault { kind, provider, reason, seconds } => {
-            rollback_quiet(mut db)
-            fail Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }
-        },
-        err => {
-            rollback_quiet(mut db)
-            fail err
-        },
-    }
+    errdefer rollback_quiet(mut db)
+    let progress: SyncProgress = sy_progress(mut db, account, place)?
     tr_commit(mut db)?
     progress
 }
@@ -784,18 +751,8 @@ pub fn sync_progress(mut db: sqlite.Db, account: str, place: str) -> SyncProgres
 /// the flags the provider last said: what an incremental pull compares the server against.
 pub fn sync_known(mut db: sqlite.Db, account: str, place: str) -> Vec<SyncSeen> needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     tr_begin(mut db, false)?
-    let rows: Vec<SyncSeen> = try {
-        sy_known(mut db, account, place)?
-    } catch {
-        Fault { kind, provider, reason, seconds } => {
-            rollback_quiet(mut db)
-            fail Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }
-        },
-        err => {
-            rollback_quiet(mut db)
-            fail err
-        },
-    }
+    errdefer rollback_quiet(mut db)
+    let rows: Vec<SyncSeen> = sy_known(mut db, account, place)?
     tr_commit(mut db)?
     rows
 }
@@ -804,18 +761,8 @@ pub fn sync_known(mut db: sqlite.Db, account: str, place: str) -> Vec<SyncSeen> 
 /// refused batch changes nothing, its progress included.
 pub fn sync_apply(mut db: sqlite.Db, batch: SyncBatch, now_ms: u64) -> SyncReport needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     tr_begin(mut db, true)?
-    let report: SyncReport = try {
-        sy_apply(mut db, batch, now_ms)?
-    } catch {
-        Fault { kind, provider, reason, seconds } => {
-            rollback_quiet(mut db)
-            fail Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }
-        },
-        err => {
-            rollback_quiet(mut db)
-            fail err
-        },
-    }
+    errdefer rollback_quiet(mut db)
+    let report: SyncReport = sy_apply(mut db, batch, now_ms)?
     tr_commit(mut db)?
     report
 }
@@ -827,18 +774,8 @@ pub fn sync_apply(mut db: sqlite.Db, batch: SyncBatch, now_ms: u64) -> SyncRepor
 /// Answers how many.
 pub fn delivery_recover(mut db: sqlite.Db, now_ms: u64) -> u64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     tr_begin(mut db, true)?
-    let found: u64 = try {
-        dl_recover(mut db, now_ms)?
-    } catch {
-        Fault { kind, provider, reason, seconds } => {
-            rollback_quiet(mut db)
-            fail Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }
-        },
-        err => {
-            rollback_quiet(mut db)
-            fail err
-        },
-    }
+    errdefer rollback_quiet(mut db)
+    let found: u64 = dl_recover(mut db, now_ms)?
     tr_commit(mut db)?
     found
 }
@@ -847,18 +784,8 @@ pub fn delivery_recover(mut db: sqlite.Db, now_ms: u64) -> u64 needs { sqlite.Sq
 /// past): when to call `delivery_claim_next` again. None when nothing waits.
 pub fn delivery_wake(mut db: sqlite.Db, now_ms: u64) -> Option<u64> needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     tr_begin(mut db, false)?
-    let due: Option<u64> = try {
-        dl_wake(mut db, now_ms)?
-    } catch {
-        Fault { kind, provider, reason, seconds } => {
-            rollback_quiet(mut db)
-            fail Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }
-        },
-        err => {
-            rollback_quiet(mut db)
-            fail err
-        },
-    }
+    errdefer rollback_quiet(mut db)
+    let due: Option<u64> = dl_wake(mut db, now_ms)?
     tr_commit(mut db)?
     due
 }
@@ -868,18 +795,8 @@ pub fn delivery_wake(mut db: sqlite.Db, now_ms: u64) -> Option<u64> needs { sqli
 /// not held or scheduled, or not due yet.
 pub fn delivery_claim(mut db: sqlite.Db, id: i64, now_ms: u64) -> Parcel needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     tr_begin(mut db, true)?
-    let parcel: Parcel = try {
-        dl_claim(mut db, id, now_ms)?
-    } catch {
-        Fault { kind, provider, reason, seconds } => {
-            rollback_quiet(mut db)
-            fail Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }
-        },
-        err => {
-            rollback_quiet(mut db)
-            fail err
-        },
-    }
+    errdefer rollback_quiet(mut db)
+    let parcel: Parcel = dl_claim(mut db, id, now_ms)?
     tr_commit(mut db)?
     parcel
 }
@@ -891,7 +808,6 @@ pub fn delivery_claim_next(mut db: sqlite.Db, account: str, now_ms: u64) -> Opti
 
 /// A local window may release only the frozen message it confirmed. The
 /// normal CLI flush has no selection and continues to drain the account.
-@derive(Clone)
 pub struct DeliveryPick {
     diagnostic: bool = false
     account: str
@@ -902,31 +818,21 @@ pub struct DeliveryPick {
 pub fn delivery_take(mut db: sqlite.Db, account: str, now_ms: u64, pick: Option<DeliveryPick>) -> Option<Parcel>
     needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     tr_begin(mut db, true)?
-    let parcel: Option<Parcel> = try {
-        if pick is .Some(want) {
-            // In the claim transaction: Undo, rescheduling or permission
-            // withdrawal after the confirmation invalidates this release.
-            if want.account != account || !transfer_rights(mut db, account)?.queue ||
-                !has_row(mut db, "SELECT 1 FROM outbox WHERE id=?1 AND account=?2 AND due_ms=?3 AND due_ms<=?4
-                    AND state IN ('held','scheduled') AND draft<>''
-                    AND EXISTS(SELECT 1 FROM send_runs WHERE op=?1)=?5
-                    AND (?5=0 OR (state='held' AND attempt=0 AND waiting=''))",
-                    [.Int(want.id), .Text(account.clone()), .Int(want.due_ms), .UInt(now_ms), .Bool(want.diagnostic)])? {
-                fail stale()
-            }
-            .Some(dl_claim(mut db, want.id, now_ms)?)
-        } else {
-            dl_claim_next(mut db, account, now_ms)?
+    errdefer rollback_quiet(mut db)
+    let parcel: Option<Parcel> = if pick is .Some(want) {
+        // In the claim transaction: Undo, rescheduling or permission
+        // withdrawal after the confirmation invalidates this release.
+        if want.account != account || !transfer_rights(mut db, account)?.queue ||
+            !has_row(mut db, "SELECT 1 FROM outbox WHERE id=?1 AND account=?2 AND due_ms=?3 AND due_ms<=?4
+                AND state IN ('held','scheduled') AND draft<>''
+                AND EXISTS(SELECT 1 FROM send_runs WHERE op=?1)=?5
+                AND (?5=0 OR (state='held' AND attempt=0 AND waiting=''))",
+                [.Int(want.id), .Text(account.clone()), .Int(want.due_ms), .UInt(now_ms), .Bool(want.diagnostic)])? {
+            fail stale()
         }
-    } catch {
-        Fault { kind, provider, reason, seconds } => {
-            rollback_quiet(mut db)
-            fail Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }
-        },
-        err => {
-            rollback_quiet(mut db)
-            fail err
-        },
+        .Some(dl_claim(mut db, want.id, now_ms)?)
+    } else {
+        dl_claim_next(mut db, account, now_ms)?
     }
     tr_commit(mut db)?
     parcel
@@ -936,18 +842,8 @@ pub fn delivery_take(mut db: sqlite.Db, account: str, now_ms: u64, pick: Option<
 /// the store waits on.
 pub fn delivery_settle(mut db: sqlite.Db, id: i64, attempt: i64, outcome: Delivered, now_ms: u64) -> SendState needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     tr_begin(mut db, true)?
-    let state: SendState = try {
-        dl_settle(mut db, id, attempt, outcome, now_ms)?
-    } catch {
-        Fault { kind, provider, reason, seconds } => {
-            rollback_quiet(mut db)
-            fail Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }
-        },
-        err => {
-            rollback_quiet(mut db)
-            fail err
-        },
-    }
+    errdefer rollback_quiet(mut db)
+    let state: SendState = dl_settle(mut db, id, attempt, outcome, now_ms)?
     tr_commit(mut db)?
     state
 }
@@ -955,18 +851,8 @@ pub fn delivery_settle(mut db: sqlite.Db, id: i64, attempt: i64, outcome: Delive
 /// Where a send stands; Invalid when there is none.
 pub fn delivery_state(mut db: sqlite.Db, id: i64) -> SendState needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     tr_begin(mut db, false)?
-    let state: SendState = try {
-        dl_state(mut db, id)?
-    } catch {
-        Fault { kind, provider, reason, seconds } => {
-            rollback_quiet(mut db)
-            fail Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }
-        },
-        err => {
-            rollback_quiet(mut db)
-            fail err
-        },
-    }
+    errdefer rollback_quiet(mut db)
+    let state: SendState = dl_state(mut db, id)?
     tr_commit(mut db)?
     state
 }
@@ -977,18 +863,8 @@ pub fn delivery_state(mut db: sqlite.Db, id: i64) -> SendState needs { sqlite.Sq
 /// gone left 'sending' becomes 'uncertain'. Answers how many.
 pub fn intents_recover(mut db: sqlite.Db, now_ms: u64) -> u64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     tr_begin(mut db, true)?
-    let found: u64 = try {
-        wi_recover(mut db, now_ms)?
-    } catch {
-        Fault { kind, provider, reason, seconds } => {
-            rollback_quiet(mut db)
-            fail Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }
-        },
-        err => {
-            rollback_quiet(mut db)
-            fail err
-        },
-    }
+    errdefer rollback_quiet(mut db)
+    let found: u64 = wi_recover(mut db, now_ms)?
     tr_commit(mut db)?
     found
 }
@@ -997,18 +873,8 @@ pub fn intents_recover(mut db: sqlite.Db, now_ms: u64) -> u64 needs { sqlite.Sql
 /// `limit`: for inspection. Nothing is claimed.
 pub fn intents_pending(mut db: sqlite.Db, account: str, limit: u64) -> Vec<Intent> needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     tr_begin(mut db, false)?
-    let rows: Vec<Intent> = try {
-        wi_pending(mut db, account, limit)?
-    } catch {
-        Fault { kind, provider, reason, seconds } => {
-            rollback_quiet(mut db)
-            fail Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }
-        },
-        err => {
-            rollback_quiet(mut db)
-            fail err
-        },
-    }
+    errdefer rollback_quiet(mut db)
+    let rows: Vec<Intent> = wi_pending(mut db, account, limit)?
     tr_commit(mut db)?
     rows
 }
@@ -1016,20 +882,10 @@ pub fn intents_pending(mut db: sqlite.Db, account: str, limit: u64) -> Vec<Inten
 /// Claims the account's next intents, oldest first, at most `limit`: each becomes 'sending'
 /// with its next try number, durably, before this returns. A message's intents go one at a
 /// time and in order: none is claimed while an earlier one of the same message is unresolved.
-pub fn intents_claim(mut db: sqlite.Db, account: str, limit: u64, now_ms: u64) -> Vec<Intent> needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+pub fn intents_claim(mut db: sqlite.Db, account: str, limit: u64, now_ms: u64, max_created_ms: u64) -> Vec<Intent> needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     tr_begin(mut db, true)?
-    let rows: Vec<Intent> = try {
-        wi_claim(mut db, account, limit, now_ms)?
-    } catch {
-        Fault { kind, provider, reason, seconds } => {
-            rollback_quiet(mut db)
-            fail Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }
-        },
-        err => {
-            rollback_quiet(mut db)
-            fail err
-        },
-    }
+    errdefer rollback_quiet(mut db)
+    let rows: Vec<Intent> = wi_claim(mut db, account, limit, now_ms, max_created_ms)?
     tr_commit(mut db)?
     rows
 }
@@ -1038,18 +894,8 @@ pub fn intents_claim(mut db: sqlite.Db, account: str, limit: u64, now_ms: u64) -
 /// copy went when the provider said. Stale when that try is not the one the store waits on.
 pub fn intents_settle(mut db: sqlite.Db, id: i64, attempt: i64, outcome: IntentOutcome, moved: Moved, now_ms: u64) -> IntentState needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     tr_begin(mut db, true)?
-    let state: IntentState = try {
-        wi_settle(mut db, id, attempt, outcome, moved, now_ms)?
-    } catch {
-        Fault { kind, provider, reason, seconds } => {
-            rollback_quiet(mut db)
-            fail Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }
-        },
-        err => {
-            rollback_quiet(mut db)
-            fail err
-        },
-    }
+    errdefer rollback_quiet(mut db)
+    let state: IntentState = wi_settle(mut db, id, attempt, outcome, moved, now_ms)?
     tr_commit(mut db)?
     state
 }

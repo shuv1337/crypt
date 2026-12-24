@@ -49,7 +49,7 @@ enum RwFrame {
 
 /// `raw` as owned text. The socket layer and the JSON scan have both checked it is UTF-8.
 fn rw_text(raw: [u8]) -> str {
-    std.bytes.to_str_view(raw) ?? ""
+    std.bytes.to_str(raw) ?? ""
 }
 
 /// The unsigned integer at `value`, when it is one.
@@ -64,8 +64,8 @@ fn rw_variant_fits(raw: [u8]) -> bool {
     if n == 0 || n > 64 { return false }
     for i in 0..n {
         let ok: bool = match raw[i] {
-            'A'..='Z' => true
-            'a'..='z' | '0'..='9' => i > 0
+            _rp if (_rp >= 'A' && _rp <= 'Z') => true
+            _rp if (_rp >= 'a' && _rp <= 'z') || (_rp >= '0' && _rp <= '9') => i > 0
             _ => false
         }
         if !ok { return false }
@@ -285,7 +285,7 @@ pub fn endpoint_port(endpoint: str) -> Option<u16> {
     for i in from..(endpoint.len() - CONNECT_PATH.len()) {
         let b: u8 = endpoint.byte(i)
         let digit: bool = match b {
-            '0'..='9' => true
+            _rp if (_rp >= '0' && _rp <= '9') => true
             _ => false
         }
         if !digit { return .None }
@@ -301,7 +301,7 @@ pub fn grant_fits(grant: str) -> bool {
     if grant.len() != GRANT_LEN { return false }
     for i in 0..GRANT_LEN {
         let ok: bool = match grant.byte(i) {
-            'A'..='Z' | 'a'..='z' | '0'..='9' | '-' | '_' => true
+            _rp if (_rp >= 'A' && _rp <= 'Z') || (_rp >= 'a' && _rp <= 'z') || (_rp >= '0' && _rp <= '9') || _rp == '-' || _rp == '_' => true
             _ => false
         }
         if !ok { return false }
@@ -372,7 +372,7 @@ pub fn Session.new(entropy: [u8]) -> Session {
 /// Checks and numbers one command. A command or key that is not one is answered INVALID, and
 /// MAX_REQUESTS replies owed or not yet polled FULL, as the service answers them, with nothing
 /// changed. Fails `lost()` unless the link is open, and "busy" while a reply is awaited.
-pub fn Session.ask(mut s: Session, command: str, key: Option<str>) -> Asked fails { ws.WsError } {
+pub fn Session.ask(mut s: Session, command: str, key: Option<str>) -> Asked fails { WsError } {
     if s.phase != .Open { fail lost() }
     if s.awaited is .Some(_) { fail .Protocol { why: "busy" } }
     if key is .Some(given) {
@@ -396,7 +396,7 @@ fn rw_server_fits(server: Option<str>) -> bool {
 /// The first frame: a hello of this protocol, said to a client of this computer, or the link
 /// ends. A client that sees another protocol number refuses the connection, and one the
 /// service does not hold to be local may not ask what this client asks.
-fn Session.greet(mut s: Session, frame: [u8], move read: RwFrame) fails { ws.WsError } {
+fn Session.greet(mut s: Session, frame: [u8], move read: RwFrame) fails { WsError } {
     let why: str = match move read {
         .Hello { protocol, local, server } => {
             if protocol != PROTOCOL {
@@ -425,7 +425,7 @@ fn Session.greet(mut s: Session, frame: [u8], move read: RwFrame) fails { ws.WsE
 /// `result` as written, or CLOSED when the service stopped under it. `None`: nothing for
 /// `request` (the hello or ready taken, a frame kept for `poll`). A frame that is not this
 /// protocol's ends the session before it fails.
-pub fn Session.take(mut s: Session, frame: [u8]) -> Option<str> fails { ws.WsError } {
+pub fn Session.take(mut s: Session, frame: [u8]) -> Option<str> fails { WsError } {
     if s.phase == .Ended { fail lost() }
     if frame.len() > FRAME_LIMIT {
         s.end()

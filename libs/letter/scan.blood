@@ -50,15 +50,15 @@ pub fn is_atext(b: u8) -> bool {
     if b >= 128 || is_alpha(b) || is_digit(b) { return true }
     match b {
         '!' => true
-        '#'..='\'' => true
+        _rp if (_rp >= '#' && _rp <= '\'') => true
         '*' => true
         '+' => true
         '-' => true
         '/' => true
         '=' => true
         '?' => true
-        '^'..='`' => true
-        '{'..='~' => true
+        _rp if (_rp >= '^' && _rp <= '`') => true
+        _rp if (_rp >= '{' && _rp <= '~') => true
         _ => false
     }
 }
@@ -89,9 +89,9 @@ pub fn is_token(b: u8) -> bool {
 /// The value of a hex digit of either case, or 255 for any other byte.
 pub fn hex_val(b: u8) -> u8 {
     match b {
-        '0'..='9' => b - '0'
-        'a'..='f' => b - 'a' + 10
-        'A'..='F' => b - 'A' + 10
+        _rp if (_rp >= '0' && _rp <= '9') => b - '0'
+        _rp if (_rp >= 'a' && _rp <= 'f') => b - 'a' + 10
+        _rp if (_rp >= 'A' && _rp <= 'F') => b - 'A' + 10
         _ => 255
     }
 }

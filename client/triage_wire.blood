@@ -114,8 +114,7 @@ fn tw_made(mut s: Shell, id: str, name: str, account: str, op: i64) {
     let ticket = s.next_ticket
     s.next_ticket += 1
     let batch = Batch { deed: .Made { id: id.clone(), name: name.clone() } }
-    if s.undo.len() >= 50 { let _ = s.undo.remove(0) ?? UndoItem {} }
-    s.undo.push(UndoItem { ticket, op, batch: .Some(move batch) })
+    push_undo(mut s, UndoItem { ticket, op, batch: .Some(move batch) })
 }
 
 /// Finish the command that was asked, or let the ordinary refusal path handle an unexpected reply.

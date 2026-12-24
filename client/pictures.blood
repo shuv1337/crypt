@@ -261,7 +261,7 @@ fn pic_again(p: Pictures, tex: u32) -> PicTexels needs { NativeDesktop } {
 
 /// Decodes the waiting picture `i`, uploads its texels and notes it shown. It is refused
 /// instead when the conversation already holds its fill, or when it cannot be decoded (`pic_texels`).
-fn pic_show(mut p: Pictures, i: u64, mut sh: ui.WindowShell) needs { ui.WindowHost, NativeDesktop } {
+fn pic_show(mut p: Pictures, i: u64, mut sh: ui.Window) needs { ui.WindowHost, NativeDesktop } {
     let face = p.items[i].face
     let (want_w, want_h) = pic_target(face, p.items[i].box_w, p.items[i].box_h)
     let bytes: Vec<u8> = []
@@ -295,7 +295,7 @@ fn pic_show(mut p: Pictures, i: u64, mut sh: ui.WindowShell) needs { ui.WindowHo
 }
 
 /// Decodes what waits, as far as one turn's share goes. True when anything was gone through.
-fn pic_load(mut p: Pictures, mut sh: ui.WindowShell) -> bool needs { ui.WindowHost, NativeDesktop } {
+fn pic_load(mut p: Pictures, mut sh: ui.Window) -> bool needs { ui.WindowHost, NativeDesktop } {
     let spent: u64 = 0
     let any = false
     for i in 0..p.items.len() {
@@ -388,7 +388,7 @@ fn pic_sizes(mut s: Shell, message: str, parts: Vec<PicPart>) {
 /// name it, and an unfolded message that names pictures not asked for yet has its original
 /// asked for. True when anything moved: the window is then invalid, and a request may wait
 /// to be sent. Cheap when nothing changed.
-pub fn pictures_turn(mut s: Shell, mut sh: ui.WindowShell) -> bool needs { ui.WindowHost, NativeDesktop } {
+pub fn pictures_turn(mut s: Shell, mut sh: ui.Window) -> bool needs { ui.WindowHost, NativeDesktop } {
     if s.pictures.epoch != s.reader.epoch {
         for item in s.pictures.items { sh.release_image(item.tex) }
         for (_, tex) in s.pictures.swatches { sh.release_image(tex) }

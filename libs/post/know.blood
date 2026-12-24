@@ -54,7 +54,6 @@ priv const KNOW_FOLLOW: str = "SELECT f.account, f.thread, t.subject, f.until_ms
     ORDER BY f.until_ms, f.account, f.thread LIMIT ?4"
 
 /// A message that may answer a question, with the passage of it that answers best.
-@derive(Clone)
 priv struct know_Found {
     account: str
     thread: str

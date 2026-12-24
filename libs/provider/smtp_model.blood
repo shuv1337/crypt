@@ -2,7 +2,7 @@
 namespace provider
 
 /// How a submission session is set up.
-@derive(Eq, Show, Clone)
+@derive(Eq, Show)
 pub struct SmtpConfig {
     /// The EHLO argument: this client's domain, or an address literal.
     client_name: str = "[127.0.0.1]"
@@ -46,7 +46,7 @@ pub enum SmtpPhase {
 }
 
 /// One whole server reply.
-@derive(Eq, Show, Clone)
+@derive(Eq, Show)
 pub struct SmtpReply {
     code: u16
     /// The enhanced status code of the first line ("5.7.139"), "" when there is none.
@@ -56,7 +56,7 @@ pub struct SmtpReply {
 }
 
 /// What the server said about one recipient of the current or last submission.
-@derive(Eq, Show, Clone)
+@derive(Eq, Show)
 pub struct SmtpRecipient {
     address: str
     /// The server took the recipient (250 or 251).

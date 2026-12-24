@@ -34,7 +34,6 @@ pub enum ScreenPage { Held, Groups, Sender, Switch, Sure }
 pub enum ScreenChoice { Yes, No, Keep, Forget }
 
 /// One sender as the service lists it (the wire's `SenderGroup`), the screener's and Cleanup's.
-@derive(Clone)
 pub struct ScreenSender {
     account: str = ""
     /// Their address as the service keys it: no space around it, ASCII letters lowered.
@@ -51,7 +50,6 @@ pub struct ScreenSender {
 }
 
 /// An answer about a sender made in this run, on the list `page` (`Held` or `Groups`).
-@derive(Clone)
 pub struct ScreenMark {
     who: ScreenSender = ScreenSender {}
     choice: ScreenChoice = ScreenChoice.Yes
@@ -64,7 +62,6 @@ pub struct ScreenMark {
 }
 
 /// The screener as the service says it (`Screened`).
-@derive(Clone)
 pub struct ScreenState {
     on: bool = false
     /// The service keeps the switch by account: it listed `accounts`, the ones it is on for.
@@ -74,7 +71,6 @@ pub struct ScreenState {
 }
 
 /// One request of the screening menu, and what its answer means.
-@derive(Clone)
 pub enum ScreenAsk {
     /// ScreenedSenders, for the menu opened `gen`.
     Held { gen: u64 }
@@ -88,7 +84,6 @@ pub enum ScreenAsk {
 
 /// One step of the screening menu. A step names its sender by account and address, never by
 /// a row's number: the list can be read again between a row's drawing and its press.
-@derive(Clone)
 pub enum ScreenStep {
     /// Open the menu on a list, read anew: the screener's senders, Cleanup's, or the switch.
     Open { page: ScreenPage }

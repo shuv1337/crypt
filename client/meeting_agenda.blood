@@ -17,7 +17,6 @@ const MEET_STEPS: i64 = 26
 pub enum AgendaKind { Event, Reminder, FollowUp, Task }
 
 /// One row of the agenda (the service's `AgendaItem`).
-@derive(Clone)
 pub struct AgendaItem {
     /// The conversation it opens.
     key: Key = Key {}
@@ -47,7 +46,6 @@ pub struct AgendaItem {
 }
 
 /// A message the agenda only has a header of: reading it is the person's own, separate ask.
-@derive(Clone)
 pub struct MeetRef {
     key: Key = Key {}
     message: str = ""

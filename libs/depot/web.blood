@@ -165,7 +165,7 @@ pub fn cookie_token(header: [u8]) -> Option<str> {
                 while v0 < v1 && http.is_ows(header[v0]) { v0 += 1 }
                 while v1 > v0 && http.is_ows(header[v1 - 1]) { v1 -= 1 }
                 if v1 == v0 { return .None }
-                return try { .Some(std.bytes.to_str_view(header[v0..v1])?) } catch { std.Malformed { .. } => .None }
+                return try { .Some(std.bytes.to_str(header[v0..v1])?) } catch { std.Malformed { .. } => .None }
             }
         }
         if semi >= n { break }
@@ -266,9 +266,9 @@ fn web_hook_host_allowed(host: [u8], web: WebOptions) -> bool {
 /// Returns `None` for syntactically malformed input; a valid payload without `secret` yields `""`.
 fn parse_login_secret(body: [u8], is_form: bool) -> Option<str> {
     if is_form {
-        let text: str = try { std.bytes.to_str_view(body)? } catch { std.Malformed { .. } => return .None }
-        let pairs: Vec<(str, str)> = http.form_parse(text)
-        return .Some(http.form_get(pairs, "secret") ?? "")
+        let text: str = try { std.bytes.to_str(body)? } catch { std.Malformed { .. } => return .None }
+        let pairs: Vec<(str, str)> = http.Form.parse(text)
+        return .Some(http.Form.get_cloned(pairs, "secret") ?? "")
     }
     let c: std.json.Cursor = std.json.Cursor.new(body)
     let count: u64 = 0
@@ -355,7 +355,7 @@ pub fn web_resolve_path(web_dir: str, raw_path: [u8]) -> Option<(str, str, bool)
         .Some(dot) => {
             if dot <= last_seg_start { return .None }
             let .Some(ct) = web_mime_for_ext(raw_path[dot..n]) else { return .None }
-            let rel: str = try { std.bytes.to_str_view(raw_path)? } catch { std.Malformed { .. } => return .None }
+            let rel: str = try { std.bytes.to_str(raw_path)? } catch { std.Malformed { .. } => return .None }
             let is_html: bool = ct == "text/html; charset=utf-8"
             let is_immutable: bool = !is_html && n >= 8 && std.bytes.eq(raw_path[0..8], "/assets/")
             .Some(("${prefix}${rel}", ct, is_immutable))

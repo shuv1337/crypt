@@ -98,18 +98,18 @@ fn coach_caps_w(caps: str) -> f32 {
 /// One press's keycaps: `keycap`'s own shape (tokens.blood), solid in the surface's one solid
 /// colour once the press has counted. The fill follows the press on the controls' short spring;
 /// where motion is reduced the toolkit sets it at once.
-fn coach_press(mut v: ui.slab.View<Act>, k: Look, n: u64, caps: str, done: bool) {
+fn coach_press(mut v: ui.View<Act>, k: Look, n: u64, caps: str, done: bool) {
     let parts = caps.split(" ")
-    let row = v.aligned("press-$n", .Hug, .Fixed(20.0), 4.0, .Center)
+    let row = v.open_row("press-$n", ui.Box { w: .Hug, h: .Fixed(20.0), gap: 4.0, align: .Center })
     for i in 0..parts.len() {
         if parts[i].len() == 0 || i >= 4 { continue }
-        let cap = v.aligned(pal_cap_key(i), .Hug, .Fixed(20.0), 0.0, .Center)
-        v.style(ui.slab.Style {
-            fill_color: .Some(if done { k.primary } else { k.key }), border_w: 1.0, border_color: .Some(k.key_edge)
-            radius: R_KEYCAP, pad: ui.slab.Insets.xy(6.0, 0.0)
-            transition: .Some(ui.motion.Spring { duration: 0.12, bounce: 0.0 })
+        let cap = v.open_row(pal_cap_key(i), ui.Box { w: .Hug, h: .Fixed(20.0), gap: 0.0, align: .Center })
+        paper.v_style(mut v, ui.Style {
+            bg: .Some(if done { k.primary } else { k.key }), border_w: 1.0, border: .Some(k.key_edge)
+            radius: R_KEYCAP, pad: ui.Insets.xy(6.0, 0.0)
+            transition: .Curve(ui.motion.Spring { duration: 0.12, bounce: 0.0 })
         })
-        v.text_box("t", cap_title(parts[i]), .Hug, .Hug, font(PT_SMALL, ui.FACE_MEDIUM))
+        v.text_box("t", cap_title(parts[i]), .Hug, .Hug, v.style(ui.Style { font: font(PT_SMALL, ui.FACE_MEDIUM) }))
         ink(mut v, if done { k.on_primary } else { k.muted })
         v.end(move cap)
     }
@@ -120,7 +120,7 @@ fn coach_press(mut v: ui.slab.View<Act>, k: Look, n: u64, caps: str, done: bool)
 /// and its keys as one thing a screen reader says whole, then the way out. Past the last lesson
 /// the closing line and a check stand alone, and leave by themselves (coach.blood `coach_tick`).
 /// A new lesson's sentence and keys are new nodes, so no key carries its fill over.
-fn coach_bar(s: Shell, k: Look, width: f32, mut v: ui.slab.View<Act>) {
+fn coach_bar(s: Shell, k: Look, width: f32, mut v: ui.View<Act>) {
     let lesson = s.coach.lesson
     let presses = coach_presses(lesson)
     let closing = presses.len() == 0
@@ -139,10 +139,10 @@ fn coach_bar(s: Shell, k: Look, width: f32, mut v: ui.slab.View<Act>) {
     let words = coach_words(s, lesson, false, false)
     if pane_guess_w(words, PT_CONTROL) > width - kept { words = coach_words(s, lesson, true, false) }
     // A screen reader is told the whole sentence, its keys by name; what stands under it is paint.
-    let said = v.aligned("lesson", .Fill, .Fill, 0.0, .Center)
-    v.pad(insets(COACH_LEAD, 0.0, 0.0, 0.0))
+    let said = v.open_row("lesson", ui.Box { w: .Fill, h: .Fill, gap: 0.0, align: .Center })
+    paper.v_pad(mut v, insets(COACH_LEAD, 0.0, 0.0, 0.0))
     v.describe(0, coach_words(s, lesson, false, true))
-    let shown = v.aligned("shown", .Fill, .Fill, COACH_GAP, .Center)
+    let shown = v.open_row("shown", ui.Box { w: .Fill, h: .Fill, gap: COACH_GAP, align: .Center })
     v.decorative()
     line(mut v, "words-$lesson", words, .Fill, PANE_WORDS_LH, font(PT_CONTROL, ui.FACE_REGULAR), k.text)
     if closing {
@@ -152,7 +152,7 @@ fn coach_bar(s: Shell, k: Look, width: f32, mut v: ui.slab.View<Act>) {
         v.spacer("end", .Fixed(6.0), .Fill)
         return
     }
-    let keys = v.aligned("keys-$lesson", .Hug, .Fill, COACH_KEYS_GAP, .Center)
+    let keys = v.open_row("keys-$lesson", ui.Box { w: .Hug, h: .Fill, gap: COACH_KEYS_GAP, align: .Center })
     for i in 0..presses.len() {
         coach_press(mut v, k, i, keymap_caps(coach_chord(s, presses[i])), i < s.coach.pressed)
     }

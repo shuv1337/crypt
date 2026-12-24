@@ -129,7 +129,7 @@ priv fn sentcg_plain(addr: str) -> bool {
                 if at || i == 0 || i + 1 == n { return false }
                 at = true
             },
-            'a'..='z' | 'A'..='Z' | '0'..='9' | '.' | '_' | '%' | '+' | '-' => (),
+            _rp if (_rp >= 'a' && _rp <= 'z') || (_rp >= 'A' && _rp <= 'Z') || (_rp >= '0' && _rp <= '9') || _rp == '.' || _rp == '_' || _rp == '%' || _rp == '+' || _rp == '-' => (),
             _ => return false,
         }
     }

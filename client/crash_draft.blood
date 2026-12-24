@@ -6,7 +6,7 @@ namespace crypt
 const CRASH_DRAFT_MAX: u64 = 2_097_152
 const CRASH_DRAFT_EVERY_MS: u64 = 2000
 
-@derive(std.Json, Clone)
+@derive(std.Json)
 pub struct CrashDraftData {
     id: str = ""
     account: str = ""
@@ -43,7 +43,7 @@ priv fn cd_write_0600(path: str, content: str) -> bool needs { std.sys.Fs } {
         .Some(std.sys.Fs.open_mode_os(osp, std.sys.OpenHow.CreateNew, 384u32)?)
     } catch { std.sys.IoError { .. } => .None }
     let .Some(fd) = move fd_opt else { return false }
-    let bytes = std.text.to_bytes(content)
+    let bytes = std.bytes.of_str(content)
     let ok_w = try { std.sys.Fs.write_all(fd, bytes.view_of())?; true } catch { std.sys.IoError { .. } => false }
     if !ok_w {
         std.sys.Fs.close_quiet(move fd)
@@ -131,7 +131,7 @@ pub fn crash_draft_open(settings: str, live: bool) -> CrashDraft needs { std.sys
 /// Returns true when the UI should repaint.
 pub fn crash_draft_restore(mut cd: CrashDraft, mut s: Shell) -> bool needs { std.sys.Fs } {
     if cd.pending is .None { return false }
-    if !s.dir.loaded || s.returning.epoch != 0 || s.draft.busy || s.draft.saving || s.draft.sending {
+    if !s.dir.loaded || s.returning.epoch != 0 || s.draft.busy_any() {
         return false
     }
     let taken: Option<CrashDraftData> = .None

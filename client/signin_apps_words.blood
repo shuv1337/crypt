@@ -145,7 +145,7 @@ pub fn sia_refusal_words(ask: SignInAppsAsk, fault: str) -> str {
     // No answer is not a refusal: the change may or may not have been made.
     if fault == "Closed" || fault == "Offline" { return "No answer came. Open Manage sign-in apps to see how the list stands." }
     if fault == "Stale" { return "That sign-in app changed or is gone, so nothing was done." }
-    if fault == "Storage" && ask is .Remove { .. } { return "The accounts on this Mac couldn’t be read, so nothing was removed." }
+    if fault == "Storage" && ask is .Remove { .. } { return "The accounts on this device couldn’t be read, so nothing was removed." }
     if ask is .Rename { name, .. } {
         if fault == "Invalid" { return "“${name}” can’t be this app’s name. Try another." }
         return "Couldn’t rename that sign-in app. Try again in a moment."

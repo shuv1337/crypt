@@ -25,7 +25,7 @@ Film (1:12): https://anoma.ly/crypt/v2/tour.mp4
 - Linux arm64 (AppImage): https://anoma.ly/release/crypt/desktop/stable/linux-arm64-appimage
 - Linux x64 (Debian / Ubuntu .deb): https://anoma.ly/release/crypt/desktop/stable/linux-x64-deb
 - Linux arm64 (Debian / Ubuntu .deb): https://anoma.ly/release/crypt/desktop/stable/linux-arm64-deb
-- Linux install script (run with `bash install-crypt.sh`): https://anoma.ly/release/crypt/desktop/stable/linux-install
+- Linux install script (`curl -fsSL https://anoma.ly/release/crypt/desktop/stable/linux-install | bash`): https://anoma.ly/release/crypt/desktop/stable/linux-install
 
 ## Links
 

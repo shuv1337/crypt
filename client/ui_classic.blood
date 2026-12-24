@@ -9,24 +9,24 @@ const CL_TAB_SEP: f32 = 2.0
 const CL_TAB_MAX: f32 = 148.0
 const CL_BAR_H: f32 = 30.0
 
-pub fn ui_classic_draw(s: Shell, mut v: ui.slab.View<Act>) {
+pub fn ui_classic_draw(s: Shell, mut v: ui.View<Act>) {
     let k = s.look()
     let m = metrics(s)
-    let root = v.stack("root", .Fill, .Fill)
-    v.style(ui.slab.Style { fill_color: .Some(k.canvas) })
+    let root = v.open_stack("root", ui.Box { w: .Fill, h: .Fill })
+    paper.v_style(mut v, ui.Style { bg: .Some(k.canvas) })
     draw_keys(s, mut v)
-    let frame = v.col("frame", .Fill, .Fill, 0.0)
+    let frame = v.open_col("frame", ui.Box { w: .Fill, h: .Fill, gap: 0.0 })
     let reading = s.reader.open && !m.split && !s.draft.open
     if shelf_showing(s) || reader_preview_up(s) || s.draft.open || s.search.open || reading {
         pane_band(mut v, s, k, m)
     } else {
         ui_classic_band(mut v, s, k, m)
     }
-    let body = v.row("body", .Fill, .Fill, 0.0)
+    let body = v.open_row("body", ui.Box { w: .Fill, h: .Fill, gap: 0.0 })
     v.spacer("lead", .Fixed(m.tray.x), .Fill)
-    let tray = v.stack("tray", .Fixed(m.tray.w), .Fixed(m.tray.h))
+    let tray = v.open_stack("tray", ui.Box { w: .Fixed(m.tray.w), h: .Fixed(m.tray.h) })
     let tk = tone_tray(s, m, k)
-    v.style(ui.slab.Style { fill_color: .Some(tk.tray), radius: 0.0, clip_children: true })
+    paper.v_style(mut v, ui.Style { bg: .Some(tk.tray), radius: 0.0, clip_children: true })
     let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, m.tray.w, 1.0), fill: tk.hair })
     if m.nav > 0.0 {
         let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 1.0, m.tray.h), fill: tk.hair })
@@ -45,27 +45,27 @@ fn cl_tab_width(name: str) -> f32 {
     std.num.min<f32>(CL_TAB_MAX, std.num.max<f32>(54.0, pane_guess_w(name, PT_META) + 24.0))
 }
 
-fn cl_tabs(s: Shell, k: Look, tabs: Vec<BandTab>, wide: f32, mut v: ui.slab.View<Act>) {
-    let track = v.aligned("tabs", .Fixed(wide), .Fixed(CL_TAB_H + 2.0 * CL_TAB_INSET), CL_TAB_SEP, .Center)
-    v.style(well_style(k, k.well_canvas, R_KEY))
-    v.pad(ui.slab.Insets.all(CL_TAB_INSET))
+fn cl_tabs(s: Shell, k: Look, tabs: Vec<BandTab>, wide: f32, mut v: ui.View<Act>) {
+    let track = v.open_row("tabs", ui.Box { w: .Fixed(wide), h: .Fixed(CL_TAB_H + 2.0 * CL_TAB_INSET), gap: CL_TAB_SEP, align: .Center })
+    paper.v_style(mut v, well_style(k, k.well_canvas, R_KEY))
+    paper.v_pad(mut v, ui.Insets.all(CL_TAB_INSET))
     for i in 0..tabs.len() {
         let t = tabs[i]
         let current = t.on
         let width = cl_tab_width(t.name)
-        let cell = v.col_ix(i, .Fixed(width), .Fill, 0.0)
-        let box = v.stack("tab", .Fill, .Fill)
+        let cell = v.open_col_ix(i, ui.Box { w: .Fixed(width), h: .Fill, gap: 0.0 })
+        let box = v.open_stack("tab", ui.Box { w: .Fill, h: .Fill })
         let count = if t.unread > 0 { ", ${fmt_count(t.unread)} unread" } else { "" }
         let active = if current { ", selected" } else { "" }
         let id = pane_hit(mut v, "pick", "${t.name}${band_tab_kind(t)}${count}${active}", ui.Color.clear(), ui.Color.clear(),
             s.hover, R_CELL, Act.TabPick { index: i })
         if current {
-            v.style(ui.slab.Style {
-                fill_color: .Some(k.key), border_w: 1.0, border_color: .Some(k.key_edge)
-                ink_color: .Some(ui.Color.clear()), radius: R_CELL
+            paper.v_style(mut v, ui.Style {
+                bg: .Some(k.key), border_w: 1.0, border: .Some(k.key_edge)
+                color: .Some(ui.Color.clear()), radius: R_CELL
             })
         }
-        let words = v.aligned("words", .Fill, .Fill, 0.0, .Center)
+        let words = v.open_row("words", ui.Box { w: .Fill, h: .Fill, gap: 0.0, align: .Center })
         v.decorative()
         let name = middle_fit(t.name, pane_guess_w(t.name, PT_META), ui.nonneg_f32(width - 20.0))
         let weight = if current { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }
@@ -81,7 +81,7 @@ fn cl_tabs(s: Shell, k: Look, tabs: Vec<BandTab>, wide: f32, mut v: ui.slab.View
 /// Full-width Classic top toolbar: active place and unread count on the left (clearing macOS
 /// window controls), compact segmented tabs in the center, and message actions, search, New,
 /// and Settings on the right.
-fn ui_classic_band(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics) {
+fn ui_classic_band(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics) {
     let left_pad = std.num.max<f32>(14.0, s.controls_end + 4.0)
     let right_pad: f32 = 14.0
     let usable = ui.nonneg_f32(m.width - left_pad - right_pad)
@@ -123,8 +123,8 @@ fn ui_classic_band(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics) {
     let lead_w = title_w + (if show_unread { 8.0 + unread_w } else { 0.0 })
     let center_room = ui.nonneg_f32(usable - folders_w - lead_w - right_w - 24.0)
 
-    let band = v.aligned("band", .Fill, .Fixed(BAND), 0.0, .Center)
-    v.pad(insets(left_pad, 0.0, right_pad, 0.0))
+    let band = v.open_row("band", ui.Box { w: .Fill, h: .Fixed(BAND), gap: 0.0, align: .Center })
+    paper.v_pad(mut v, insets(left_pad, 0.0, right_pad, 0.0))
 
     if m.nav == 0.0 {
         let count_s = fmt_count(s.dir.inbox_unread)

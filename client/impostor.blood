@@ -13,7 +13,6 @@ const IMP_GAP: f32 = 6.0
 const IMP_MAX: u64 = 320
 
 /// Why a message looks like someone it isn't (`ReaderMessage.impostor`).
-@derive(Clone)
 pub enum Impostor {
     /// The sender's name is someone the person writes to, at `usual`.
     Name { usual: str }
@@ -82,13 +81,13 @@ fn imp_words(m: Message) -> str {
 
 /// The line under an open message's header, when the service found a sign: the caution's
 /// glyph, then the sentence on as many lines as it takes.
-fn draw_impostor(k: Look, m: Message, mut v: ui.slab.View<Act>) {
+fn draw_impostor(k: Look, m: Message, mut v: ui.View<Act>) {
     let said = imp_words(m)
     if said == "" { return }
-    let row = v.row("impostor", .Fill, .Hug, IMP_GAP)
-    v.pad(insets(0.0, IMP_OVER, 0.0, 0.0))
+    let row = v.open_row("impostor", ui.Box { w: .Fill, h: .Hug, gap: IMP_GAP })
+    paper.v_pad(mut v, insets(0.0, IMP_OVER, 0.0, 0.0))
     symbol(mut v, "glyph", "exclamationmark.triangle", IMP_GLYPH, 13.0, k.bad)
-    v.text_box("words", said, .Fill, .Hug, font(PT_META, ui.FACE_REGULAR))
+    v.text_box("words", said, .Fill, .Hug, v.style(ui.Style { font: font(PT_META, ui.FACE_REGULAR) }))
     ink(mut v, k.text)
     v.end(move row)
 }

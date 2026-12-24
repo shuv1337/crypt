@@ -24,7 +24,7 @@ pub const ORG_RUNS_KEPT: i64 = 500
 pub const ORG_DAY_MS: i64 = 86400000
 pub const ORG_MINUTE_MS: i64 = 60000
 /// The organizer's own tables as this build makes them (`meta.k = 'org'`).
-priv const ORG_VERSION: i64 = 2
+priv const ORG_VERSION: i64 = 3
 
 /// Every organizer table. All are additions: nothing of the mail store's own is redefined.
 /// A row about a conversation goes with the conversation (and so with its account).
@@ -98,6 +98,7 @@ CREATE TABLE IF NOT EXISTS org_muted (
     account TEXT NOT NULL,
     thread TEXT NOT NULL,
     at_ms INTEGER NOT NULL,
+    op INTEGER,
     PRIMARY KEY (account, thread),
     FOREIGN KEY (account, thread) REFERENCES threads (account, id) ON DELETE CASCADE
 ) WITHOUT ROWID;
@@ -106,7 +107,8 @@ CREATE TABLE IF NOT EXISTS org_blocked (
     name TEXT NOT NULL,
     at_ms INTEGER NOT NULL,
     from_account TEXT,
-    from_thread TEXT
+    from_thread TEXT,
+    op INTEGER
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS org_rules (
     id TEXT PRIMARY KEY NOT NULL,
@@ -151,6 +153,12 @@ pub fn org_init(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.Sql
     db.exec("BEGIN IMMEDIATE")?
     try {
         db.exec(ORG_DDL)?
+        if !has_row(mut db, "SELECT 1 FROM pragma_table_info('org_muted') WHERE name = 'op'", [])? {
+            db.exec("ALTER TABLE org_muted ADD COLUMN op INTEGER")?
+        }
+        if !has_row(mut db, "SELECT 1 FROM pragma_table_info('org_blocked') WHERE name = 'op'", [])? {
+            db.exec("ALTER TABLE org_blocked ADD COLUMN op INTEGER")?
+        }
         // A derived date only: keep each message, placement and snooze.
         db.exec("CREATE INDEX IF NOT EXISTS org_thread_dates ON threads(date, account, id);
             UPDATE slots SET date = (SELECT t.date FROM threads t WHERE t.account = slots.account AND t.id = slots.thread)
@@ -335,7 +343,7 @@ pub fn org_num(n: i64) -> std.json.Value {
 /// A one-member object: how serde writes a variant that carries data.
 priv fn org_one(name: str, value: std.json.Value) -> std.json.Value {
     let o: std.json.ObjectBuilder = std.json.object()
-    o.add(name, value)
+    o.push(name, value)
     o.finish()
 }
 
@@ -353,13 +361,13 @@ priv fn org_act_json(act: org_Act) -> std.json.Value {
         .Star { on } => org_one("Star", std.json.Value.Bool(on)),
         .Label { mailbox, on } => {
             let inner: std.json.ObjectBuilder = std.json.object()
-            inner.add("collection", std.json.Value.Str(mailbox.clone()))
-            inner.add("apply", std.json.Value.Bool(on))
+            inner.push("collection", std.json.Value.Str(mailbox.clone()))
+            inner.push("apply", std.json.Value.Bool(on))
             org_one("Label", inner.finish())
         },
         .Move { mailbox } => {
             let inner: std.json.ObjectBuilder = std.json.object()
-            inner.add("collection", std.json.Value.Str(mailbox.clone()))
+            inner.push("collection", std.json.Value.Str(mailbox.clone()))
             org_one("Move", inner.finish())
         },
     }
@@ -375,13 +383,13 @@ priv fn org_act_json(act: org_Act) -> std.json.Value {
 /// This is the organizer's only way to change a conversation's mail.
 pub fn org_submit(mut db: sqlite.Db, account: str, thread: str, scope: str, act: org_Act, now_ms: u64) -> Option<i64> needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     let key: std.json.ObjectBuilder = std.json.object()
-    key.add("account", std.json.Value.Str(account.clone()))
-    key.add("id", std.json.Value.Str(thread.clone()))
+    key.push("account", std.json.Value.Str(account.clone()))
+    key.push("id", std.json.Value.Str(thread.clone()))
     let args: std.json.ObjectBuilder = std.json.object()
-    args.add("revision", org_num(revision(mut db)?.to_i64()))
-    args.add("key", key.finish())
-    args.add("scope", std.json.Value.Str(scope.clone()))
-    args.add("action", org_act_json(act))
+    args.push("revision", org_num(revision(mut db)?.to_i64()))
+    args.push("key", key.finish())
+    args.push("scope", std.json.Value.Str(scope.clone()))
+    args.push("action", org_act_json(act))
     let scratch: Out = Out.new()
     ch_submit_mail(mut db, args.finish(), now_ms, mut scratch)?
     let answer: std.json.Value = org_answer(move scratch)
@@ -490,8 +498,8 @@ pub fn org_label_ensure(mut db: sqlite.Db, account: str, name: str, now_ms: u64)
     let found: Option<str> = find_text(mut db, "SELECT id FROM mailboxes WHERE account = ?1 AND role = 'custom' AND name = ?2 COLLATE NOCASE ORDER BY id LIMIT 1", [.Text(account.clone()), .Text(name.clone())])?
     if found is .Some(id) { return id.clone() }
     let args: std.json.ObjectBuilder = std.json.object()
-    args.add("account", std.json.Value.Str(account.clone()))
-    args.add("name", std.json.Value.Str(name.clone()))
+    args.push("account", std.json.Value.Str(account.clone()))
+    args.push("name", std.json.Value.Str(name.clone()))
     let scratch: Out = Out.new()
     lb_create_label(mut db, args.finish(), now_ms, mut scratch)?
     let answer: std.json.Value = org_answer(move scratch)
@@ -521,8 +529,10 @@ pub fn org_message_in_inbox(mut db: sqlite.Db, account: str, message: str) -> bo
 /// Dates the conversation's inbox row by its 'returned' record in `org_snoozes` now. Call it
 /// right after writing that record; from then on the `org_slot_lift` trigger keeps it so.
 pub fn org_lift(mut db: sqlite.Db, account: str, thread: str) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
-    exec(mut db, "UPDATE slots SET date = (SELECT z.returned_ms FROM org_snoozes z WHERE z.account = ?1 AND z.thread = ?2) WHERE mailbox = ?3 AND account = ?1 AND thread = ?2 AND EXISTS (SELECT 1 FROM org_snoozes z WHERE z.account = ?1 AND z.thread = ?2 AND z.state = 'returned' AND z.returned_ms > slots.date)",
-        [.Text(account.clone()), .Text(thread.clone()), .Text(mailbox_id(account, "inbox"))])?
+    let .Some(ret_ms) = find_int(mut db, "SELECT returned_ms FROM org_snoozes WHERE account = ?1 AND thread = ?2 AND state = 'returned' LIMIT 1",
+        [.Text(account.clone()), .Text(thread.clone())])? else { return }
+    exec(mut db, "UPDATE slots SET date = ?4 WHERE mailbox = ?3 AND account = ?1 AND thread = ?2 AND date < ?4",
+        [.Text(account.clone()), .Text(thread.clone()), .Text(mailbox_id(account, "inbox")), .Int(ret_ms)])?
 }
 
 /// The organizer's commands that change the store: each runs in a write transaction.

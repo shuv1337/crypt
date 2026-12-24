@@ -553,7 +553,6 @@ pub fn init(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteE
     init_filing(mut db)?
     org_init(mut db)?
     init_activity(mut db)?
-    init_path(mut db)?
     init_senders(mut db)?
     init_continued(mut db)?
     init_draft_remote(mut db)?
@@ -589,7 +588,8 @@ priv fn open_mail_schema(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { s
 priv fn search_gap(mut db: sqlite.Db) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
     get_int(mut db, "SELECT
         (SELECT rid FROM messages ORDER BY rid LIMIT 1) IS NOT (SELECT rowid FROM search ORDER BY rowid LIMIT 1)
-        OR (SELECT rid FROM messages ORDER BY rid DESC LIMIT 1) IS NOT (SELECT rowid FROM search ORDER BY rowid DESC LIMIT 1)", [])? != 0
+        OR (SELECT rid FROM messages ORDER BY rid DESC LIMIT 1) IS NOT (SELECT rowid FROM search ORDER BY rowid DESC LIMIT 1)
+        OR (SELECT count(*) FROM messages) <> (SELECT count(*) FROM search)", [])? != 0
 }
 
 /// Rebuild only our own derived index, in one transaction. A failed
@@ -612,7 +612,7 @@ pub fn recover_search(mut db: sqlite.Db, now_ms: u64, corrupt: bool) -> bool
                 db.exec("ROLLBACK")?
                 return false
             }
-            if corrupt { db.exec("INSERT INTO search(search) VALUES('rebuild')")? }
+            if corrupt { db.exec("DROP TABLE search")?; db.exec(DDL_SEARCH)? }
         } else { db.exec(DDL_SEARCH)? }
         if search_gap(mut db)? {
             db.exec("DELETE FROM search;

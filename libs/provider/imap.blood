@@ -12,6 +12,7 @@ struct ImapcPending {
     rows: u64 = 0
     proposed: ImapMailbox = ImapMailbox {}
     saw_exists: bool = false
+    accepts_continue: bool = false
     awaiting_initial: bool = false
     held: Vec<u8> = []
     challenges: u8 = 0
@@ -177,7 +178,7 @@ pub fn ImapSession.authenticate(mut s: ImapSession, mechanism: str, initial_resp
         let c: u8 = mechanism.byte(i)
         if !std.text.is_ascii_alnum(c) && c != '_' && c != '-' { fail .Protocol }
     }
-    let cmd: ImapcPending = ImapcPending { done: ImapDone { kind: .Authenticate } }
+    let cmd: ImapcPending = ImapcPending { done: ImapDone { kind: .Authenticate }, accepts_continue: true }
     let text: str = "AUTHENTICATE ${mechanism}"
     if s.has_capability("SASL-IR") {
         text.push(" ")
@@ -187,6 +188,50 @@ pub fn ImapSession.authenticate(mut s: ImapSession, mechanism: str, initial_resp
         cmd.held.push_bytes(b64_encode(initial_response))
     }
     imapc_queue(mut s, cmd, text)
+}
+
+priv fn imapc_quoted_len(text: str) -> Option<u64> {
+    let extra: u64 = 2
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if b == 0 || b == '\r' || b == '\n' || b >= 0x80 { return .None }
+        if b == '"' || b == '\\' { extra += 1 }
+    }
+    .Some(text.len() + extra)
+}
+
+priv fn imapc_push_quoted(mut out: Vec<u8>, text: str) {
+    out.push('"')
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if b == '"' || b == '\\' { out.push('\\') }
+        out.push(b)
+    }
+    out.push('"')
+}
+
+/// Issues RFC 3501 `LOGIN` (ASCII quoted strings) over an already-verified TLS session when
+/// `AUTH=PLAIN` is absent, capabilities are populated, and `LOGINDISABLED` is absent.
+/// Writes directly into `s.out` (wiped after send/finish/close) without intermediate `str` copies.
+pub fn ImapSession.login(mut s: ImapSession, user: str, secret: str) fails { ProviderError } {
+    imapc_idle(s)?
+    if !s.secure { fail .Tls }
+    if s.stage != .NotAuthenticated || s.caps.len() == 0 || s.has_capability("LOGINDISABLED") { fail .Unsupported }
+    if !wirec_plain(user) || !wirec_plain(secret) { fail .Authorization }
+    let .Some(ulen) = imapc_quoted_len(user) else { fail .Unsupported }
+    let .Some(slen) = imapc_quoted_len(secret) else { fail .Unsupported }
+    s.serial += 1
+    let tag: str = "A${s.serial}"
+    let cmd: ImapcPending = ImapcPending { tag: tag.clone(), done: ImapDone { kind: .Authenticate }, accepts_continue: false }
+    s.out.reserve(tag.len() + 10 + ulen + slen)
+    s.out.push_bytes(tag)
+    s.out.push_bytes(b" LOGIN ")
+    imapc_push_quoted(mut s.out, user)
+    s.out.push(' ')
+    imapc_push_quoted(mut s.out, secret)
+    s.out.push_bytes(b"\r\n")
+    s.taken = false
+    s.pending = .Some(cmd)
 }
 
 pub fn ImapSession.enable(mut s: ImapSession, qresync: bool) fails { ProviderError } {
@@ -517,7 +562,8 @@ fn imapc_reply(mut s: ImapSession, move response: ImapResponse) fails { Provider
             if pending.tag != tag { fail .Protocol }
         },
         .Continue(_) => {
-            if !imapc_active(s, .Authenticate) && !imapc_literal_due(s) && !imapc_idle_awaiting(s) {
+            let auth_cont = match s.pending { .Some(p) => p.accepts_continue, .None => false }
+            if !auth_cont && !imapc_literal_due(s) && !imapc_idle_awaiting(s) {
                 fail .Protocol
             }
         },

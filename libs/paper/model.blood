@@ -2,7 +2,7 @@
 /// content model (`Document`) and the pure helpers the stages must agree on.
 ///
 /// `parse.blood` (with `css.blood` and `entity.blood`) reads HTML into a `Dom`, `compose.blood`
-/// turns a `Dom` into a `Document`, `draw.blood` declares a `Document` into a `ui.slab.View`, and
+/// turns a `Dom` into a `Document`, `draw.blood` declares a `Document` into a `ui.View`, and
 /// `paper.blood` holds the public entry points. This file names no `ui` type, so the first two
 /// stages check with `std` alone.
 ///

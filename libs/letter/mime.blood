@@ -232,7 +232,7 @@ pub enum MimeEncoding {
 }
 
 /// The headers that determine how to walk or display one entity.
-@derive(Eq, Clone)
+@derive(Eq)
 pub struct MimeHead {
     kind: str = "text/plain"
     charset: str = ""

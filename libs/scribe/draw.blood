@@ -174,7 +174,7 @@ fn dr_thumb(e: Editor, width: f32) -> Option<ui.Rect> {
 // ---- Marks: painted on the lines group, behind its rows ----
 
 /// The selection (the IME's clause while composing): one rect a visible line, the line's full height.
-fn dr_selection<Msg>(mut v: ui.slab.View<Msg>, e: Editor, span: DrSpan, width: f32, fill: ui.Color) {
+fn dr_selection<Msg>(mut v: ui.View<Msg>, e: Editor, span: DrSpan, width: f32, fill: ui.Color) {
     let sel = view_sel(e)
     let lo = sel_lo(sel)
     let hi = sel_hi(sel)
@@ -188,7 +188,7 @@ fn dr_selection<Msg>(mut v: ui.slab.View<Msg>, e: Editor, span: DrSpan, width: f
 }
 
 /// The underline of the marked (IME) run, a segment under each visible line it is on.
-fn dr_marked<Msg>(mut v: ui.slab.View<Msg>, e: Editor, span: DrSpan, width: f32, fill: ui.Color) {
+fn dr_marked<Msg>(mut v: ui.View<Msg>, e: Editor, span: DrSpan, width: f32, fill: ui.Color) {
     let (lo, hi) = marked_range(e)
     if lo == hi { return }
     let y = dr_clamp((e.line_h + DR_RISE_EM * e.font_pt) / 2.0 + DR_UNDER_EM * e.font_pt, 0.0, e.line_h - DR_UNDER_H)
@@ -201,7 +201,7 @@ fn dr_marked<Msg>(mut v: ui.slab.View<Msg>, e: Editor, span: DrSpan, width: f32,
 }
 
 /// The caret, when the selection is one and its line is in view.
-fn dr_caret<Msg>(mut v: ui.slab.View<Msg>, e: Editor, span: DrSpan, width: f32, fill: ui.Color) {
+fn dr_caret<Msg>(mut v: ui.View<Msg>, e: Editor, span: DrSpan, width: f32, fill: ui.Color) {
     let sel = view_sel(e)
     if sel.anchor != sel.caret { return }
     let line = caret_line(e)
@@ -216,7 +216,7 @@ fn dr_caret<Msg>(mut v: ui.slab.View<Msg>, e: Editor, span: DrSpan, width: f32, 
 /// The root is the screen reader's text field: its name is the placeholder ("Message" when there
 /// is none) and its value the committed text, never text the IME still holds. The bytes go in
 /// the declaration's text and the mark right behind the root: marks are read in node order.
-fn dr_field<Msg>(mut v: ui.slab.View<Msg>, e: Editor) {
+fn dr_field<Msg>(mut v: ui.View<Msg>, e: Editor) {
     let n = v.decl.len()
     if n == 0 { return }
     let label_at = v.decl.bytes.len()
@@ -230,7 +230,7 @@ fn dr_field<Msg>(mut v: ui.slab.View<Msg>, e: Editor) {
     let end = v.decl.bytes.len()
     // The declaration's offsets are 32 bits wide.
     if end > 4294967295 { return }
-    v.decl.marks.push(ui.slab.Mark {
+    v.decl.marks.push(ui.engine.Mark {
         node: (n - 1).to_u32()
         field_label: .Some((label_at.to_u32(), (value_at - label_at).to_u32()))
         flags: 0u8
@@ -241,9 +241,8 @@ fn dr_field<Msg>(mut v: ui.slab.View<Msg>, e: Editor) {
 
 /// One line of type on the open row, `wide` across and a line tall, moved up by the scroll's
 /// remainder `dy` (paint only: the row keeps its place and the root's clip cuts what leaves it).
-fn dr_type<Msg>(mut v: ui.slab.View<Msg>, key: str, words: str, wide: ui.slab.Len, e: Editor, ink: ui.Color, dy: f32) {
-    v.text_box(key, words, wide, .Fixed(e.line_h), ui.slab.Font.sized(e.font_pt, e.face))
-    v.style(ui.slab.Style { ink_color: .Some(ink) })
+fn dr_type<Msg>(mut v: ui.View<Msg>, key: str, words: str, wide: ui.Sizing, e: Editor, ink: ui.Color, dy: f32) {
+    v.text_box(key, words, wide, .Fixed(e.line_h), v.style(ui.Style { font: ui.Font.sized(e.font_pt, e.face), color: .Some(ink) }))
     if dy != 0.0 { let _ = v.slide_text(0.0, dy, 0.0) }
 }
 
@@ -251,9 +250,9 @@ fn dr_type<Msg>(mut v: ui.slab.View<Msg>, key: str, words: str, wide: ui.slab.Le
 /// first the marks, which a group paints behind its children and only takes before its first,
 /// then a row a line, keyed by the line's index. An empty editor's one row holds the
 /// placeholder, faint and on one line.
-fn dr_lines<Msg>(mut v: ui.slab.View<Msg>, e: Editor, width: f32, inks: DrInks, focused: bool) {
+fn dr_lines<Msg>(mut v: ui.View<Msg>, e: Editor, width: f32, inks: DrInks, focused: bool) {
     let span = dr_span(e)
-    let lines = v.col("lines", .Fill, .Fixed((span.last - span.first).to_f32() * e.line_h), 0.0)
+    let lines = v.open_col("lines", ui.Box { w: .Fill, h: .Fixed((span.last - span.first).to_f32() * e.line_h), gap: 0.0 })
     v.decorative()
     dr_selection(mut v, e, span, width, if focused { inks.accent } else { inks.quiet })
     if composing(e) { dr_marked(mut v, e, span, width, inks.body) }
@@ -265,7 +264,7 @@ fn dr_lines<Msg>(mut v: ui.slab.View<Msg>, e: Editor, width: f32, inks: DrInks, 
     let hint = bytes.len == 0 && e.placeholder.len() > 0
     for i in span.first..span.last {
         let l = e.lines[i]
-        let row = v.col_ix(i, .Fill, .Fixed(e.line_h), 0.0)
+        let row = v.open_col_ix(i, ui.Box { w: .Fill, h: .Fixed(e.line_h), gap: 0.0 })
         if hint {
             if i == 0 { dr_type(mut v, "hint", e.placeholder, .Fill, e, inks.faint, span.dy) }
         } else if l.start < l.vis && dr_cut(bytes, l.start) && dr_cut(bytes, l.vis) {
@@ -282,19 +281,18 @@ fn dr_lines<Msg>(mut v: ui.slab.View<Msg>, e: Editor, width: f32, inks: DrInks, 
 /// selection the accent. It needs no host and never changes `e`: with a stale layout cache it
 /// declares the field alone (and an empty editor's placeholder) rather than read lines that
 /// describe other text.
-pub fn draw<Msg>(mut v: ui.slab.View<Msg>, e: Editor, width: f32, dark: bool, focused: bool) {
+pub fn draw<Msg>(mut v: ui.View<Msg>, e: Editor, width: f32, dark: bool, focused: bool) {
     let column = ui.nonneg_f32(width)
     let inks = dr_inks(dark)
-    let tall: ui.slab.Len = if e.view.h > 0.0 { .Fixed(e.view.h) } else { .Fill }
-    let root = v.col("scribe", .Fixed(column), tall, 0.0)
-    v.style(ui.slab.Style { clip_children: true })
+    let tall: ui.Sizing = if e.view.h > 0.0 { .Fixed(e.view.h) } else { .Fill }
+    let root = v.open_col("scribe", ui.Box { w: .Fixed(column), h: tall, gap: 0.0, style: v.style(ui.Style { clip_children: true }) })
     dr_field(mut v, e)
     if laid(e) {
         dr_lines(mut v, e, column, inks, focused)
     } else if e.shown.len() == 0 && e.placeholder.len() > 0 {
-        let lines = v.col("lines", .Fill, .Fixed(e.line_h), 0.0)
+        let lines = v.open_col("lines", ui.Box { w: .Fill, h: .Fixed(e.line_h), gap: 0.0 })
         v.decorative()
-        let row = v.col_ix(0, .Fill, .Fixed(e.line_h), 0.0)
+        let row = v.open_col_ix(0, ui.Box { w: .Fill, h: .Fixed(e.line_h), gap: 0.0 })
         dr_type(mut v, "hint", e.placeholder, .Fill, e, inks.faint, 0.0)
         v.end(move row)
         v.end(move lines)

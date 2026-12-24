@@ -348,7 +348,7 @@ pub fn tone_turn(mut s: Shell, still: bool) -> bool {
 
 /// Whether the control with the keys is one of the light pane's: what the toolkit draws itself round it
 /// (a field's selection, the keys' ring) is then the light look's (shell.blood `prepare`).
-pub fn tone_has_keys(s: Shell, w: ui.slab.Window<Act>) -> bool {
+pub fn tone_has_keys(s: Shell, w: ui.Scene<Act>) -> bool {
     if !s.tone.light || !tone_here(s) || w.eph.focus.is_none() { return false }
     let .Some(pane) = w.slab.v.decl.find(rd_opening_id(s, metrics(s))) else { return false }
     let .Some(at) = w.slab.v.decl.find(w.eph.focus) else { return false }
@@ -362,15 +362,15 @@ pub fn tone_tray(s: Shell, m: Metrics, k: Look) -> Look { if !m.split && tone_he
 
 /// The tray's edge again over a light app's white pane, which reaches to the tray's sides and scrolls a page's
 /// ground under them. In a dark app the light pane has none.
-pub fn tone_edge(s: Shell, m: Metrics, k: Look, mut v: ui.slab.View<Act>) {
+pub fn tone_edge(s: Shell, m: Metrics, k: Look, mut v: ui.View<Act>) {
     if !s.tone.white { return }
-    let edge = v.stack("edge", .Fill, .Fill)
+    let edge = v.open_stack("edge", ui.Box { w: .Fill, h: .Fill })
     v.decorative()
     if s.prefs.layout == UiKind.Classic {
         let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, m.tray.w, 1.0), fill: k.hair })
         if m.nav > 0.0 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 1.0, m.tray.h), fill: k.hair }) }
     } else {
-        v.style(ui.slab.Style { border_w: 1.0, border_color: .Some(k.tray_edge), radius: if s.prefs.layout == UiKind.Mail { R_KEY } else { R_TRAY } })
+        paper.v_style(mut v, ui.Style { border_w: 1.0, border: .Some(k.tray_edge), radius: if s.prefs.layout == UiKind.Mail { R_KEY } else { R_TRAY } })
     }
     v.end(move edge)
 }
@@ -378,19 +378,19 @@ pub fn tone_edge(s: Shell, m: Metrics, k: Look, mut v: ui.slab.View<Act>) {
 /// What is left of the old look over something new in the pane, or in its place (the list, a message being
 /// written, a file's look): its ground, going. It floats, so it is over words too, and nothing under it has
 /// to know of it.
-pub fn tone_veil(s: Shell, m: Metrics, mut v: ui.slab.View<Act>) {
+pub fn tone_veil(s: Shell, m: Metrics, mut v: ui.View<Act>) {
     if !tone_moves(s) || !s.tone.over || !s.prefs.dark { return }
     let at = s.tone.at
     let film = tone_film(s, s.tone.light)
     if film.a <= 0.0 || at.w < 1.0 || at.h < 1.0 { return }
-    let pos = v.col("veil", .Fill, .Fill, 0.0)
+    let pos = v.open_col("veil", ui.Box { w: .Fill, h: .Fill, gap: 0.0 })
     v.decorative()
-    v.style(ui.slab.Style { overlay: true, blocks_input: false, fill_color: .Some(ui.Color.clear()) })
-    v.pad(insets(at.x, at.y, ui.nonneg_f32(m.width - at.x - at.w), ui.nonneg_f32(m.height - at.y - at.h)))
-    let ground = v.stack("ground", .Fill, .Fill)
+    paper.v_style(mut v, ui.Style { overlay: true, blocks_input: false, bg: .Some(ui.Color.clear()) })
+    paper.v_pad(mut v, insets(at.x, at.y, ui.nonneg_f32(m.width - at.x - at.w), ui.nonneg_f32(m.height - at.y - at.h)))
+    let ground = v.open_stack("ground", ui.Box { w: .Fill, h: .Fill })
     let r: f32 = match s.prefs.layout { .Classic => 0.0, .Mail => R_KEY, .Zen => R_TRAY }
     let left: f32 = if s.tone.split { 0.0 } else { r }
-    v.style(ui.slab.Style { fill_color: .Some(film), radii: .Some(ui.CornerRadii.new(left, r, r, left)) })
+    paper.v_style(mut v, ui.Style { bg: .Some(film), radii: .Some(ui.CornerRadii.new(left, r, r, left)) })
     v.end(move ground)
     v.end(move pos)
 }

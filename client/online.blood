@@ -62,7 +62,7 @@ priv fn imap_observations(link: provider.ImapLink) -> str {
 }
 
 priv fn network_read(mut db: sqlite.Db, sign: SignIn, name: str, args: std.json.Value) -> str
-    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
     let account = checked_account(args, name, sign)?
     if account != sign.account { fail post.offline() }
@@ -108,7 +108,7 @@ priv fn network_read(mut db: sqlite.Db, sign: SignIn, name: str, args: std.json.
         if retries.len() == 0 { return "{\"ok\":{\"Count\":0}}" }
         login.retry = true
     }
-    if post.path_state(mut db)?.limited() {
+    if post.path_state(db).limited() {
         if !post.has_row(mut db, "SELECT 1 FROM streams WHERE account=?1 AND place=?2 AND checkpoint<>'' AND resetting=0",
                 [.Text(account.clone()), .Text(login_place(login))])? { fail post.refusal("Unavailable", "limitedNetwork") }
         login.page_limit = 1
@@ -133,21 +133,20 @@ priv fn network_read(mut db: sqlite.Db, sign: SignIn, name: str, args: std.json.
 /// account backs off independently; manual checks can still try immediately.
 fn incoming_due(mut db: sqlite.Db, sign: SignIn, now: u64) -> bool
     needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let tried_ms = post.recent_tried_ms(db, sign.account)
     post.has_row(mut db, "SELECT 1 FROM streams s JOIN remotes r ON r.account=s.account
         LEFT JOIN inbox_trouble t ON t.account=s.account
-        LEFT JOIN temp.mail_recent m ON m.account=s.account
         WHERE s.account=?1 AND s.place=?2 AND r.enabled=1 AND s.checkpoint<>''
           AND s.resetting=0 AND s.synced_ms IS NOT NULL AND s.synced_ms<=?3-15000
           AND (t.kind IS NULL OR t.kind NOT IN ('SignIn','Certificate','Storage'))
-          AND coalesce(m.tried_ms,0)<=?3-CASE WHEN t.attempts>=5 THEN 900000
+          AND ?4<=?3-CASE WHEN t.attempts>=5 THEN 900000
               WHEN t.attempts>=3 THEN 300000 WHEN t.attempts>=1 THEN 60000 ELSE 15000 END",
-        [.Text(sign.account.clone()), .Text(login_place(sign)), .UInt(now)])?
+        [.Text(sign.account.clone()), .Text(login_place(sign)), .UInt(now), .UInt(tried_ms)])?
 }
 
 fn incoming_once(mut db: sqlite.Db, sign: SignIn, now: u64)
-    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time } fails { sqlite.SqliteError } {
-    post.exec(mut db, "INSERT OR REPLACE INTO temp.mail_recent(account,tried_ms) VALUES(?1,?2)",
-        [.Text(sign.account.clone()), .UInt(now)])?
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock } fails { sqlite.SqliteError } {
+    post.recent_mark(mut db, sign.account, now)
     let login = sign.clone()
     login.page_limit = 1
     login.head_only = true
@@ -161,7 +160,7 @@ fn incoming_once(mut db: sqlite.Db, sign: SignIn, now: u64)
 }
 
 fn freshen_bound(mut db: sqlite.Db, sessions: Vec<SignIn>)
-    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time } fails { sqlite.SqliteError } {
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock } fails { sqlite.SqliteError } {
     let now = wall_ms()
     for sign in sessions {
         if incoming_due(mut db, sign, now)? { incoming_once(mut db, sign, now)?; break }
@@ -171,9 +170,9 @@ fn freshen_bound(mut db: sqlite.Db, sessions: Vec<SignIn>)
 /// Only a local window that opted in submits this work. A turn checks at
 /// most one account so UI requests can run between two slow servers.
 fn incoming_turn(mut db: sqlite.Db, sessions: Vec<SignIn>, start: u64) -> (u64, bool)
-    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time } fails { sqlite.SqliteError } {
-    let path = post.path_state(mut db)?
-    if path.path == "Offline" || path.limited() || sessions.len() == 0 { return (0, false) }
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock } fails { sqlite.SqliteError } {
+    let path = post.path_state(db)
+    if path.offline() || path.limited() || sessions.len() == 0 { return (0, false) }
     let now = wall_ms()
     for offset in 0..sessions.len() {
         let i = (start + offset) % sessions.len()
@@ -195,7 +194,7 @@ fn login_place(login: SignIn) -> str {
 /// Only the local process can add to these in-memory sessions. An account
 /// selected over the protocol must match one of them before any dial.
 priv fn read_bound(mut db: sqlite.Db, sessions: Vec<SignIn>, name: str, args: std.json.Value) -> str
-    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
     if name == "SearchServer" { return provider_search(mut db, sessions, args)? }
     if sessions.len() == 1 { return network_read(mut db, sessions[0], name, args)? }
@@ -228,7 +227,7 @@ priv fn read_bound(mut db: sqlite.Db, sessions: Vec<SignIn>, name: str, args: st
 /// Stay off the network for all normal local commands and for every
 /// invocation that didn't explicitly opt into a connected session.
 pub fn connected_request(mut db: sqlite.Db, mut sessions: Vec<SignIn>, command: str) -> Option<str>
-    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time } {
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock } {
     if sessions.len() == 0 { return .None }
     let scan = std.json.Cursor.new(command)
     let .Some(f) = (scan.next_field() ?? .None) else { return .None }
@@ -263,7 +262,7 @@ pub fn connected_request(mut db: sqlite.Db, mut sessions: Vec<SignIn>, command: 
             f.key_eq("RefreshIdentities") || f.key_eq("ProviderFacts") || f.key_eq("RetryUnreadable")) { return .None }
     let reply = try {
         let c = post.as_variant(json_value(command))?
-        if post.path_state(mut db)?.path == "Offline" {
+        if post.path_state(db).offline() {
             if c.name == "SearchServer" { return .None }
             fail post.offline()
         }
@@ -284,10 +283,10 @@ pub fn connected_request(mut db: sqlite.Db, mut sessions: Vec<SignIn>, command: 
 /// changes its normal inbox, clears an inbox failure or modifies its rights.
 /// Resolve the name twice: against the account directory and today's LIST.
 fn read_folder(mut db: sqlite.Db, sessions: Vec<SignIn>, account: str, name: str) -> str
-    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time } {
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock } {
     try {
-        let path = post.path_state(mut db)?
-        if path.path == "Offline" { return "{\"err\":\"Offline\"}" }
+        let path = post.path_state(db)
+        if path.offline() { return "{\"err\":\"Offline\"}" }
         if path.limited() { return "{\"err\":\"Limited\"}" }
         if post.remote_gate(mut db, account)? != post.RemoteKind.Imap { fail post.invalid() }
         if name == "" || !post.has_row(mut db, "SELECT 1 FROM places WHERE account=?1 AND key=?2

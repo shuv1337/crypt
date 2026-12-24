@@ -22,40 +22,40 @@ const MV_UNDER: f32 = 18.0
 const MV_KEY_H: f32 = 32.0
 
 /// The invitation `msg` carries, in the open column over its text.
-pub fn draw_meeting(s: Shell, k: Look, msg: Message, mut v: ui.slab.View<Act>) {
+pub fn draw_meeting(s: Shell, k: Look, msg: Message, mut v: ui.View<Act>) {
     let .Some(at) = meet_shown(s, msg.id) else { return }
     let inv = s.meet.cards[at.card].invites[at.invite]
     let quiet = font(PT_META, ui.FACE_REGULAR)
     let body = font(PT_BODY, ui.FACE_REGULAR)
     let title = meet_title(inv)
-    let box = v.row("meeting", .Fill, .Hug, MV_GAP)
-    v.pad(insets(0.0, 0.0, 0.0, MV_UNDER))
+    let box = v.open_row("meeting", ui.Box { w: .Fill, h: .Hug, gap: MV_GAP })
+    paper.v_pad(mut v, insets(0.0, 0.0, 0.0, MV_UNDER))
     v.describe(0, "Invitation: ${title}")
     // The glyph sits on the name's first line.
-    let mark = v.col("mark", .Fixed(MV_GLYPH), .Hug, 0.0)
-    v.pad(insets(0.0, 3.0, 0.0, 0.0))
+    let mark = v.open_col("mark", ui.Box { w: .Fixed(MV_GLYPH), h: .Hug, gap: 0.0 })
+    paper.v_pad(mut v, insets(0.0, 3.0, 0.0, 0.0))
     symbol(mut v, "glyph", "calendar", MV_GLYPH, 13.0, k.muted)
     v.end(move mark)
-    let words = v.col("words", .Fill, .Hug, MV_PITCH)
-    v.text_box("title", title, .Fill, .Hug, font(PT_BODY, ui.FACE_SEMIBOLD))
+    let words = v.open_col("words", ui.Box { w: .Fill, h: .Hug, gap: MV_PITCH })
+    v.text_box("title", title, .Fill, .Hug, v.style(ui.Style { font: font(PT_BODY, ui.FACE_SEMIBOLD) }))
     ink(mut v, k.text)
     let said = meet_said(s, inv)
     if said.len() > 0 {
-        v.text_box("said", said, .Fill, .Hug, quiet)
+        v.text_box("said", said, .Fill, .Hug, v.style(ui.Style { font: quiet }))
         ink(mut v, k.muted)
     }
     let when = meet_when_words(inv.start, inv.end, inv.all_day, s.clock, s.out.zone)
     if when.len() > 0 {
-        v.text_box("when", when, .Fill, .Hug, body)
+        v.text_box("when", when, .Fill, .Hug, v.style(ui.Style { font: body }))
         ink(mut v, k.body)
     }
     if inv.repeats {
         let often = if inv.often.len() > 0 { inv.often } else { "Repeats" }
-        v.text_box("often", often, .Fill, .Hug, quiet)
+        v.text_box("often", often, .Fill, .Hug, v.style(ui.Style { font: quiet }))
         ink(mut v, k.muted)
     }
     if inv.place.len() > 0 {
-        v.text_box("place", inv.place, .Fill, .Hug, body)
+        v.text_box("place", inv.place, .Fill, .Hug, v.style(ui.Style { font: body }))
         ink(mut v, k.body)
     }
     mv_answer(s, k, at, inv, title, mut v)
@@ -66,7 +66,7 @@ pub fn draw_meeting(s: Shell, k: Look, msg: Message, mut v: ui.slab.View<Act>) {
 /// The person's answer, under the facts: what became of the event when nothing is left to
 /// answer; the answer given, with Change answer once its reply has gone; or the three
 /// answers, each a key. Someone who was not asked sees none of it.
-fn mv_answer(s: Shell, k: Look, at: MeetAt, inv: Invite, title: str, mut v: ui.slab.View<Act>) {
+fn mv_answer(s: Shell, k: Look, at: MeetAt, inv: Invite, title: str, mut v: ui.View<Act>) {
     let quiet = font(PT_META, ui.FACE_REGULAR)
     let message = s.meet.cards[at.card].message
     let able = meet_answerable(s, inv)
@@ -75,7 +75,7 @@ fn mv_answer(s: Shell, k: Look, at: MeetAt, inv: Invite, title: str, mut v: ui.s
         let words = meet_gone_words(gone, able)
         if words.len() > 0 {
             v.spacer("over_gone", .Fill, .Fixed(MV_OVER_ANSWER - MV_PITCH))
-            v.text_box("gone", words, .Fill, .Hug, quiet)
+            v.text_box("gone", words, .Fill, .Hug, v.style(ui.Style { font: quiet }))
             ink(mut v, k.muted)
         }
         return
@@ -83,7 +83,7 @@ fn mv_answer(s: Shell, k: Look, at: MeetAt, inv: Invite, title: str, mut v: ui.s
     if !able { return }
     if meet_given(s, at) is .Some(answer) {
         v.spacer("over_given", .Fill, .Fixed(MV_OVER_ANSWER - MV_PITCH))
-        let row = v.aligned("given", .Fill, .Fixed(MV_KEY_H), 12.0, .Center)
+        let row = v.open_row("given", ui.Box { w: .Fill, h: .Fixed(MV_KEY_H), gap: 12.0, align: .Center })
         let reply = if s.meet.cards[at.card].sending is .Some(_) { "Queuing answer…" }
             else if meet_held(s, inv) { match answer {
                 .Accepted => "Yes · Queued in Outbox"
@@ -114,11 +114,11 @@ fn mv_answer(s: Shell, k: Look, at: MeetAt, inv: Invite, title: str, mut v: ui.s
     let lead = meet_lead(s, at)
     if lead.len() > 0 {
         v.spacer("over_lead", .Fill, .Fixed(MV_OVER_ANSWER - MV_PITCH))
-        v.text_box("lead", lead, .Fill, .Hug, quiet)
+        v.text_box("lead", lead, .Fill, .Hug, v.style(ui.Style { font: quiet }))
         ink(mut v, k.muted)
     }
     v.spacer("over_keys", .Fill, .Fixed(MV_OVER_ANSWER - MV_PITCH))
-    let row = v.aligned("answers", .Fill, .Fixed(MV_KEY_H), 6.0, .Center)
+    let row = v.open_row("answers", ui.Box { w: .Fill, h: .Fixed(MV_KEY_H), gap: 6.0, align: .Center })
     mv_key(s, k, at, "accept", "Accept", Rsvp.Accepted, title, mut v)
     mv_key(s, k, at, "maybe", "Maybe", Rsvp.Tentative, title, mut v)
     mv_key(s, k, at, "decline", "Decline", Rsvp.Declined, title, mut v)
@@ -126,7 +126,7 @@ fn mv_answer(s: Shell, k: Look, at: MeetAt, inv: Invite, title: str, mut v: ui.s
 }
 
 /// One answer: a key that says what it answers and, to a screen reader, which event.
-fn mv_key(s: Shell, k: Look, at: MeetAt, key: str, words: str, answer: Rsvp, title: str, mut v: ui.slab.View<Act>) {
+fn mv_key(s: Shell, k: Look, at: MeetAt, key: str, words: str, answer: Rsvp, title: str, mut v: ui.View<Act>) {
     let _ = key_button_in(mut v, key, words, MV_KEY_H, s, k, Act.Meet { act: .Answer { ask: meet_ask(s, at, answer) } })
     rd_centre(MV_KEY_H, mut v)
     v.describe(0, title)

@@ -216,9 +216,9 @@ fn red_quote(mut s: Shell, index: u64) {
 
 /// The link's own words, never cutting through a character or copying a long message.
 fn red_link_label(text: str, start: u64, end: u64) -> str {
-    if start >= end || end > text.len() || ui.utf8_is_cont(text.byte(start)) { return "" }
+    if start >= end || end > text.len() || !ui.utf8_is_lead(text.byte(start)) { return "" }
     let stop = std.num.min<u64>(end, start + 120)
-    while stop > start && stop < text.len() && ui.utf8_is_cont(text.byte(stop)) { stop -= 1 }
+    while stop > start && stop < text.len() && !ui.utf8_is_lead(text.byte(stop)) { stop -= 1 }
     text[start..stop].clone()
 }
 
@@ -431,8 +431,7 @@ fn red_mail(mut s: Shell, verb: Verb) {
         if unread { red_count(mut s, false) }
         feed_groups_refold(mut s, move fold, FgHow.Stay)
     } else { red_patch(mut s, key, verb) }
-    if s.undo.len() >= 50 { let _ = s.undo.remove(0) ?? UndoItem {} }
-    s.undo.push(UndoItem { ticket, key: key.clone(), verb, removed, epoch: s.list.epoch })
+    push_undo(mut s, UndoItem { ticket, key: key.clone(), verb, removed, epoch: s.list.epoch })
     request(mut s, .Mail { key, verb, ticket })
     s.say(words, .Quiet, "Undo", .Undo, 5000)
     if read_on {
@@ -450,6 +449,12 @@ fn red_toggle(mut s: Shell, star: bool) {
     red_mail(mut s, verb)
 }
 
+/// Pushes an undo entry, evicting the oldest once the 50-item cap is reached.
+pub fn push_undo(mut s: Shell, move item: UndoItem) {
+    if s.undo.len() >= 50 { let _ = s.undo.remove(0) ?? UndoItem {} }
+    s.undo.push(move item)
+}
+
 fn red_undo_send(mut s: Shell) {
     let op = s.net.held_send
     if op == 0 { return }
@@ -462,27 +467,27 @@ fn red_undo_send(mut s: Shell) {
 fn red_undo(mut s: Shell) {
     discard_expire(mut s)
     let discarded = s.discard.ticket
-    if discarded == 0 || s.find.removed.ticket > discarded {
-        if find_undo(mut s) { return }
-    }
     // An item already waiting for its operation id has been put back locally.
     // Leave it for the matching answer and let another Z reach the item below it.
     let i = s.undo.len()
     while i > 0 && s.undo[i - 1].wanted { i -= 1 }
-    // A held invitation and a label change share the same ticket clock as mail.
+    // Held invitation, saved-search removal, and label edits share the same ticket clock as mail.
     let mail: u64 = if i == 0 { 0 } else { s.undo[i - 1].ticket }
-    let newest = std.num.max<u64>(mail, discarded)
+    let found_t: u64 = if s.find.removed.on { s.find.removed.ticket } else { 0 }
+    let base = std.num.max<u64>(mail, discarded)
+    let newest = std.num.max<u64>(base, found_t)
     let meeting = s.meet.hold
-    let active = meeting.op != 0 && (meeting.until_ms == 0 || s.clock.now_ms < meeting.until_ms)
+    let active = meeting.op != 0 && s.meet.taking == 0 && (meeting.until_ms == 0 || s.clock.now_ms < meeting.until_ms)
     let floor = if active { std.num.max<u64>(newest, meeting.ticket) } else { newest }
     if label_editor_undo(mut s, floor) { return }
     if meet_undo(mut s, newest) { return }
+    if find_undo(mut s, base) { return }
     // Cleanup "Unsubscribe and mark all done": cancel the held unsubscribe and also undo mark-done.
-    if s.net.held_send != 0 && s.net.held_send == s.extra.unsub_leaving_op {
+    if s.net.held_send != 0 && s.net.held_send == s.extra.unsub_leaving_op && base < s.net.held_ticket && discarded <= mail && i > 0 {
         extra_undo_cleanup_unsub(mut s)
     }
     // Newest first: a message still in its hold is taken back before the mail actions made before it.
-    if s.net.held_send != 0 && newest < s.net.held_ticket {
+    if s.net.held_send != 0 && base < s.net.held_ticket {
         red_undo_send(mut s)
         return
     }
@@ -589,7 +594,7 @@ fn red_palette_close(mut s: Shell) {
     if tips { s.focus_next = fid_search() }
 }
 
-fn red_run(mut s: Shell, index: u64) -> ui.Cmd<Act> {
+fn red_run(mut s: Shell, index: u64) -> Cmd<Act> {
     if index >= s.palette.items.len() { return .None }
     let msg = s.palette.items[index].act.clone()
     // A space's editor stays up while its rows run: an inbox is ticked, the question is
@@ -597,20 +602,20 @@ fn red_run(mut s: Shell, index: u64) -> ui.Cmd<Act> {
     // So does an import's review while its filters are ticked (rulebook_import.blood).
     if spaces_keeps(s, msg) || rule_import_keeps(s, msg) {
         s.palette.cursor = index
-        return ui.Cmd<Act>.One { effect: ui.Effect<Act>.Send { msg } }
+        return Cmd<Act>.One { effect: ui.Effect<Act>.Send { msg } }
     }
     // The suggestions menu stays up while its rows run: a suggestion's page, its question and
     // the question's answer are asked in the one menu, so a change is only ever asked from the
     // page that is on screen (suggest.blood).
     if suggest_keeps(s, msg) {
         s.palette.cursor = index
-        return ui.Cmd<Act>.One { effect: ui.Effect<Act>.Send { msg } }
+        return Cmd<Act>.One { effect: ui.Effect<Act>.Send { msg } }
     }
     // Cleanup's Mark done is asked and answered with the menu up: the answer is taken only
     // from the question on screen, never from one a closed menu left behind (cleanup.blood).
     if cleanup_keeps(s, msg) || extra_keeps(s, msg) || alias_keeps(s, msg) {
         s.palette.cursor = index
-        return ui.Cmd<Act>.One { effect: ui.Effect<Act>.Send { msg } }
+        return Cmd<Act>.One { effect: ui.Effect<Act>.Send { msg } }
     }
     // Only selecting Queue can spend this confirmation. Closing the menu by
     // Escape, Cancel or a click elsewhere invalidates it immediately.
@@ -622,7 +627,7 @@ fn red_run(mut s: Shell, index: u64) -> ui.Cmd<Act> {
     red_palette_close(mut s)
     if queue { s.check.sure = true }
     if sure != 0 { s.signin_apps.asked = sure }
-    ui.Cmd<Act>.One { effect: ui.Effect<Act>.Send { msg } }
+    Cmd<Act>.One { effect: ui.Effect<Act>.Send { msg } }
 }
 
 /// Whether this account can keep a draft, even without a delivery transport.
@@ -654,7 +659,7 @@ fn red_begin_next(mut s: Shell) {
         s.compose_next = .None
         return
     }
-    if s.draft.filing || s.draft.saving || s.draft.sending || s.draft.busy { return }
+    if s.draft.busy_any() { return }
     let pending: Option<ComposeAsk> = .None
     std.mem.swap(mut pending, mut s.compose_next)
     let .Some(ask) = pending else { return }
@@ -735,7 +740,7 @@ pub fn draft_edited(mut s: Shell) {
     s.draft.dirty = true
     s.draft.touched = true
     s.draft.edited_ms = s.clock.now_ms
-    s.draft.status = ""
+    s.draft.status = .Empty
     s.draft.fault = ""
     s.draft.refused = 0
     snippets_typed(mut s)
@@ -781,7 +786,7 @@ fn draft_upload_choice(s: Shell) -> bool {
     let d = s.draft
     if !d.open || d.locked() || d.dirty || d.busy || d.saving || d.uploading || d.filing || d.conflict { return false }
     if d.id == "" || d.revision <= 0 || (d.fresh && !d.touched) { return false }
-    if d.status != "Saved" && d.status != "Waiting to sync" && d.status != "Waiting to save" { return false }
+    if !(d.status is .Saved | .PendingSync | .WaitingSave) { return false }
     if !s.setup.signed.contains(d.account) && !s.bound_write.contains(d.account) { return false }
     if d.to.value == "" && d.cc.value == "" && d.bcc.value == "" && d.subject.value == "" &&
         scribe.is_empty(d.body) && d.files.len() == 0 { return false }
@@ -793,13 +798,13 @@ fn draft_upload(mut s: Shell, account: str, id: str, revision: i64) {
     if !draft_upload_choice(s) || s.draft.account != account || s.draft.id != id || s.draft.revision != revision { return }
     s.draft.uploading = true
     s.draft.fault = ""
-    s.net.queue.push(Req { kind: .UploadDraft { account: account.clone(), id: id.clone(), revision }, tries: 2 })
+    request_once(mut s, .UploadDraft { account: account.clone(), id: id.clone(), revision })
 }
 
 fn keep_remote_choice(s: Shell) -> bool {
     let d = s.draft
     if !d.open || d.locked() || d.dirty || d.busy || d.saving || d.filing || d.id == "" { return false }
-    if d.status != "Deleted elsewhere" && (d.status != "Changed elsewhere" || d.other_version == "") { return false }
+    if d.status != .DeletedElsewhere && (d.status != .Conflict || d.other_version == "") { return false }
     for a in s.dir.accounts { if a.id == d.account { return a.remote_writes } }
     false
 }
@@ -823,9 +828,9 @@ fn red_save(mut s: Shell) {
         request(mut s, .BeginDraft { account, mode: s.draft.mode, parent })
         return
     }
-    if !s.draft.dirty && s.draft.status != "" && s.draft.status != "Not saved" { return }
+    if !s.draft.dirty && !(s.draft.status is .Empty | .NotSaved) { return }
     s.draft.saving = true
-    s.draft.status = "Saving…"
+    s.draft.status = .Saving
     request(mut s, .SaveDraft)
 }
 
@@ -951,9 +956,7 @@ fn red_composer_held(mut s: Shell) -> bool {
 }
 
 /// A draft is still on its way in or out of the composer.
-fn red_composer_busy(s: Shell) -> bool {
-    s.draft.filing || s.draft.busy || s.draft.saving || s.draft.sending
-}
+fn red_composer_busy(s: Shell) -> bool { s.draft.busy_any() }
 
 fn red_get(mut s: Shell, id: str) {
     if red_composer_held(mut s) { return }
@@ -1078,7 +1081,7 @@ fn red_resize(mut s: Shell) {
     let _ = feed_resize(mut s, m.list.h, row_height(s))
 }
 
-pub fn reduce(mut s: Shell, act: Act) -> ui.Cmd<Act> {
+pub fn reduce(mut s: Shell, act: Act) -> Cmd<Act> {
     // Going to another place, tab or search puts Files away (shelf.blood).
     shelf_before(mut s, act)
     // What is asked for in the band's row or in the conversation's column puts the reader's
@@ -1100,6 +1103,8 @@ pub fn reduce(mut s: Shell, act: Act) -> ui.Cmd<Act> {
         .Open => { if !feed_groups_open(mut s) { red_open(mut s) } }
         .OpenRow { row } => red_open_row(mut s, row)
         .Back => red_back(mut s)
+        .TrailBack => trail_back(mut s)
+        .TrailForward => trail_forward(mut s)
         .CheckMail => {
             request(mut s, .CheckMail)
             if !s.search.open { folder_visible(mut s, s.list.scope) }
@@ -1281,7 +1286,7 @@ pub fn reduce(mut s: Shell, act: Act) -> ui.Cmd<Act> {
         .AliasAdd { account, pattern } => request(mut s, .AliasAdd { account: account.clone(), pattern: pattern.clone() })
         .AliasRemove { account, pattern } => request(mut s, .AliasRemove { account: account.clone(), pattern: pattern.clone() })
         .ReceiptToggle => {
-            if s.draft.open && !s.draft.busy && !s.draft.sending {
+            if s.draft.open && !s.draft.locked() && !s.draft.busy {
                 s.draft.receipt = !s.draft.receipt
                 draft_edited(mut s)
             }
@@ -1368,6 +1373,7 @@ pub fn reduce(mut s: Shell, act: Act) -> ui.Cmd<Act> {
             s.prefs.auto_sync = on
             s.automatic = on && (s.online || s.setup.signed.len() != 0)
             s.next_incoming = 0
+            s.native.prefs_dirty = true
         }
         .Appearance { act: what } => appearance_reduce(mut s, what)
         .TextSize { act: what } => {
@@ -1422,7 +1428,7 @@ pub fn reduce(mut s: Shell, act: Act) -> ui.Cmd<Act> {
     }
     // And count it once it has done what the key does. The key itself is never changed.
     coach_after(mut s, tips)
-    ui.Cmd<Act>.None
+    Cmd<Act>.None
 }
 
 pub fn clock_tick(mut s: Shell, now_ms: u64) -> bool {
@@ -1437,7 +1443,7 @@ pub fn clock_tick(mut s: Shell, now_ms: u64) -> bool {
     }
     // A quiet moment after the last edit saves the draft. While the service is away the words
     // wait: the save is asked again when it is back, or when the person sends.
-    if s.draft.open && s.draft.dirty && !s.draft.conflict && !s.draft.saving && !s.draft.sending && !s.draft.busy && !s.net.down
+    if s.draft.open && s.draft.dirty && !s.draft.conflict && !s.draft.busy_any() && !s.net.down
         && s.draft.refused < 3 && s.draft.id != "" && now_ms >= s.draft.edited_ms && now_ms - s.draft.edited_ms >= 1500 {
         red_save(mut s)
         repaint = true
@@ -1470,39 +1476,4 @@ pub fn clock_tick(mut s: Shell, now_ms: u64) -> bool {
         repaint = true
     }
     repaint
-}
-
-pub fn prefs_encode(p: Prefs) -> str {
-    let layout_id = p.layout.id()
-    "{\"dark\":${p.dark},\"density\":${p.density},\"split\":${p.split},\"split_width\":${p.split_width},\"group_feed\":${p.group_feed},\"code_done_on_copy\":${p.code_done_on_copy},\"layout\":\"${layout_id}\"${appearance_json(p)}${text_size_json(p)}${beacon_json(p)}${native_prefs_json(p)}${signature_json(p)}${snippets_json(p)}${spaces_json(p)}${tabs_pins_json(p)}${keymap_json(p)}${leftnav_json(p)}${place_json(p.session)}}"
-}
-
-pub fn prefs_decode(mut p: Prefs, json: str) {
-    let v = std.json.decode_value_bytes(json, 16) ?? std.json.Value.Null
-    p.session = place_read(field(v, "session"))
-    signature_load(mut p, field(v, "signatures"))
-    snippets_load(mut p, field(v, "snippets"))
-    spaces_load(mut p, field(v, "spaces"))
-    tabs_pins_load(mut p, field(v, "pinned_labels"))
-    keymap_load(mut p, field(v, "keys"))
-    beacon_load(mut p, v)
-    native_prefs_load(mut p, v)
-    if field(v, "dark") is .Bool { value } { p.dark = value }
-    appearance_load(mut p, v)
-    text_size_load(mut p, v)
-    leftnav_load(mut p, v)
-    if field(v, "layout") is .Str { value } {
-        if ui_from_id(value) is .Some(which) { p.layout = which }
-    }
-    if field(v, "split") is .Bool { value } { p.split = value }
-    if field(v, "split_width") is .Number { value } {
-        let n = std.num.parse_u64(value.text) ?? SPLIT_LIST_W
-        p.split_width = std.num.max<u64>(LIST_MIN, std.num.min<u64>(n, LIST_MAX))
-    }
-    if field(v, "group_feed") is .Bool { value } { p.group_feed = value }
-    if field(v, "code_done_on_copy") is .Bool { value } { p.code_done_on_copy = value }
-    if field(v, "density") is .Number { value } {
-        let n = std.num.parse_u64(value.text) ?? 3
-        if n <= 2 { p.density = n.to_u8() }
-    }
 }

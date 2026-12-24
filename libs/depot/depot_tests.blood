@@ -1,0 +1,73 @@
+namespace depot
+
+const TEST_GRANT: str = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG"
+
+priv fn dt_run(raw: [u8], web: WebOptions, hooks_only: bool, mut sessions: BrowserSessions) -> (str, bool) {
+    let key: [u8; 32] = [7; 32]
+    let .Some(g) = Guard.new(TEST_GRANT, 49731, key) else { return ("", false) }
+    let conn = http.Conn.open(http.Config {}, 1000)
+    conn.rx.push_bytes(raw)
+    let intake = Intake {}
+    let large_free: u64 = 4
+    let now = http.Now { ms: 1000, date: [32; 37] }
+    let step = turn_peer(mut conn, mut intake, g, web, hooks_only, mut sessions, 1000, mut large_free, 4, now)
+    let out = std.text.from_utf8_slice(conn.tx.view_of()) ?? ""
+    let is_cmd = step is .Command { .. }
+    (out, is_cmd)
+}
+
+test "Guard, cookie_token, BrowserSessions, and web_resolve_path enforce boundaries" {
+    assert grant_shaped(TEST_GRANT)
+    assert !grant_shaped("short")
+    assert !grant_shaped("abcdefghijklmnopqrstuvwxyz0123456789ABCDEF!")
+
+    let key: [u8; 32] = [3; 32]
+    let .Some(g) = Guard.new(TEST_GRANT, 49731, key) else { assert false; return }
+    assert g.holds(TEST_GRANT) && !g.holds("wrong")
+
+    assert cookie_token(b"a=1; crypt_session=tok123 ; b=2") == .Some("tok123")
+    assert cookie_token(b"crypt_session=") is .None
+    assert cookie_token(b"other=val") is .None
+
+    let s = BrowserSessions.new()
+    s.insert(g, b"tok1", 1000, false)
+    assert s.verify(g, b"tok1", 1000 + WEB_TTL_LOCAL_MS - 1)
+    assert !s.verify(g, b"tok1", 1000 + WEB_TTL_LOCAL_MS)
+    s.insert(g, b"tok2", 2000, false)
+    s.revoke(g, b"tok2")
+    assert !s.verify(g, b"tok2", 2001)
+
+    assert web_resolve_path("/srv/web", b"/../etc/passwd") is .None
+    assert web_resolve_path("/srv/web", b"/%2e%2e/etc/passwd") is .None
+    assert web_resolve_path("/srv/web", b"relative") is .None
+    assert web_resolve_path("", b"/index.html") is .None
+}
+
+test "depot gate enforces Host 421, Forwarded 403, auth 401, method 405, and CSRF origin 403" {
+    let s = BrowserSessions.new()
+    let (bad_host, _) = dt_run(b"GET /api/health HTTP/1.1\r\nHost: evil.example\r\n\r\n", WebOptions {}, false, mut s)
+    assert bad_host.starts_with("HTTP/1.1 421")
+
+    let (fwd, _) = dt_run(b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:49731\r\nForwarded: for=1.2.3.4\r\n\r\n", WebOptions {}, false, mut s)
+    assert fwd.starts_with("HTTP/1.1 403")
+
+    let (unauth, _) = dt_run(b"GET /api/info HTTP/1.1\r\nHost: 127.0.0.1:49731\r\n\r\n", WebOptions {}, false, mut s)
+    assert unauth.starts_with("HTTP/1.1 401")
+
+    let web = WebOptions { web_dir: "/srv/web" }
+    let (bad_m, _) = dt_run(b"POST /api/health HTTP/1.1\r\nHost: 127.0.0.1:49731\r\n\r\n", web, false, mut s)
+    assert bad_m.starts_with("HTTP/1.1 405")
+
+    let (body_h, _) = dt_run(b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:49731\r\nContent-Length: 1\r\n\r\n", web, false, mut s)
+    assert body_h.starts_with("HTTP/1.1 400")
+
+    let (ok_h, _) = dt_run(b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:49731\r\n\r\n", web, false, mut s)
+    assert ok_h.starts_with("HTTP/1.1 200")
+
+    // Cross-origin cookie POST /api/service/stop is rejected with 403.
+    let key: [u8; 32] = [7; 32]
+    let .Some(g) = Guard.new(TEST_GRANT, 49731, key) else { assert false; return }
+    s.insert(g, b"cookietok", 1000, false)
+    let (csrf, _) = dt_run(b"POST /api/service/stop HTTP/1.1\r\nHost: 127.0.0.1:49731\r\nCookie: crypt_session=cookietok\r\nOrigin: https://evil.example\r\n\r\n", WebOptions { web_dir: "/srv/web" }, false, mut s)
+    assert csrf.starts_with("HTTP/1.1 403")
+}

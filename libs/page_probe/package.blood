@@ -2,6 +2,7 @@
 Package {
     name: "page_probe"
     entry: "page_probe.main"
+    caps: [.Clock, .Fs, .Env, .Stdio]
     ffi: .Some { value: Ffi {} }
     deps: [
         Dep { name: "page", allow_ffi: true }

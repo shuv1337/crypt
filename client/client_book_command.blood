@@ -99,7 +99,7 @@ priv fn bookc_source(v: std.json.Value) -> std.Result<provider.ConsentClient, st
 
 /// Add a Google OAuth client after checking its shape offline.
 priv fn bookc_add_google(mut book: ClientBook, args: std.json.Value) -> str
-    needs { std.sys.Time, std.sys.Random } fails { post.Fault } {
+    needs { std.sys.Clock, std.sys.Random } fails { post.Fault } {
     bookc_fields(args, ["name", "source", "domain", "api_base"])?
     if !(post.field(args, "api_base") is .Null) { fail post.invalid() }
     let .Some(name) = book_name(post.want_text(args, "name")?) else { fail post.invalid() }
@@ -160,7 +160,7 @@ priv fn bookc_check_google(book: ClientBook, args: std.json.Value) -> str fails 
 /// Dispatch one decoded sign-in client command against the book.
 priv fn bookc_run(mut db: sqlite.Db, mut book: ClientBook, logins: Vec<SignIn>, manage: bool,
                   name: str, args: std.json.Value) -> str
-    needs { sqlite.SqliteSys, std.sys.Time, std.sys.Random } fails { post.Fault, sqlite.SqliteError } {
+    needs { sqlite.SqliteSys, std.sys.Clock, std.sys.Random } fails { post.Fault, sqlite.SqliteError } {
     if name == "ListGoogleClients" {
         if !(args is .Null) { fail post.invalid() }
         let o = bookc_open("GoogleClients")
@@ -251,7 +251,7 @@ priv fn bookc_run(mut db: sqlite.Db, mut book: ClientBook, logins: Vec<SignIn>, 
 /// Answer a sign-in client command from the local worker's in-memory book, or
 /// `.None` when `command` is for another handler.
 fn book_command(mut db: sqlite.Db, mut book: ClientBook, logins: Vec<SignIn>, manage: bool, command: str) -> Option<str>
-    needs { sqlite.SqliteSys, std.sys.Time, std.sys.Random } {
+    needs { sqlite.SqliteSys, std.sys.Clock, std.sys.Random } {
     let name = bookc_named(command)
     if name == "" || (name == "DiscoverAccount" && (!manage || book.google.len() == 0)) { return .None }
     if command.len() > 32_768 { return .Some("{\"err\":\"Invalid\"}") }

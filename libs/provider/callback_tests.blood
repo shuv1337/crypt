@@ -1,0 +1,33 @@
+namespace provider
+
+test "Google and Microsoft OAuth callback parsers enforce host, path, duplicates, and framing" {
+    let ok_g = b"GET /v1/oauth/google/callback?code=abc123&state=st_1 HTTP/1.1\r\nHost: 127.0.0.1:41234\r\n\r\n"
+    let q = consent_callback_request(ok_g, 41234)?
+    assert std.bytes.eq(q.code.view_of(), "abc123") && std.bytes.eq(q.state.view_of(), "st_1")
+    q.wipe()
+
+    let bad_host = try { let x = consent_callback_request(b"GET /v1/oauth/google/callback?code=a&state=s HTTP/1.1\r\nHost: localhost:41234\r\n\r\n", 41234)?; x.wipe(); false } catch { ConsentIgnored.WrongHost => true, _ => ? }
+    assert bad_host
+    let bad_path = try { let x = consent_callback_request(b"GET /wrong?code=a&state=s HTTP/1.1\r\nHost: 127.0.0.1:41234\r\n\r\n", 41234)?; x.wipe(); false } catch { ConsentIgnored.WrongPath => true, _ => ? }
+    assert bad_path
+    let dup = try { let x = consent_callback_request(b"GET /v1/oauth/google/callback?code=a&code=b&state=s HTTP/1.1\r\nHost: 127.0.0.1:41234\r\n\r\n", 41234)?; x.wipe(); false } catch { ConsentIgnored.Duplicate => true, _ => ? }
+    assert dup
+    let te = try { let x = consent_callback_request(b"GET /v1/oauth/google/callback?code=a&state=s HTTP/1.1\r\nHost: 127.0.0.1:41234\r\nTransfer-Encoding: chunked\r\n\r\n", 41234)?; x.wipe(); false } catch { ConsentIgnored.Malformed => true, _ => ? }
+    assert te
+
+    let ok_m = b"GET /?code=ms_code&state=ms_st HTTP/1.1\r\nHost: localhost:41235\r\n\r\n"
+    let mq = ms_callback_request(ok_m, 41235)?
+    assert std.bytes.eq(mq.code.view_of(), "ms_code") && std.bytes.eq(mq.state.view_of(), "ms_st")
+    mq.wipe()
+    let bad_m = try { let x = ms_callback_request(b"GET /?code=a&state=s HTTP/1.1\r\nHost: 127.0.0.1:41235\r\n\r\n", 41235)?; x.wipe(); false } catch { ConsentIgnored.WrongHost => true, _ => ? }
+    assert bad_m
+}
+
+test "gmail_entry_id rejects traversal and gmail_lost marks written writes uncertain" {
+    assert gmail_entry_id("18f0abc123")
+    assert !gmail_entry_id("") && !gmail_entry_id("../x") && !gmail_entry_id("a/b") && !gmail_entry_id("a?b")
+    assert gmail_lost(.Profile, true) is .Offline
+    let mut_call = gmail_mutation(["m1"], .SetRead(true))?
+    assert gmail_lost(mut_call, true) is .Uncertain
+    assert gmail_lost(mut_call, false) is .NotSent
+}

@@ -47,8 +47,8 @@ fn direct_link(url: str, host: str) -> Option<str> {
             if google && pair[0..eq] == "url" && raw == "" { raw = pair[eq + 1..pair.len()].clone() }
         }
         try {
-            if google { std.enc.percent_decode_form(raw, mut target)? }
-            else { std.enc.percent_decode(raw, mut target)? }
+            if google { std.enc.push_percent_decode_form(mut target, raw)? }
+            else { std.enc.push_percent_decode(mut target, raw)? }
         } catch { std.Malformed { .. } => return .None }
     }
     if target.len() > 2048 || !(link_kind(target) is .Web) || !openable_web(target) || link_host(target) == host { return .None }

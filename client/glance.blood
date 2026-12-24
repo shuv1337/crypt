@@ -46,7 +46,6 @@ pub struct GlanceWall {
 @derive(Copy, Eq)
 pub enum GlanceStage { Unknown, Preparing, Shipped, OutForDelivery, Delivered, Problem }
 
-@derive(Clone)
 pub struct GlancePackage {
     stage: GlanceStage = GlanceStage.Unknown
     /// The carrier as this app names it ("UPS", "FedEx", "USPS", "DHL", "Royal Mail"), or as
@@ -59,7 +58,6 @@ pub struct GlancePackage {
     arrives: Option<GlanceWall> = .None
 }
 
-@derive(Clone)
 pub struct GlanceFlight {
     /// The airline's code and the flight's number, one space between: "UA 1234".
     number: str = ""
@@ -77,7 +75,6 @@ pub struct GlanceFlight {
 @derive(Copy, Eq)
 pub enum GlanceBookingKind { Event, Restaurant, Hotel }
 
-@derive(Clone)
 pub struct GlanceBooking {
     kind: GlanceBookingKind = GlanceBookingKind.Event
     /// The event's, restaurant's or hotel's name (cleaned, at most 80 characters); "" unknown.
@@ -94,7 +91,6 @@ pub struct GlanceBooking {
 @derive(Copy, Eq)
 pub enum GlanceTotalKind { Receipt, Invoice, Refund }
 
-@derive(Clone)
 pub struct GlanceTotal {
     kind: GlanceTotalKind = GlanceTotalKind.Receipt
     /// The amount as it reads: a currency sign or code and the number as written ("$42.18",

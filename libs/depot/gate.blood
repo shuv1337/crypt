@@ -289,7 +289,7 @@ fn gate_key(raw: [u8]) -> Option<str> {
     let nonce: buf<u8> = std.buf.new<u8>()
     let n: u64 = try { std.enc.base64_decode(raw, std.enc.Base64.Standard, mut nonce)? } catch { std.Malformed { .. } => return .None }
     if n != 16 { return .None }
-    try { .Some(std.bytes.to_str_view(raw)?) } catch { std.Malformed { .. } => .None }
+    try { .Some(std.bytes.to_str(raw)?) } catch { std.Malformed { .. } => .None }
 }
 
 /// `/api/info`, whose head is `end` bytes long: a `GET` with no body.
@@ -376,7 +376,7 @@ fn gate_field_nonempty(f: GateField) -> bool {
 fn gate_field_str(view: [u8], f: GateField, max_len: u64) -> str {
     if f.times != 1 || f.to <= f.from || f.to - f.from > max_len { return "" }
     let s: [u8] = view[f.from..f.to]
-    try { std.bytes.to_str_view(s)? } catch { std.Malformed { .. } => "" }
+    try { std.bytes.to_str(s)? } catch { std.Malformed { .. } => "" }
 }
 
 fn gate_has_bearer_shape(view: [u8], f: GateFields) -> bool {
@@ -406,7 +406,7 @@ fn gate_hook_path(path: [u8]) -> Option<(str, str)> {
     } else {
         return .None
     }
-    let id_str: str = try { std.bytes.to_str_view(id)? } catch { std.Malformed { .. } => return .None }
+    let id_str: str = try { std.bytes.to_str(id)? } catch { std.Malformed { .. } => return .None }
     .Some((provider, id_str))
 }
 
@@ -624,7 +624,7 @@ fn gate_read(view: [u8], mut scan: u64, mut t: Intake, guard: Guard, web: WebOpt
     mut sessions: BrowserSessions, now_wall_ms: u64, mut large_free: u64, sessions_free: u64) -> GatePlan fails { GateNo } {
     let web_on: bool = web.web_dir.len() > 0
     let limits: http.ConnLimits = if web_on || hooks_only || web.hooks_enabled { http.ConnLimits { max_headers: 64 } } else { http.ConnLimits {} }
-    let (head, end): (http.RequestHead, u64) = match http.next_head_with_limits(view, mut scan, limits) {
+    let (head, end): (http.RequestHead, u64) = match http.next_head(view, mut scan, limits) {
         .More => return .More { interim: false }
         .Refused { status, .. } => fail GateNo { status }
         .Whole { head, end } => (head, end)
@@ -680,8 +680,8 @@ fn gate_done(mut t: Intake, mut large_free: u64) {
 
 /// Begins a final answer in `tx`: the status line, the date and the fields every answer carries,
 /// with `Connection: close` when it is the connection's last.
-fn gate_begin(mut tx: std.bytes.Bytes, status: u16, keep: bool, date: [u8]) -> http.Response {
-    let r: http.Response = http.begin_response(mut tx, status, date)
+fn gate_begin(mut tx: std.bytes.Bytes, status: u16, keep: bool, date: [u8]) -> http.ResponseWriter {
+    let r: http.ResponseWriter = http.begin_response(mut tx, status, date)
     let _ = http.push_header(mut tx, r, "Cache-Control", "no-store")
     let _ = http.push_header(mut tx, r, "X-Content-Type-Options", "nosniff")
     let _ = http.push_header(mut tx, r, "X-Frame-Options", "DENY")
@@ -692,7 +692,7 @@ fn gate_begin(mut tx: std.bytes.Bytes, status: u16, keep: bool, date: [u8]) -> h
 
 /// Ends the fields of the answer `r` and writes its body: the JSON `body`, or none when it is
 /// empty.
-fn gate_body(mut tx: std.bytes.Bytes, move r: http.Response, body: str) {
+fn gate_body(mut tx: std.bytes.Bytes, move r: http.ResponseWriter, body: str) {
     if body.len() > 0 { let _ = http.push_header(mut tx, r, "Content-Type", "application/json") }
     let b: http.ResponseBody = http.begin_body(mut tx, move r)
     tx.push_str(body)
@@ -708,7 +708,7 @@ fn gate_writing(mut conn: http.Conn, keep: bool, now: http.Now) {
 
 /// Queues the refusal `no`. The connection closes once it is out.
 fn gate_refuse(mut conn: http.Conn, no: GateNo, now: http.Now) {
-    let r: http.Response = gate_begin(mut conn.tx, no.status, false, now.date)
+    let r: http.ResponseWriter = gate_begin(mut conn.tx, no.status, false, now.date)
     if no.field.len() > 0 { let _ = http.push_header(mut conn.tx, r, no.field, no.value) }
     let body: str = if no.error.len() > 0 { "{\"error\":\"${no.error}\"}" } else { "" }
     gate_body(mut conn.tx, move r, body)
@@ -759,7 +759,7 @@ pub fn turn_peer(mut conn: http.Conn, mut t: Intake, guard: Guard, web: WebOptio
         .Info { n, keep } => {
             gate_drop(mut conn, conn.at + n)
             gate_done(mut t, mut large_free)
-            let r: http.Response = gate_begin(mut conn.tx, 200, keep, now.date)
+            let r: http.ResponseWriter = gate_begin(mut conn.tx, 200, keep, now.date)
             gate_body(mut conn.tx, move r, info())
             gate_writing(mut conn, keep, now)
             .Wait
@@ -767,7 +767,7 @@ pub fn turn_peer(mut conn: http.Conn, mut t: Intake, guard: Guard, web: WebOptio
         .Health { n, keep } => {
             gate_drop(mut conn, conn.at + n)
             gate_done(mut t, mut large_free)
-            let r: http.Response = gate_begin(mut conn.tx, 200, keep, now.date)
+            let r: http.ResponseWriter = gate_begin(mut conn.tx, 200, keep, now.date)
             gate_body(mut conn.tx, move r, "{\"ok\":true,\"version\":\"${VERSION}\"}")
             gate_writing(mut conn, keep, now)
             .Wait
@@ -802,7 +802,7 @@ pub fn turn_peer(mut conn: http.Conn, mut t: Intake, guard: Guard, web: WebOptio
             if token.len() > 0 { sessions.revoke(guard, token) }
             gate_drop(mut conn, conn.at + n)
             gate_done(mut t, mut large_free)
-            let r: http.Response = gate_begin(mut conn.tx, 200, keep, now.date)
+            let r: http.ResponseWriter = gate_begin(mut conn.tx, 200, keep, now.date)
             let _ = http.push_header(mut conn.tx, r, "Set-Cookie", session_cookie_clear(is_https))
             gate_body(mut conn.tx, move r, "{\"ok\":true}")
             gate_writing(mut conn, keep, now)
@@ -811,7 +811,7 @@ pub fn turn_peer(mut conn: http.Conn, mut t: Intake, guard: Guard, web: WebOptio
         .Stop { n } => {
             gate_drop(mut conn, conn.at + n)
             gate_done(mut t, mut large_free)
-            let r: http.Response = gate_begin(mut conn.tx, 200, false, now.date)
+            let r: http.ResponseWriter = gate_begin(mut conn.tx, 200, false, now.date)
             gate_body(mut conn.tx, move r, "{\"ok\":true}")
             gate_writing(mut conn, false, now)
             .Stop
@@ -832,7 +832,7 @@ pub fn turn_peer(mut conn: http.Conn, mut t: Intake, guard: Guard, web: WebOptio
 /// Queues an HTTP JSON response for an incoming webhook and closes the connection afterward.
 pub fn answer_hook(mut conn: http.Conn, status: u16, body: str, now: http.Now) {
     let code: u16 = if status >= 100 && status <= 599 { status } else { 500 }
-    let r: http.Response = gate_begin(mut conn.tx, code, false, now.date)
+    let r: http.ResponseWriter = gate_begin(mut conn.tx, code, false, now.date)
     gate_body(mut conn.tx, move r, body)
     gate_writing(mut conn, false, now)
 }
@@ -840,7 +840,7 @@ pub fn answer_hook(mut conn: http.Conn, status: u16, body: str, now: http.Now) {
 /// Queues the `200` (JSON) or `303 See Other` (form) response for a verified `POST /auth/login`.
 pub fn answer_login(mut conn: http.Conn, keep: bool, is_form: bool, is_https: bool, token: str, now: http.Now) {
     let status: u16 = if is_form { 303 } else { 200 }
-    let r: http.Response = gate_begin(mut conn.tx, status, keep, now.date)
+    let r: http.ResponseWriter = gate_begin(mut conn.tx, status, keep, now.date)
     let _ = http.push_header(mut conn.tx, r, "Set-Cookie", session_cookie_set(token, is_https))
     if is_form {
         let _ = http.push_header(mut conn.tx, r, "Location", "/")
@@ -854,7 +854,7 @@ pub fn answer_login(mut conn: http.Conn, keep: bool, is_form: bool, is_https: bo
 /// Queues a `200` static file response (`HEAD` sends identical headers and `Content-Length` with
 /// no body bytes).
 pub fn answer_static(mut conn: http.Conn, keep: bool, head_only: bool, content_type: str, is_immutable: bool, len: u64, body: [u8], now: http.Now) {
-    let r: http.Response = http.begin_response(mut conn.tx, 200, now.date)
+    let r: http.ResponseWriter = http.begin_response(mut conn.tx, 200, now.date)
     let _ = http.push_header(mut conn.tx, r, "Content-Type", content_type)
     let _ = http.push_header(mut conn.tx, r, "Cache-Control", if is_immutable { "public, max-age=31536000, immutable" } else { "no-cache" })
     let _ = http.push_header(mut conn.tx, r, "X-Content-Type-Options", "nosniff")
@@ -888,7 +888,7 @@ pub fn refuse_internal(mut conn: http.Conn, now: http.Now) {
 pub fn answer_command(mut conn: http.Conn, mut t: Intake, outcome: str, now: http.Now) {
     let keep: bool = t.keep
     t.keep = false
-    let r: http.Response = gate_begin(mut conn.tx, 200, keep, now.date)
+    let r: http.ResponseWriter = gate_begin(mut conn.tx, 200, keep, now.date)
     let _ = http.push_header(mut conn.tx, r, "Content-Type", "application/json")
     let b: http.ResponseBody = http.begin_body(mut conn.tx, move r)
     if !push_posted(mut conn.tx, outcome) { conn.tx.push_str("{\"fault\":\"${Fault.Invalid.name()}\"}") }

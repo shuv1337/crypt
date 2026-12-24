@@ -30,12 +30,12 @@ priv const CTL_USAGE: str = "usage: inboxctl [--profile PATH] COMMAND
   agents stop CLIENT send|manage                 Revoke send or manage permission
   agents scope CLIENT [JSON|all|-] [--confirm]   Inspect or set client scope
   agents forget CLIENT --confirm                 Remove client from agents.json
-  demo init [--seed N] [--scale N] [--at TS]     Initialize sample mailbox in profile
+  demo init [--at MS]                            Initialize sample mailbox in profile
   migrate [--from DIR]                           Migrate a Rust/preview profile (JSON report)
   version | help [GROUP [--json]]                Show version or command/tool help"
 
 priv fn ctl_println(s: str) needs { std.sys.Stdio } {
-    let b = std.text.to_bytes("${s}\n")
+    let b = std.bytes.of_str("${s}\n")
     let _ = try std.sys.Stdio.write_out(b.view_of())
 }
 
@@ -64,24 +64,34 @@ priv fn ctl_read_stdin(cap: u64) -> Option<str> needs { std.sys.Stdio } {
     .Some(text)
 }
 
-priv fn ctl_read_line_stdin() -> str needs { std.sys.Stdio } {
+/// Reads one newline-terminated line up to `max_bytes` (excluding one trailing `\r\n`).
+/// Any buffered bytes after the first `\n` are discarded. Never truncates silently.
+priv fn ctl_read_line_stdin(max_bytes: u64) -> Result<str, str> needs { std.sys.Stdio } {
     let scratch = std.bytes.Bytes.new()
     let line = std.bytes.Bytes.new()
+    let hit_nl = false
     loop {
         scratch.clear()
-        let n = try { std.sys.Stdio.read_in(mut scratch)? } catch { std.sys.IoError { .. } => break }
+        let n = try { std.sys.Stdio.read_in(mut scratch)? } catch { std.sys.IoError { .. } => return .Err("could not read from stdin") }
         if n == 0 { break }
         let bytes = scratch.view_of()
         for i in 0..bytes.len {
             if bytes[i] == 10 {
+                if line.len() + i > max_bytes + 1 { return .Err("input exceeds ${max_bytes} bytes") }
                 line.push_bytes(bytes[0..i])
-                return (try { std.text.from_utf8_slice(line.view_of())? } catch { _ => "" }).trim().clone()
+                hit_nl = true
+                break
             }
         }
+        if hit_nl { break }
+        if line.len() + bytes.len > max_bytes + 1 { return .Err("input exceeds ${max_bytes} bytes") }
         line.push_bytes(bytes)
-        if line.len() > 256 { break }
     }
-    (try { std.text.from_utf8_slice(line.view_of())? } catch { _ => "" }).trim().clone()
+    let raw = line.view_of()
+    let eff = if raw.len > 0 && raw[raw.len - 1] == 13 { raw[0..raw.len - 1] } else { raw }
+    if eff.len > max_bytes { return .Err("input exceeds ${max_bytes} bytes") }
+    let s = try { std.text.from_utf8_slice(eff)? } catch { std.Malformed { .. } => return .Err("input is not valid UTF-8") }
+    .Ok(s.trim().clone())
 }
 
 priv fn ctl_ensure_dir(dir: str) -> bool needs { std.sys.Fs } {
@@ -136,7 +146,8 @@ priv fn ctl_print_rows(json: str, mode: CtlOut) -> u8 needs { std.sys.Stdio } {
     let root = json_value(json)
     let list = field(root, "conversations")
     if mode == CtlOut.Count {
-        ctl_println("${length(list)}")
+        let count = match field(root, "total") { .Number { value } => std.num.parse_u64(value.text) ?? length(list), _ => length(list) }
+        ctl_println("${count}")
         return 0
     }
     for i in 0..length(list) {
@@ -174,7 +185,7 @@ priv fn ctl_mail_action_json(account: str, action: str, label: str) -> Option<st
 }
 
 priv fn ctl_dispatch_task(tx: std.sync.Sink<Work>, events: std.sync.Channel<MailEvent>, move task: CtlTask) -> u8
-    needs { NativeKeychain, std.sys.Poll, std.sys.Clock, std.sys.Time, std.sys.Zone, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Random } {
+    needs { NativeKeychain, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Random } {
     match move task {
         .Mcp { cfg } => mcp_serve_with(tx, events, cfg)
         .Tool { cfg, name, args, mode: om } => match mcp_catalog_call(tx, events, cfg, name, args) {
@@ -305,14 +316,18 @@ priv fn ctl_dispatch_task(tx: std.sync.Sink<Work>, events: std.sync.Channel<Mail
 }
 
 priv fn ctl_run_session(b: Backend, read_only: bool, move task: CtlTask) -> u8
-    needs { NativeKeychain, provider.NativeMail, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll,
-            std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Zone, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    needs { NativeKeychain, provider.NativeMail, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let commands = std.sync.Channel.new<Work>(2)
     let events = std.sync.Channel.new<MailEvent>(32)
     let tx = commands.sink()
     let replies = events.sink()
     let mode = if task is .Mcp { .. } { RunMode.Mcp } else { RunMode.Command }
-    let want_online = !read_only && (task is .SyncAll || (match task { .Cmd { json, .. } => json.starts_with("{\"Sync\":"), _ => false }))
+    let want_online = !read_only && (match task {
+        .SyncAll => true
+        .Cmd { json, .. } => json.starts_with("{\"Sync\":")
+        .Tool { name, .. } => name == "sync_account"
+        _ => false
+    })
     let logins: Vec<SignIn> = []
     let code: u8 = scope(max_concurrency = 2) {
         let worker = fork {
@@ -336,11 +351,94 @@ priv fn ctl_run_session(b: Backend, read_only: bool, move task: CtlTask) -> u8
     code
 }
 
+/// Lends one open mailbox to a client: `.Err` when it could not be opened, else why the client gave it back.
+priv fn ctl_mcp_turn(b: Backend, read_only: bool, cfg: McpConfig, mut w: McpWire, lend_ms: Option<u64>) -> Result<McpEnd, str>
+    needs { NativeKeychain, provider.NativeMail, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let commands = std.sync.Channel.new<Work>(2)
+    let events = std.sync.Channel.new<MailEvent>(32)
+    let tx = commands.sink()
+    let replies = events.sink()
+    let logins: Vec<SignIn> = []
+    let end: Result<McpEnd, str> = scope(max_concurrency = 2) {
+        let worker = fork {
+            provide { provider.NativeMailWire } { serve_mail(b, logins, false, commands, replies, 0u64, .Mcp, read_only) }
+        }
+        let initial = try { events.recv()? } catch { std.sync.ChannelClosed {} => MailEvent.Stopped { fault: "Closed" } }
+        let result: Result<McpEnd, str> = match initial {
+            .Ready => .Ok(mcp_serve_wire(tx, events, cfg, mut w, lend_ms))
+            .Stopped { fault } => .Err(fault.clone())
+            _ => .Err("Closed")
+        }
+        tx.close()
+        events.close()
+        let _ = worker.join()
+        result
+    }
+    tx.release()
+    replies.release()
+    let _ = std.sync.Channel.into_vec(move commands)
+    let _ = std.sync.Channel.into_vec(move events)
+    end
+}
+
+/// How long an MCP client keeps the mailbox after its last question while Crypt isn't running, and how long a
+/// question waits for a Crypt that is starting or closing.
+const CTL_LEND_MS: u64 = 2_000
+const CTL_OPEN_TRIES: u64 = 100
+const CTL_OPEN_PAUSE_NS: u64 = 250_000_000
+
+/// Serves an MCP client for as long as it stays, whatever Crypt does meanwhile. A running Crypt is asked; without one
+/// the mailbox is opened for the questions at hand and given back, for Crypt can't start while it is held.
+pub fn ctl_mcp(profile: str, cfg: McpConfig) -> u8
+    needs { NativeKeychain, provider.NativeMail, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let db_path = "${profile}/mail.sqlite3"
+    let w = McpWire {}
+    loop {
+        match mcp_listen(cfg, mut w, profile) {
+            .Err(.Closed) => return 0
+            .Err(_) => return 1
+            .Ok(_) => ()
+        }
+        let served = false
+        for _i in 0..CTL_OPEN_TRIES {
+            let turn: Result<McpEnd, str> = if svc_discover(profile) is .Some(reg) {
+                match svc_ws_endpoint(reg.url) {
+                    .Some(endpoint) => ctl_mcp_turn(.Service { endpoint, grant: reg.secret }, cfg.read_only, cfg, mut w, .None)
+                    .None => .Err("Offline")
+                }
+            } else if w.lines.len() == 0 {
+                .Err("Offline")
+            } else if !(std.sys.Fs.exists(db_path) ?? false) {
+                break
+            } else if cfg.read_only {
+                ctl_mcp_turn(.Local { path: db_path.clone(), demo: false }, true, cfg, mut w, .Some(CTL_LEND_MS))
+            } else {
+                let lock = try { std.sys.Fs.open("${db_path}.lock", .ReadWriteCreateNoFollow)? } catch { std.sys.IoError { .. } => break }
+                defer std.sys.Fs.close_quiet(move lock)
+                let locked = try { std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?; true } catch { std.sys.IoError { .. } => false }
+                if locked { ctl_mcp_turn(.Local { path: db_path.clone(), demo: false }, false, cfg, mut w, .Some(CTL_LEND_MS)) }
+                else { .Err("Busy") }
+            }
+            match turn {
+                .Ok(.Closed) => return 0
+                .Ok(.Broken) => return 1
+                .Ok(_) => { served = true; break }
+                .Err(_) => {
+                    // Without a question at hand, `mcp_listen` is where to wait for Crypt.
+                    if w.lines.len() == 0 { served = true; break }
+                    if !mcp_beat(mut w) { return 1 }
+                    std.sys.Clock.sleep(std.time.Duration { ns: CTL_OPEN_PAUSE_NS.to_i64() })
+                }
+            }
+        }
+        if !served && !mcp_unavailable(mut w, "Crypt's mailbox can't be opened right now. Try again in a moment.") { return 1 }
+    }
+}
+
 /// Resolves a profile backend (preferring a live registered service), acquires `mail.sqlite3.lock`
 /// when opening a local writable profile, and executes `task`.
 priv fn ctl_exec(profile: str, demo: bool, read_only: bool, must_exist: bool, move task: CtlTask) -> u8
-    needs { NativeKeychain, provider.NativeMail, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll,
-            std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Zone, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    needs { NativeKeychain, provider.NativeMail, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     if demo && profile.len() == 0 {
         return ctl_run_session(.Local { path: ":memory:", demo: true }, read_only, move task)
     }
@@ -407,7 +505,7 @@ priv fn ctl_help(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
     0
 }
 
-priv fn ctl_service(profile: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Sleep, std.sys.Stdio } {
+priv fn ctl_service(profile: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
     if args.len() == 1 && args[0] == "status" {
         let .Some(reg) = svc_read_live(profile) else {
             ctl_println("not running")
@@ -441,7 +539,7 @@ priv fn ctl_service(profile: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.
 priv fn ctl_confirm_agent(client: str, action: str, confirmed_flag: bool) -> bool needs { std.sys.Stdio } {
     if std.sys.Stdio.is_tty(0) {
         std.sys.Stdio.eprintln("Allow ${client} to ${action}? Type ${client} to confirm: ")
-        let typed = ctl_read_line_stdin()
+        let typed = match ctl_read_line_stdin(256) { .Ok(s) => s, .Err(_) => "" }
         if typed != client {
             std.sys.Stdio.eprintln("inboxctl: not confirmed; nothing was changed.")
             return false
@@ -461,10 +559,10 @@ priv const CTL_HOOKS_USAGE: str = "usage: inboxctl [--profile PATH] hooks COMMAN
   worker ID
   tunnel status | remove [--profile-name NAME]"
 
-priv fn ctl_read_secret_arg(val: str) -> Option<str> needs { std.sys.Stdio } {
-    if val != "-" { return .Some(val.trim().clone()) }
-    let line = ctl_read_line_stdin()
-    if line.len() == 0 { .None } else { .Some(line) }
+priv fn ctl_read_secret_arg(val: str, flag: str) -> Result<str, str> needs { std.sys.Stdio } {
+    if val != "-" { return .Ok(val.trim().clone()) }
+    let line = match ctl_read_line_stdin(16_384) { .Ok(s) => s, .Err(why) => return .Err("${flag}: ${why}") }
+    if line.len() == 0 { .Err("empty ${flag}") } else { .Ok(line) }
 }
 
 priv fn ctl_hooks_base_url(profile: str) -> str needs { std.sys.Fs, std.sys.Process } {
@@ -477,7 +575,7 @@ priv fn ctl_hooks_base_url(profile: str) -> str needs { std.sys.Fs, std.sys.Proc
 }
 
 priv fn ctl_hooks(profile: str, args: Vec<str>) -> u8
-    needs { NativeKeychain, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Time, std.sys.Process, std.sys.Stdio } {
+    needs { NativeKeychain, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
     if args.len() == 0 || args[0] == "help" || args[0] == "--help" {
         ctl_println(CTL_HOOKS_USAGE)
         return 0
@@ -488,7 +586,7 @@ priv fn ctl_hooks(profile: str, args: Vec<str>) -> u8
     let base_url = ctl_hooks_base_url(profile)
 
     if sub == "list" {
-        let cfg = hooks_load(profile)
+        let cfg = match hooks_load_checked(profile) { .Ok(c) => c, .Err(msg) => return ctl_err(msg) }
         if as_json {
             let out = post.Out.new()
             out.obj()
@@ -565,7 +663,7 @@ priv fn ctl_hooks(profile: str, args: Vec<str>) -> u8
         if account == "" { account = provider.clone() }
         if name == "" { name = hooks_default_name(provider) }
         if !ctl_ensure_dir(profile) { return ctl_err("could not access profile directory ${profile}") }
-        let cfg = hooks_load(profile)
+        let cfg = match hooks_load_checked(profile) { .Ok(c) => c, .Err(msg) => return ctl_err(msg) }
         for existing in cfg.hooks {
             if existing.id == id { return ctl_err("hook \"${id}\" already exists") }
         }
@@ -575,7 +673,7 @@ priv fn ctl_hooks(profile: str, args: Vec<str>) -> u8
         let secret = ""
         let generated_token = ""
         if secret_arg != "" {
-            let .Some(s) = ctl_read_secret_arg(secret_arg) else { return ctl_err("empty --secret") }
+            let s = match ctl_read_secret_arg(secret_arg, "--secret") { .Ok(v) => v, .Err(e) => return ctl_err(e) }
             secret = s
         } else if provider == "cloudflare" {
             let .Some(tok) = svc_new_secret() else { return ctl_err("could not generate bearer token") }
@@ -584,7 +682,7 @@ priv fn ctl_hooks(profile: str, args: Vec<str>) -> u8
         }
         let api_key = ""
         if api_key_arg != "" {
-            let .Some(k) = ctl_read_secret_arg(api_key_arg) else { return ctl_err("empty --api-key") }
+            let k = match ctl_read_secret_arg(api_key_arg, "--api-key") { .Ok(v) => v, .Err(e) => return ctl_err(e) }
             api_key = k
         }
         if secret.len() > 0 || api_key.len() > 0 {
@@ -660,14 +758,14 @@ priv fn ctl_hooks(profile: str, args: Vec<str>) -> u8
             return ctl_err("cannot read both --secret and --api-key from stdin in one command; run twice")
         }
         if set_sec {
-            let .Some(s) = ctl_read_secret_arg(sec_raw) else { return ctl_err("empty --secret") }
+            let s = match ctl_read_secret_arg(sec_raw, "--secret") { .Ok(v) => v, .Err(e) => return ctl_err(e) }
             new_sec = s
         }
         if set_key {
-            let .Some(k) = ctl_read_secret_arg(key_raw) else { return ctl_err("empty --api-key") }
+            let k = match ctl_read_secret_arg(key_raw, "--api-key") { .Ok(v) => v, .Err(e) => return ctl_err(e) }
             new_key = k
         }
-        let cfg = hooks_load(profile)
+        let cfg = match hooks_load_checked(profile) { .Ok(c) => c, .Err(msg) => return ctl_err(msg) }
         let idx: u64 = cfg.hooks.len()
         for k in 0..cfg.hooks.len() {
             if cfg.hooks[k].id == id { idx = k; break }
@@ -692,7 +790,7 @@ priv fn ctl_hooks(profile: str, args: Vec<str>) -> u8
         if !ctl_has_flag(rest, "--confirm") {
             return ctl_err("add --confirm to remove hook \"${id}\". Existing mail is kept.")
         }
-        let cfg = hooks_load(profile)
+        let cfg = match hooks_load_checked(profile) { .Ok(c) => c, .Err(msg) => return ctl_err(msg) }
         let kept: Vec<HookConfig> = []
         let removed = false
         for h in cfg.hooks {
@@ -709,7 +807,7 @@ priv fn ctl_hooks(profile: str, args: Vec<str>) -> u8
     if sub == "worker" {
         if rest.len() == 0 { return ctl_err("usage: inboxctl hooks worker ID") }
         let id = rest[0]
-        let cfg = hooks_load(profile)
+        let cfg = match hooks_load_checked(profile) { .Ok(c) => c, .Err(msg) => return ctl_err(msg) }
         for h in cfg.hooks {
             if h.id == id {
                 ctl_println(hooks_worker_snippet(hooks_url_for(base_url, h)))
@@ -725,7 +823,7 @@ priv fn ctl_hooks(profile: str, args: Vec<str>) -> u8
         for i in 1..rest.len() {
             if rest[i] == "--profile-name" && i + 1 < rest.len() { tprof = rest[i + 1].clone() }
         }
-        let cfg = hooks_load(profile)
+        let cfg = match hooks_load_checked(profile) { .Ok(c) => c, .Err(msg) => return ctl_err(msg) }
         if tprof == "" { tprof = cfg.tunnel_profile.clone() }
         if tsub == "status" {
             if cfg.tunnel_route != "" { ctl_println("saved route: ${cfg.tunnel_route}") }
@@ -768,14 +866,12 @@ priv const CTL_CONTACTS_USAGE: str = "usage: inboxctl [--profile PATH] contacts 
   sync-macos"
 
 priv fn ctl_contacts_cmd(profile: str, json: str, must_exist: bool) -> u8
-    needs { NativeKeychain, provider.NativeMail, provider.MailWire, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll,
-            std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Zone, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    needs { NativeKeychain, provider.NativeMail, provider.MailWire, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     ctl_exec(profile, false, false, must_exist, .Cmd { json: json.clone(), mode: .Json })
 }
 
 priv fn ctl_contacts(profile: str, args: Vec<str>) -> u8
-    needs { NativeKeychain, NativeBg, provider.NativeMail, provider.MailWire, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll,
-            std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Zone, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    needs { NativeKeychain, NativeBg, provider.NativeMail, provider.MailWire, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     if args.len() == 0 || args[0] == "help" || args[0] == "--help" {
         ctl_println(CTL_CONTACTS_USAGE)
         return 0
@@ -798,7 +894,6 @@ priv fn ctl_contacts(profile: str, args: Vec<str>) -> u8
         let raw = try {
             let db = sqlite.Db.open_readonly(db_path)?
             defer { sqlite.Db.close(move db) ?? () }
-            post.init_path(mut db)?
             post.run(mut db, cmd, wall_ms())?
         } catch { _ => return ctl_contacts_cmd(profile, cmd, false) }
         let rows = field(field(json_value(raw), "ok"), "Contacts")
@@ -880,7 +975,6 @@ priv fn ctl_contacts(profile: str, args: Vec<str>) -> u8
             let raw = try {
                 let db = sqlite.Db.open_readonly(db_path)?
                 defer { sqlite.Db.close(move db) ?? () }
-                post.init_path(mut db)?
                 post.run(mut db, cmd, wall_ms())?
             } catch { _ => return ctl_err("could not read contacts database") }
             word(field(json_value(raw), "ok"), "Vcard")
@@ -947,7 +1041,7 @@ priv fn ctl_contacts(profile: str, args: Vec<str>) -> u8
             for ex in cfg.carddav { if ex.id == id { return ctl_err("CardDAV account \"${id}\" already exists") } }
             let pw = ""
             if pw_arg.len() > 0 {
-                let .Some(p) = ctl_read_secret_arg(pw_arg) else { return ctl_err("empty --password") }
+                let p = match ctl_read_secret_arg(pw_arg, "--password") { .Ok(v) => v, .Err(e) => return ctl_err(e) }
                 pw = p
                 if !carddav_secret_save(profile, id, pw) { return ctl_err("could not save password in keychain") }
             }
@@ -1004,7 +1098,7 @@ priv fn ctl_contacts(profile: str, args: Vec<str>) -> u8
     ctl_err("unknown contacts command \"${sub}\"")
 }
 
-priv fn ctl_agents(profile: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Time, std.sys.Stdio } {
+priv fn ctl_agents(profile: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     if args.len() == 0 {
         let all = agents_load(profile)
         if all.len() == 0 { ctl_println("none"); return 0 }
@@ -1050,19 +1144,18 @@ priv fn ctl_agents(profile: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.s
             let .Some(s) = ctl_read_stdin(65_536) else { return ctl_err("could not read scope from stdin") }
             s
         } else { wanted_arg.clone() }
-        let .Some((scope_all, scope_ids)) = agent_parse_scope_arg(raw) else {
+        let .Some(scope) = agent_parse_scope_arg(raw) else {
             return ctl_err("scope must be \"all\", a JSON array of account/mailbox ids, or {\"allowed_accounts\":[...]}")
         }
         let p = agent_get(profile, id)
-        if scope_all && !p.scope_all {
+        if scope.is_all() && !p.scope.is_all() {
             if !ctl_confirm_agent(id, "see all mail", confirmed) { return 1 }
         }
         if !ctl_ensure_dir(profile) { return ctl_err("could not access profile directory") }
         let now = wall_ms()
         if p.first_ms == 0 { p.first_ms = now }
         p.seen_ms = now
-        p.scope_all = scope_all
-        p.scope_ids = move scope_ids
+        p.scope = move scope
         if !agent_upsert(profile, p.clone()) { return ctl_err("could not save agents.json") }
         ctl_println("client=${p.id} scope=${agent_scope_text(p)}")
         return 0
@@ -1082,31 +1175,35 @@ priv fn ctl_agents(profile: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.s
     ctl_err("usage: inboxctl agents | allow|stop CLIENT send|manage | scope CLIENT [JSON|all|-] | forget CLIENT --confirm")
 }
 
-priv fn ctl_demo_init(profile: str, args: Vec<str>) -> u8 needs { sqlite.SqliteSys, std.sys.Fs, std.sys.Time, std.sys.Stdio } {
-    let seed = "0"
-    let scale = "1"
+priv fn ctl_demo_init(profile: str, args: Vec<str>) -> u8 needs { sqlite.SqliteSys, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let at_ms: Option<u64> = .None
     let i: u64 = 0
     while i < args.len() {
-        if args[i] == "--seed" && i + 1 < args.len() { seed = args[i + 1].clone(); i += 2 }
-        else if args[i] == "--scale" && i + 1 < args.len() { scale = args[i + 1].clone(); i += 2 }
-        else if args[i] == "--at" && i + 1 < args.len() { i += 2 }
-        else { return ctl_err("unknown demo init option \"${args[i]}\"") }
+        if args[i] == "--at" && i + 1 < args.len() {
+            let parsed = try { std.num.parse_u64(args[i + 1])? } catch { std.Malformed { .. } => return ctl_err("invalid --at timestamp (expected epoch ms)"), std.Overflow { .. } => return ctl_err("invalid --at timestamp (expected epoch ms)") }
+            at_ms = .Some(parsed); i += 2
+        } else if args[i] == "--at" {
+            return ctl_err("missing value for --at")
+        } else if args[i] == "--seed" || args[i] == "--scale" {
+            return ctl_err("${args[i]} is not supported by demo init")
+        } else { return ctl_err("unknown demo init option \"${args[i]}\"") }
     }
     if !ctl_ensure_dir(profile) { return ctl_err("could not create profile directory ${profile}") }
     let db_path = "${profile}/mail.sqlite3"
+    let stamp = at_ms ?? wall_ms()
     let ok = try {
         let db = sqlite.Db.open(db_path, .ReadWrite { create: true })?
         defer { sqlite.Db.close(move db) ?? () }
         post.init(mut db)?
-        post.demo(mut db, wall_ms())?
+        post.demo(mut db, stamp)?
         true
     } catch { sqlite.SqliteError { .. } => false }
     if !ok { return ctl_err("could not initialize demo store at ${db_path}") }
-    ctl_println("initialized seed=${seed} scale=${scale}")
+    ctl_println("initialized at=${stamp}")
     0
 }
 
-priv fn ctl_migrate(profile: str, args: Vec<str>) -> u8 needs { sqlite.SqliteSys, std.sys.Fs, std.sys.Time, std.sys.Stdio } {
+priv fn ctl_migrate(profile: str, args: Vec<str>) -> u8 needs { sqlite.SqliteSys, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let src = profile.clone()
     let i: u64 = 0
     while i < args.len() {
@@ -1132,8 +1229,7 @@ priv fn ctl_migrate(profile: str, args: Vec<str>) -> u8 needs { sqlite.SqliteSys
 }
 
 priv fn ctl_mail(profile: str, args: Vec<str>) -> u8
-    needs { NativeKeychain, provider.NativeMail, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll,
-            std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Zone, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    needs { NativeKeychain, provider.NativeMail, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     if args.len() == 0 {
         return ctl_err("usage: inboxctl mail act | draft-list | draft-show | outgoing-list | undo | undo-send")
     }
@@ -1178,8 +1274,7 @@ priv fn ctl_mail(profile: str, args: Vec<str>) -> u8
 
 /// Entry point for `inboxctl` / `--ctl`.
 pub fn ctl_main() -> u8
-    needs { NativeKeychain, NativeBg, provider.NativeMail, provider.MailWire, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Env, std.sys.Net, std.sys.Poll,
-            std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Zone, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Sleep, std.sys.Signals } {
+    needs { NativeKeychain, NativeBg, provider.NativeMail, provider.MailWire, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Signals } {
     let raw = std.os.args()
     let idx: u64 = 0
     if idx < raw.len() && raw[idx] == "--ctl" { idx += 1 }
@@ -1225,7 +1320,7 @@ pub fn ctl_main() -> u8
     if verb == "migrate" { return ctl_migrate(profile, rest) }
     if verb == "demo" {
         if rest.len() >= 1 && rest[0] == "init" { return ctl_demo_init(profile, ctl_slice(rest, 1)) }
-        return ctl_err("usage: inboxctl [--profile PATH] demo init [--seed N] [--scale N]")
+        return ctl_err("usage: inboxctl [--profile PATH] demo init [--at MS]")
     }
     if verb == "serve" {
         let demo = false
@@ -1286,7 +1381,7 @@ pub fn ctl_main() -> u8
         let demo = false
         let i: u64 = 0
         while i < rest.len() {
-            if rest[i] == "--client" && i + 1 < rest.len() {
+            if rest[i] == "--client" && i + 1 < rest.len() && !rest[i + 1].starts_with("--") {
                 if !agent_valid_id(rest[i + 1]) { return ctl_err("invalid --client id") }
                 client_id = rest[i + 1].clone()
                 i += 2
@@ -1306,6 +1401,11 @@ pub fn ctl_main() -> u8
             demo,
             prefs_path: if target_profile.len() > 0 { "${target_profile}/${if demo { "demo.sqlite3.json" } else { "mail.sqlite3.json" }}" } else { "" },
         }
+        if !demo {
+            let db_path = "${target_profile}/mail.sqlite3"
+            if svc_discover(target_profile) is .None && !(std.sys.Fs.exists(db_path) ?? false) { return ctl_err("no mailbox at ${db_path}") }
+            return ctl_mcp(target_profile, cfg)
+        }
         return ctl_exec(target_profile, demo, read_only, !demo, .Mcp { cfg })
     }
     if verb == "tool" {
@@ -1317,17 +1417,20 @@ pub fn ctl_main() -> u8
         let has_json = false
         let i: u64 = 1
         while i < rest.len() {
-            if rest[i] == "--client" && i + 1 < rest.len() {
+            if rest[i] == "--client" && i + 1 < rest.len() && !rest[i + 1].starts_with("--") {
                 if !agent_valid_id(rest[i + 1]) { return ctl_err("invalid --client id") }
                 client_id = rest[i + 1].clone(); i += 2
             } else if rest[i] == "--read-only" {
                 read_only = true; i += 1
+            } else if rest[i].starts_with("--") {
+                return ctl_err("unknown or incomplete tool option \"${rest[i]}\"")
             } else if !has_json {
                 json_arg = rest[i].clone(); has_json = true; i += 1
             } else {
                 return ctl_err("unexpected argument \"${rest[i]}\"")
             }
         }
+        let .Some(tier) = mcp_tool_tier(name) else { return ctl_err("unknown tool \"${name}\"") }
         let raw_json = if !has_json { "{}" }
             else if json_arg == "-" {
                 let .Some(s) = ctl_read_stdin(16 * 1024 * 1024) else { return ctl_err("could not read JSON arguments from stdin") }
@@ -1335,8 +1438,7 @@ pub fn ctl_main() -> u8
             } else { json_arg }
         let parsed = std.json.decode_value_bytes(raw_json, 48) ?? std.json.Value.Null
         if !(parsed is .Object { .. }) { return ctl_err("tool arguments must be a JSON object") }
-        let tier = mcp_tool_tier(name)
-        let ro = read_only || (tier is .Some(.Read))
+        let ro = read_only || (tier is .Read)
         let cfg = McpConfig {
             profile_dir: profile.clone(),
             client_id,
@@ -1361,8 +1463,9 @@ pub fn ctl_main() -> u8
         while i < rest.len() {
             if rest[i] == "--scope" && i + 1 < rest.len() { scope = rest[i + 1].clone(); i += 2 }
             else if rest[i] == "--preset" && i + 1 < rest.len() { preset = rest[i + 1].clone(); i += 2 }
-            else if rest[i] == "--limit" && i + 1 < rest.len() { limit = std.num.parse_u64(rest[i + 1]) ?? 30; i += 2 }
-            else { i += 1 }
+            else if rest[i] == "--limit" && i + 1 < rest.len() {
+                limit = try { std.num.parse_u64(rest[i + 1])? } catch { std.Malformed { .. } => return ctl_err("invalid --limit"), std.Overflow { .. } => return ctl_err("invalid --limit") }; i += 2
+            } else { return ctl_err("unknown or incomplete view option \"${rest[i]}\"") }
         }
         let sc = if scope == "inboxes" { "@inboxes" } else if scope == "starred" { "@starred" } else { scope }
         let j = "{\"View\":{\"preset\":${std.json.encode(preset)},\"route\":{\"scope\":${wire_scope(sc)}},\"unread_only\":false,\"passive\":true,\"epoch\":1,\"after\":null,\"limit\":${limit}}}"
@@ -1424,8 +1527,9 @@ pub fn ctl_main() -> u8
         let max_chars: u64 = 8000
         let i: u64 = 1
         while i < rest.len() {
-            if rest[i] == "--max-chars" && i + 1 < rest.len() { max_chars = std.num.parse_u64(rest[i + 1]) ?? 8000; i += 2 }
-            else { i += 1 }
+            if rest[i] == "--max-chars" && i + 1 < rest.len() {
+                max_chars = try { std.num.parse_u64(rest[i + 1])? } catch { std.Malformed { .. } => return ctl_err("invalid --max-chars"), std.Overflow { .. } => return ctl_err("invalid --max-chars") }; i += 2
+            } else { return ctl_err("unknown or incomplete ${verb} option \"${rest[i]}\"") }
         }
         let out = post.Out.new()
         out.obj()

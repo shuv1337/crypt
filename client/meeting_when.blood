@@ -148,7 +148,7 @@ fn meet_wh_cut_utf8(s: str, max_bytes: u64) -> str {
     if n <= max_bytes { return s.clone() }
     if max_bytes == 0 { return "" }
     let end = max_bytes
-    while end > 0 && ui.utf8_is_cont(s.byte(end)) {
+    while end > 0 && !ui.utf8_is_lead(s.byte(end)) {
         end -= 1
     }
     s[0..end].clone()

@@ -21,7 +21,6 @@ priv fn uri_decode(s: str) -> str {
     std.text.from_utf8_lossy(bytes.view_of())
 }
 
-@derive(Clone)
 pub struct Mailto {
     to: str = ""
     cc: str = ""

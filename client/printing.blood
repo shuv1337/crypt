@@ -357,8 +357,7 @@ fn pr_loaded(s: Shell, m: Message, im: paper.Image) -> Option<u64> {
 /// in light, whole, in the sender's design or, where it has none, in the app's own light colours.
 fn pr_page(mut st: PrState, s: Shell, m: Message, p: MailPage, top: f32, pal: paper.Palette) needs { ui.WindowHost } {
     // The system's face is spaced by its size: its words are as wide as they are on paper.
-    let measure = page.Scaled { m: page.HostMeasure { host: st.host, faces: s.faces }, k: PR_SCALE }
-    let made = page.make(p.src, page.Pane { w: st.room / PR_SCALE, pal }, s.faces, mut st.widths, measure)
+    let made = provide { page.Measure = page.ScaledHostMeasureLayer(st.host, s.faces, PR_SCALE) } { page.make(p.src, page.Pane { w: st.room / PR_SCALE, pal }, s.faces, mut st.widths) }
     if mp_blank(made.page) {
         pr_note(mut st, "This message has no text.", top)
         return
@@ -385,7 +384,7 @@ fn pr_page(mut st: PrState, s: Shell, m: Message, p: MailPage, top: f32, pal: pa
         out.push_u32_le(s.pictures.items[at].bytes.len().to_u32())
         out.push_bytes(s.pictures.items[at].bytes)
     }
-    let (list, left) = made.page.print(s.faces, measure, here)
+    let (list, left) = provide { page.Measure = page.ScaledHostMeasureLayer(st.host, s.faces, PR_SCALE) } { made.page.print(s.faces, here) }
     out.push_bytes(list)
     if pr_open(mut st, PrintPara { kind: PW_KIND_PAGE }, top) { st.plan.page(out) }
     if made.page.truncated { pr_note(mut st, "This message is too large to print whole.", 6.0) }
@@ -560,7 +559,7 @@ pub fn print_relay(desk: u64, width: u64) -> u64 needs { ui.WindowHost, NativeDe
 
 /// Has the conversation laid out by the print view: in the system's panel over the window when
 /// `panel` says so, else on US Letter with nothing shown, only its pages counted. 0 when it could not be.
-fn print_run(mut s: Shell, mut sh: ui.WindowShell, all: bool, panel: bool) -> u64 needs { ui.WindowHost, NativeDesktop } {
+fn print_run(mut s: Shell, mut sh: ui.Window, all: bool, panel: bool) -> u64 needs { ui.WindowHost, NativeDesktop } {
     // The faces of a message nobody unfolded yet are registered now.
     let want: u64 = 0
     for i in 0..s.reader.messages.len() {
@@ -604,12 +603,12 @@ fn print_run(mut s: Shell, mut sh: ui.WindowShell, all: bool, panel: bool) -> u6
 /// loop calls this, and the print view refuses any host that is not a window the person is in.
 /// What is printed, saved or put away there is the panel's business; the notice speaks only when
 /// it could not be shown.
-pub fn print_conversation(mut s: Shell, mut sh: ui.WindowShell, all: bool) needs { ui.WindowHost, NativeDesktop } {
+pub fn print_conversation(mut s: Shell, mut sh: ui.Window, all: bool) needs { ui.WindowHost, NativeDesktop } {
     if print_ready(s) { let _ = print_run(mut s, mut sh, all, true) }
 }
 
 /// What a capture does in the panel's place: the same pages laid out on US Letter, and
 /// nothing shown or printed. The notice speaks only when they could not be made.
-pub fn print_rehearse(mut s: Shell, mut sh: ui.WindowShell, all: bool) needs { ui.WindowHost, NativeDesktop } {
+pub fn print_rehearse(mut s: Shell, mut sh: ui.Window, all: bool) needs { ui.WindowHost, NativeDesktop } {
     if print_ready(s) { let _ = print_run(mut s, mut sh, all, false) }
 }

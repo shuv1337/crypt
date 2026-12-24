@@ -33,7 +33,6 @@ pub const LATER_TOO_MANY: str = "Select 50 or fewer to set a reminder."
 
 /// A conversation waiting in Reminders as the service lists it (`Snoozes`), with what its row
 /// says once its summary is read (`Summaries`).
-@derive(Clone)
 pub struct LaterItem {
     key: Key = Key {}
     /// When it comes back to the inbox (UTC ms).
@@ -44,7 +43,6 @@ pub struct LaterItem {
 }
 
 /// One time the Remind me menu offers: its words ("Tomorrow") and the instant (UTC ms).
-@derive(Clone)
 pub struct LaterChoice {
     title: str = ""
     at_ms: i64 = 0
@@ -250,8 +248,7 @@ fn later_set(mut s: Shell, until_ms: i64) {
         s.next_ticket += 1
         let one: Vec<Key> = [key.clone()]
         let batch = batch_apply(mut s, .Archive, one)
-        if s.undo.len() >= 50 { let _ = s.undo.remove(0) ?? UndoItem {} }
-        s.undo.push(UndoItem { ticket, batch: .Some(move batch) })
+        push_undo(mut s, UndoItem { ticket, batch: .Some(move batch) })
         request(mut s, .LaterSnooze { key: key.clone(), until_ms, ticket })
     }
     s.later.first = first
@@ -479,18 +476,20 @@ pub fn later_failed(mut s: Shell, r: Req, err: std.json.Value) -> str {
 
 /// A reminder still waiting to be asked of the service is already shown: a page read before
 /// it ran must not bring its row back (wire.blood `wire_owed` does the same for the rest).
+priv fn later_owed_kind(kind: ReqKind, mut page: Vec<Row>) {
+    let .LaterSnooze { key, .. } = kind else { return }
+    let i: u64 = 0
+    while i < page.len() {
+        if page[i].kind == RowKind.Thread && page[i].key.same(key) {
+            let _ = page.remove(i) ?? Row {}
+        } else { i += 1 }
+    }
+}
+
 pub fn later_owed(s: Shell, mut page: Vec<Row>) {
     if page.len() == 0 || !deed_leaves(s, .Archive) { return }
-    for q in s.net.queue {
-        if q.kind is .LaterSnooze { key, .. } {
-            let i: u64 = 0
-            while i < page.len() {
-                if page[i].kind == RowKind.Thread && page[i].key.same(key) {
-                    let _ = page.remove(i) ?? Row {}
-                } else { i += 1 }
-            }
-        }
-    }
+    if s.net.flying is .Some(r) { later_owed_kind(r.kind, mut page) }
+    for q in s.net.queue { later_owed_kind(q.kind, mut page) }
 }
 
 // The command menu.

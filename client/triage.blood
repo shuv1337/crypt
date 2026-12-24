@@ -37,7 +37,6 @@ pub struct Picks {
 
 /// What a bulk action does to every conversation it names: a `MailAction` of SubmitMailKeys,
 /// or the `Pin` command.
-@derive(Clone)
 pub enum Deed {
     Archive
     Trash

@@ -22,7 +22,6 @@ pub enum MeetKind { New, Update, Cancellation, Reply, Other }
 /// A time as the calendar file gives it (the service's `invite::When`), with the same instant
 /// on the person's own clock as the service resolved it with that day's rules
 /// (`InvitationFacts.local_start`, `local_end`).
-@derive(Clone)
 pub struct MeetTime {
     /// The file gave one.
     known: bool = false
@@ -41,7 +40,6 @@ pub struct MeetTime {
 }
 
 /// Someone an invitation names: its organizer, or one of the people asked.
-@derive(Clone)
 pub struct MeetGuest {
     name: str = ""
     address: str = ""
@@ -52,7 +50,6 @@ pub struct MeetGuest {
 
 /// One invitation a message carries (the service's `InvitationFacts`). Every word in it is the
 /// sender's: read cleaned and capped (meeting_wire.blood), and never made a link.
-@derive(Clone)
 pub struct Invite {
     /// The event's UID exactly as the file has it: an answer names it.
     uid: str = ""
@@ -155,7 +152,6 @@ pub struct Meetings {
 }
 
 /// One answer as the person pressed it: the conversation, message and version on screen then.
-@derive(Clone)
 pub struct MeetAsk {
     key: Key = Key {}
     message: str = ""
@@ -167,7 +163,6 @@ pub struct MeetAsk {
 }
 
 /// A request to the service (`ReqKind.Meet`).
-@derive(Clone)
 pub enum MeetReq {
     /// Read a message's invitations, for the opening of its conversation `epoch`. Nothing is
     /// marked read and nothing is answered.
@@ -183,7 +178,6 @@ pub enum MeetReq {
 }
 
 /// What the person does with meetings (`Act.Meet`).
-@derive(Clone)
 pub enum MeetAct {
     /// Answer an invitation: a press on Accept, Maybe or Decline, or the command menu's row.
     Answer { ask: MeetAsk }

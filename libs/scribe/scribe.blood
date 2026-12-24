@@ -1,6 +1,6 @@
 /// scribe: a native multiline plain-text editor for `ui.slab` apps (the Crypt composer).
 ///
-/// The committed text is a `ui_doc.Document` (grapheme-safe splices and replayable history).
+/// The committed text is a `ui.doc.Document` (grapheme-safe splices and replayable history).
 /// Everything a text view adds lives here: the selection, IME marked text, undo steps that group
 /// typing runs, soft-wrapped visual lines with their caret stops, scrolling and pointer state.
 ///
@@ -52,7 +52,7 @@ pub enum EditKind { Separate, Typing, Backspace, Delete }
 /// One undo step: `splices` consecutive entries of the document's history, and the selection
 /// to restore before and after them.
 @derive(Copy)
-pub struct Step { splices: u64, kind: EditKind, at_ns: u64, before: ui_doc.Selection, after: ui_doc.Selection }
+pub struct Step { splices: u64, kind: EditKind, at_ns: u64, before: ui.doc.Selection, after: ui.doc.Selection }
 
 /// How a pointer drag extends the selection it started: not dragging, by grapheme, by word run,
 /// by paragraph.
@@ -64,7 +64,7 @@ pub enum Grip { Idle, Glyph, Word, Block }
 pub struct Pointer {
     grip: Grip = Grip.Idle
     /// What the press selected (document bytes); a drag extends from it.
-    origin: ui_doc.Selection = ui_doc.Selection {}
+    origin: ui.doc.Selection = ui.doc.Selection {}
     clicks: u32 = 0
     at_ns: u64 = 0
     x: f32 = 0.0
@@ -85,7 +85,7 @@ pub struct ImeSent {
     /// `lo16..hi16` are the selection's UTF-16 offsets for document revision `rev` and `sel`.
     known: bool = false
     rev: u64 = 0
-    sel: ui_doc.Selection = ui_doc.Selection {}
+    sel: ui.doc.Selection = ui.doc.Selection {}
     lo16: u32 = 0u32
     hi16: u32 = 0u32
 }
@@ -98,15 +98,15 @@ pub struct ImeSent {
 /// and `to_doc`.
 pub struct Editor {
     // ---- The committed document. Change it only through `replace`, `undo`, `redo`, `set_text`. ----
-    doc: ui_doc.Document
+    doc: ui.doc.Document
     /// The committed selection, both ends on grapheme boundaries. `anchor == caret` is a caret.
-    sel: ui_doc.Selection = ui_doc.Selection {}
+    sel: ui.doc.Selection = ui.doc.Selection {}
     undo: Vec<Step> = []
     redo: Vec<Step> = []
     // ---- IME marked text: shown in place of the selection, never part of `doc`. ----
     marked: str = ""
     /// The IME's caret or selected clause, in bytes of `marked`.
-    mark_sel: ui_doc.Selection = ui_doc.Selection {}
+    mark_sel: ui.doc.Selection = ui.doc.Selection {}
     /// AppKit clears a composition just before it commits it: the commit that follows is composed.
     ended_preedit: bool = false
     // ---- What is on screen. ----
@@ -192,8 +192,8 @@ pub fn new(text: str) -> Editor {
     let clean = normalize(text)
     let n = clean.len()
     let e = Editor {
-        doc: ui_doc.Document.new(clean.clone(), ui_doc.HistoryLimit { edits: HISTORY_EDITS, bytes: HISTORY_BYTES })
-        sel: ui_doc.Selection { anchor: n, caret: n }
+        doc: ui.doc.Document.new(clean.clone(), ui.doc.HistoryLimit { edits: HISTORY_EDITS, bytes: HISTORY_BYTES })
+        sel: ui.doc.Selection { anchor: n, caret: n }
         shown: clean
     }
     fallback_layout(mut e)
@@ -208,15 +208,15 @@ pub fn text(e: Editor) -> str { e.doc.text.clone() }
 pub fn set_text(mut e: Editor, text: str) {
     let clean = normalize(text)
     let n = clean.len()
-    e.doc = ui_doc.Document.new(clean, ui_doc.HistoryLimit { edits: HISTORY_EDITS, bytes: HISTORY_BYTES })
-    e.sel = ui_doc.Selection { anchor: n, caret: n }
+    e.doc = ui.doc.Document.new(clean, ui.doc.HistoryLimit { edits: HISTORY_EDITS, bytes: HISTORY_BYTES })
+    e.sel = ui.doc.Selection { anchor: n, caret: n }
     e.undo.clear()
     e.redo.clear()
     // A new document starts at revision zero again: the cached UTF-16 offsets are another text's.
     e.ime.known = false
     if e.marked.len() > 0 { e.ime.discard = true }
     e.marked = ""
-    e.mark_sel = ui_doc.Selection {}
+    e.mark_sel = ui.doc.Selection {}
     e.ended_preedit = false
     e.pointer = Pointer { last_x: e.pointer.last_x, last_y: e.pointer.last_y }
     e.scroll_y = 0.0
@@ -269,9 +269,9 @@ pub fn scroll_px(e: Editor) -> f32 {
 
 // ---- Selections and the document/display mapping ----
 
-pub fn sel_lo(s: ui_doc.Selection) -> u64 { if s.anchor < s.caret { s.anchor } else { s.caret } }
+pub fn sel_lo(s: ui.doc.Selection) -> u64 { if s.anchor < s.caret { s.anchor } else { s.caret } }
 
-pub fn sel_hi(s: ui_doc.Selection) -> u64 { if s.anchor < s.caret { s.caret } else { s.anchor } }
+pub fn sel_hi(s: ui.doc.Selection) -> u64 { if s.anchor < s.caret { s.caret } else { s.anchor } }
 
 /// Whether the IME holds marked text.
 pub fn composing(e: Editor) -> bool { e.marked.len() > 0 }
@@ -297,10 +297,10 @@ pub fn to_doc(e: Editor, pos: u64) -> u64 {
 
 /// The caret and the highlighted range in display offsets: the IME's clause while composing,
 /// else the committed selection.
-pub fn view_sel(e: Editor) -> ui_doc.Selection {
+pub fn view_sel(e: Editor) -> ui.doc.Selection {
     if e.marked.len() == 0 { return e.sel }
     let lo = sel_lo(e.sel)
-    ui_doc.Selection { anchor: lo + e.mark_sel.anchor, caret: lo + e.mark_sel.caret }
+    ui.doc.Selection { anchor: lo + e.mark_sel.anchor, caret: lo + e.mark_sel.caret }
 }
 
 /// The marked run in display offsets; empty (`lo == hi`) when not composing.
@@ -317,7 +317,7 @@ pub fn snap(e: Editor, pos: u64) -> u64 {
 
 /// The first grapheme boundary of the document at or after `pos`: where the caret lands after
 /// a splice, which can join the clusters on either side of it. It looks at the clusters around
-/// `pos` alone (`ui_doc.boundary` walks the document from its start on every keystroke).
+/// `pos` alone (`ui.doc.boundary` walks the document from its start on every keystroke).
 pub fn snap_after(e: Editor, pos: u64) -> u64 {
     let bytes: [u8] = e.doc.text
     let down = ui.edit_snap(bytes, 0, bytes.len, pos)
@@ -338,7 +338,7 @@ pub fn touch(mut e: Editor) {
 /// Sets the committed selection (document bytes), snapped to grapheme boundaries, then `touch`.
 /// It does not end a composition: call `unmark` first when one must not survive the move.
 pub fn place(mut e: Editor, anchor: u64, caret: u64) {
-    e.sel = ui_doc.Selection { anchor: snap(e, anchor), caret: snap(e, caret) }
+    e.sel = ui.doc.Selection { anchor: snap(e, anchor), caret: snap(e, caret) }
     if e.marked.len() > 0 { reshow(mut e) }
     touch(mut e)
 }
@@ -365,11 +365,11 @@ pub fn reshow(mut e: Editor) {
 
 /// Shows `text` as the IME's marked run over the selection, with the IME's caret or clause at
 /// bytes `cursor` of it. An empty `text` ends the composition and leaves the document as it was.
-pub fn set_marked(mut e: Editor, text: str, cursor: ui_doc.Selection) {
+pub fn set_marked(mut e: Editor, text: str, cursor: ui.doc.Selection) {
     if text.len() == 0 && e.marked.len() == 0 { return }
     e.marked = text.clone()
     let bytes: [u8] = text
-    e.mark_sel = ui_doc.Selection {
+    e.mark_sel = ui.doc.Selection {
         anchor: ui.edit_snap(bytes, 0, bytes.len, cursor.anchor)
         caret: ui.edit_snap(bytes, 0, bytes.len, cursor.caret)
     }
@@ -381,7 +381,7 @@ pub fn set_marked(mut e: Editor, text: str, cursor: ui_doc.Selection) {
 pub fn unmark(mut e: Editor) -> bool {
     if e.marked.len() == 0 { return false }
     e.marked = ""
-    e.mark_sel = ui_doc.Selection {}
+    e.mark_sel = ui.doc.Selection {}
     e.ime.discard = true
     reshow(mut e)
     touch(mut e)
@@ -397,7 +397,7 @@ pub fn unmark(mut e: Editor) -> bool {
 /// document past `MAX_BYTES`, or when `text` is what the range already holds (the caret still
 /// moves to the range's end then, as it does after typing over a selection).
 /// The layout cache is stale after a true return: follow with `relayout`.
-pub fn replace(mut e: Editor, range: ui_doc.Selection, text: str, kind: EditKind, now_ns: u64) -> bool {
+pub fn replace(mut e: Editor, range: ui.doc.Selection, text: str, kind: EditKind, now_ns: u64) -> bool {
     let had_mark = unmark(mut e)
     let n = e.doc.text.len()
     let lo = sel_lo(range)
@@ -412,10 +412,10 @@ pub fn replace(mut e: Editor, range: ui_doc.Selection, text: str, kind: EditKind
     }
     let before = e.sel
     let rev = e.doc.rev
-    let applied = e.doc.apply(rev, ui_doc.Edit.Replace { selection: range, text: text.clone() })
+    let applied = e.doc.apply(rev, ui.doc.Edit.Replace { selection: range, text: text.clone() })
     let .Some(delta) = applied else { return false }
     let caret = snap_after(e, delta.at + delta.inserted_len)
-    e.sel = ui_doc.Selection { anchor: caret, caret }
+    e.sel = ui.doc.Selection { anchor: caret, caret }
     let count = e.undo.len()
     let joined = false
     if count > 0 && !had_mark && !(kind is .Separate) && before.anchor == before.caret {
@@ -443,8 +443,8 @@ pub fn insert(mut e: Editor, text: str, kind: EditKind, now_ns: u64) -> bool {
 }
 
 /// `s` clamped into the document and snapped to grapheme boundaries.
-fn clamp_sel(e: Editor, s: ui_doc.Selection) -> ui_doc.Selection {
-    ui_doc.Selection { anchor: snap(e, s.anchor), caret: snap(e, s.caret) }
+fn clamp_sel(e: Editor, s: ui.doc.Selection) -> ui.doc.Selection {
+    ui.doc.Selection { anchor: snap(e, s.anchor), caret: snap(e, s.caret) }
 }
 
 /// Takes back the newest undo step and restores the selection it started from. Any marked text
@@ -458,7 +458,7 @@ pub fn undo(mut e: Editor) -> bool {
     let done: u64 = 0
     for _i in 0..step.splices {
         let rev = e.doc.rev
-        if e.doc.apply(rev, ui_doc.Edit.Undo) is .None { break }
+        if e.doc.apply(rev, ui.doc.Edit.Undo) is .None { break }
         done += 1
     }
     // The document's own history is bounded: what it has dropped can no longer be undone.
@@ -481,7 +481,7 @@ pub fn redo(mut e: Editor) -> bool {
     let done: u64 = 0
     for _i in 0..step.splices {
         let rev = e.doc.rev
-        if e.doc.apply(rev, ui_doc.Edit.Redo) is .None { break }
+        if e.doc.apply(rev, ui.doc.Edit.Redo) is .None { break }
         done += 1
     }
     if done < step.splices { e.redo.clear() }
@@ -564,7 +564,7 @@ pub fn caret_x(e: Editor) -> f32 { x_of(e, caret_line(e), view_sel(e).caret) }
 
 // ---- Hostless layout ----
 
-/// The advance of one scalar under the hostless metrics (`ui.HostText`'s fallback at this size).
+/// The advance of one scalar under the hostless metrics (`ui.engine.HostText`'s fallback at this size).
 pub fn fallback_adv(e: Editor) -> f32 { 7.8 * e.font_pt / 13.0 }
 
 /// Appends the line `bytes[start..end]` (glyphs to `vis`) with one caret stop per grapheme

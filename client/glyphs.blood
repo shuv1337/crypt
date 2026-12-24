@@ -148,18 +148,18 @@ fn Glyphs.text(mut g: Glyphs, bytes: [u8], at: u64, end: u64, face: u64, px: f32
 
 /// Counts what the frame on screen shows and was not counted before. A look at every text of the frame, and
 /// at the letters of the new ones alone.
-fn gly_count(mut g: Glyphs, w: ui.slab.Window<Act>, scale: f32) {
+fn gly_count(mut g: Glyphs, w: ui.Scene<Act>, scale: f32) {
     let n = std.num.min<u64>(w.slab.v.decl.len(), std.num.min<u64>(w.slab.shown.presented.len(), w.slab.shown.clip.len()))
     let all = w.slab.v.decl.bytes.view_of()
     for i in 0..n {
         let len = w.slab.v.decl.text_len[i].to_u64()
         if len == 0 { continue }
         let r = w.slab.shown.presented[i]
-        let seen = ui.slab.clip_to(w.slab.shown.clip[i], r)
+        let seen = ui.engine.clip_to(w.slab.shown.clip[i], r)
         if !(seen.w > 0.0) || !(seen.h > 0.0) || seen.y > w.slab.v.vh || seen.y + seen.h < 0.0 { continue }
         let f = w.slab.v.decl.font[i]
         let px = f.effective_pt() * scale
-        let face = (ui.slab.effective_face(f, w.slab.v.decl.style_of(i)).to_u64() << 32) | (px * 16.0).to_u64()
+        let face = (ui.engine.effective_face(f, w.slab.v.decl.style_of(i)).to_u64() << 32) | (px * 16.0).to_u64()
         let at = w.slab.v.decl.text_at[i].to_u64()
         let part = ((r.x * scale - std.f32.floor(r.x * scale)) * 4.0).to_u64()
         let key = std.hash.wyhash(all[at..at + len], face ^ (part << 56))
@@ -170,7 +170,7 @@ fn gly_count(mut g: Glyphs, w: ui.slab.Window<Act>, scale: f32) {
 }
 
 /// Counts the emoji of the frame. True when some of them may be missing yet.
-fn gly_emoji(mut g: Glyphs, w: ui.slab.Window<Act>) -> bool {
+fn gly_emoji(mut g: Glyphs, w: ui.Scene<Act>) -> bool {
     let before = g.emoji.len()
     let row: u64 = 0
     let all = w.slab.v.decl.bytes.view_of()
@@ -204,7 +204,7 @@ fn gly_view(s: Shell) -> u64 {
 
 /// Has the cache emptied when it is as full as `most`: a face mail already uses is registered as it was,
 /// so nothing measured or laid out in it changes. The frame drawn next starts it over. True when it was.
-fn gly_empty(mut s: Shell, w: ui.slab.Window<Act>, mut sh: ui.WindowShell, most: u64) -> bool needs { ui.WindowHost } {
+fn gly_empty(mut s: Shell, w: ui.Scene<Act>, mut sh: ui.Window, most: u64) -> bool needs { ui.WindowHost } {
     let full = s.glyphs.full()
     if full < most || full < s.glyphs.floor + GLY_NEWS { return false }
     let rev = sh.fontset_rev
@@ -224,7 +224,7 @@ fn gly_empty(mut s: Shell, w: ui.slab.Window<Act>, mut sh: ui.WindowShell, most:
 
 /// After a frame was laid out and before it is drawn: what it shows is counted, and the cache is emptied
 /// for it when something else came up or there is hardly room left. True when it should be drawn once more.
-pub fn glyphs_drawn(mut s: Shell, w: ui.slab.Window<Act>, mut sh: ui.WindowShell) -> bool needs { ui.WindowHost } {
+pub fn glyphs_drawn(mut s: Shell, w: ui.Scene<Act>, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
     if !std.os.macos() || !sh.is_open() { return false }
     if s.glyphs.keys.len() == 0 || s.glyphs.rev != sh.fontset_rev { s.glyphs.clear(sh.fontset_rev) }
     gly_count(mut s.glyphs, w, GLY_SCALE * sh.ui_scale())
@@ -238,7 +238,7 @@ pub fn glyphs_drawn(mut s: Shell, w: ui.slab.Window<Act>, mut sh: ui.WindowShell
 
 /// Before a frame (shell.blood `prepare`): with nothing drawn for a moment the cache may be emptied early, and
 /// the window is drawn again while nobody waits for it. True when it was.
-pub fn glyphs_rest(mut s: Shell, w: ui.slab.Window<Act>, mut sh: ui.WindowShell) -> bool needs { ui.WindowHost } {
+pub fn glyphs_rest(mut s: Shell, w: ui.Scene<Act>, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
     if !std.os.macos() || s.glyphs.drew_ms == 0 || s.clock.now_ms < s.glyphs.drew_ms + GLY_REST_MS || w.wants_frame() { return false }
     gly_empty(mut s, w, mut sh, GLY_RESTING)
 }

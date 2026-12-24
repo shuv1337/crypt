@@ -1,0 +1,136 @@
+/// Bounded retention pruning for durable append-only tables and expired discarded drafts.
+/// Every step leaves in-flight work, undo windows, screened holds, continued-draft links, and
+/// active cursors intact (`watch_events` and `arrivals` cursors read `sqlite_sequence` via
+/// AUTOINCREMENT). Terminal `intents` cascade-delete with their owning `ops` row so retained
+/// ops and screened holds keep their full intent history.
+namespace post
+
+pub const PRUNE_RETENTION_MS: u64 = 7 * 86_400_000
+pub const PRUNE_INTERVAL_MS: u64 = 3_600_000
+pub const PRUNE_EVENTS_KEPT: i64 = 5_000
+pub const PRUNE_ARRIVALS_KEPT: i64 = 5_000
+pub const PRUNE_OPS_KEPT: i64 = 500
+pub const PRUNE_OUTBOX_KEPT: i64 = 128
+
+/// Rows removed by one `prune` pass.
+@derive(Copy, Eq, Show)
+pub struct PruneReport {
+    drafts: u64 = 0
+    watch_events: u64 = 0
+    arrivals: u64 = 0
+    outbox: u64 = 0
+    ops: u64 = 0
+    pin_ops: u64 = 0
+    snoozes: u64 = 0
+    threads: u64 = 0
+}
+
+pub fn PruneReport.total(r: PruneReport) -> u64 {
+    r.drafts + r.watch_events + r.arrivals + r.outbox + r.ops + r.pin_ops + r.snoozes + r.threads
+}
+
+priv fn prune_sub_ms(now_ms: u64, span: u64) -> i64 {
+    if now_ms > span { (now_ms - span).to_i64() } else { 0 }
+}
+
+priv fn prune_changes(db: sqlite.Db) -> u64 needs { sqlite.SqliteSys } {
+    let n = db.changes()
+    if n <= 0 { 0 } else { n.to_u64() }
+}
+
+priv fn prune_log(mut db: sqlite.Db, table: str, id_col: str, ts_col: str, keep: i64, cutoff: i64, extra: str) -> u64
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if keep <= 0 || cutoff <= 0 { return 0 }
+    if !has_row(mut db, "SELECT 1 FROM ${table} WHERE ${id_col} = (SELECT min(${id_col}) FROM ${table}) AND ${ts_col} < ?1", [.Int(cutoff)])? {
+        return 0
+    }
+    exec(mut db, "DELETE FROM ${table} WHERE ${id_col} < (SELECT ${id_col} FROM ${table} ORDER BY ${id_col} DESC LIMIT 1 OFFSET ?1)
+        AND ${ts_col} < ?2 ${extra}", [.Int(keep - 1), .Int(cutoff)])?
+    prune_changes(db)
+}
+
+/// Runs one retention pass inside the caller's write transaction. Touches nothing when no row qualifies.
+pub fn prune_in_tx(mut db: sqlite.Db, now_ms: u64) -> PruneReport needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let r = PruneReport {}
+    let cutoff = prune_sub_ms(now_ms, PRUNE_RETENTION_MS)
+    let draft_cutoff = prune_sub_ms(now_ms, CONTINUED_GRACE_MS)
+
+    // 1. Expired discarded drafts (cascades draft_files BLOBs), preserving active remote claims,
+    //    continued-draft retirement links, and active outbox entries.
+    if draft_cutoff > 0 {
+        exec(mut db, "DELETE FROM drafts WHERE state = 'discarded' AND coalesce(discarded_ms, saved_ms) < ?1
+            AND NOT EXISTS (SELECT 1 FROM draft_remote r WHERE r.draft = drafts.id AND r.account = drafts.account AND (r.claim <> '' OR r.uncertain = 1))
+            AND NOT EXISTS (SELECT 1 FROM draft_continues k WHERE k.draft = drafts.id AND k.account = drafts.account)
+            AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.draft = drafts.id AND o.account = drafts.account AND o.state IN ('held', 'scheduled', 'submitting', 'uncertain', 'unconfirmed'))",
+            [.Int(draft_cutoff)])?
+        r.drafts = prune_changes(db)
+    }
+
+    // 2-3. Event and arrival feeds (AUTOINCREMENT keeps sqlite_sequence monotonic).
+    r.watch_events = prune_log(mut db, "watch_events", "seq", "at_ms", PRUNE_EVENTS_KEPT, cutoff, "")?
+    r.arrivals = prune_log(mut db, "arrivals", "seq", "arrived_ms", PRUNE_ARRIVALS_KEPT, cutoff, "")?
+
+    if cutoff > 0 {
+        // 4. Settled outbox rows past the newest PRUNE_OUTBOX_KEPT per account, preserving
+        //    pending filing and rows keeping a `draft_continues` link alive.
+        exec(mut db, "DELETE FROM outbox WHERE state IN ('accepted', 'rejected', 'canceled')
+            AND coalesce(filing, 'none') <> 'pending'
+            AND coalesce(settled_ms, due_ms) < ?2
+            AND NOT EXISTS (SELECT 1 FROM draft_continues k WHERE k.draft = outbox.draft AND k.account = outbox.account)
+            AND (SELECT count(*) FROM outbox o2 WHERE o2.account = outbox.account
+                AND o2.state IN ('accepted', 'rejected', 'canceled') AND o2.id > outbox.id) >= ?1",
+            [.Int(PRUNE_OUTBOX_KEPT), .Int(cutoff)])?
+        r.outbox = prune_changes(db)
+    }
+
+    // 5-6. Undo logs (terminal intents cascade via intents.op FK; keep ops referenced by
+    //      unresolved intents or active screener holds).
+    r.ops = prune_log(mut db, "ops", "id", "at_ms", PRUNE_OPS_KEPT, cutoff,
+        "AND NOT EXISTS (SELECT 1 FROM intents i WHERE i.op = ops.id AND i.state IN ('queued', 'sending', 'uncertain')) AND NOT EXISTS (SELECT 1 FROM screened s WHERE s.op = ops.id)")?
+    r.pin_ops = prune_log(mut db, "org_pin_ops", "id", "at_ms", PRUNE_OPS_KEPT, cutoff, "")?
+
+    // 7. Returned snoozes older than retention that are no longer in the inbox (so `org_slot_lift`
+    //    keeps preserving sort order while the thread remains in `:inbox`).
+    if cutoff > 0 {
+        exec(mut db, "DELETE FROM org_snoozes WHERE state = 'returned' AND coalesce(returned_ms, at_ms) < ?1
+            AND NOT EXISTS (SELECT 1 FROM slots s WHERE s.mailbox = org_snoozes.account || ':inbox' AND s.account = org_snoozes.account AND s.thread = org_snoozes.thread)",
+            [.Int(cutoff)])?
+        r.snoozes = prune_changes(db)
+    }
+
+    // 8. Reap transiently retained zero-message threads: immediately when no user metadata
+    //    remains, or once past retention (unless resetting or a queued/sending move is in flight).
+    //    Untracked 0-message stubs holding metadata (e.g. migrated) are seeded with now_ms first
+    //    so they receive a full retention window instead of being dropped on first launch.
+    if now_ms > 0 {
+        if has_row(mut db, "SELECT 1 FROM threads WHERE messages = 0 AND ${THREAD_HAS_META_SQL}
+            AND NOT EXISTS (SELECT 1 FROM thread_empty e WHERE e.account = threads.account AND e.thread = threads.id)", [])? {
+            exec(mut db, "INSERT OR IGNORE INTO thread_empty (account, thread, emptied_ms)
+                SELECT account, id, ?1 FROM threads WHERE messages = 0 AND ${THREAD_HAS_META_SQL}", [.UInt(now_ms)])?
+        }
+        if has_row(mut db, "SELECT 1 FROM thread_empty WHERE emptied_ms = 0", [])? {
+            exec(mut db, "UPDATE thread_empty SET emptied_ms = ?1 WHERE emptied_ms = 0", [.UInt(now_ms)])?
+        }
+    }
+    exec(mut db, "DELETE FROM threads WHERE messages = 0 AND NOT ${THREAD_HAS_META_SQL}
+        AND NOT EXISTS (SELECT 1 FROM streams st WHERE st.account = threads.account AND st.resetting = 1)", [])?
+    r.threads = prune_changes(db)
+    if cutoff > 0 {
+        exec(mut db, "DELETE FROM threads WHERE messages = 0
+            AND NOT EXISTS (SELECT 1 FROM streams st WHERE st.account = threads.account AND st.resetting = 1)
+            AND NOT EXISTS (SELECT 1 FROM intents i WHERE i.account = threads.account AND i.verb = 'move' AND i.state IN ('queued', 'sending'))
+            AND EXISTS (SELECT 1 FROM thread_empty e WHERE e.account = threads.account AND e.thread = threads.id AND e.emptied_ms > 0 AND e.emptied_ms < ?1)",
+            [.Int(cutoff)])?
+        r.threads += prune_changes(db)
+    }
+    r
+}
+
+/// Runs one retention pass in its own transaction. Writes nothing when no row qualifies.
+pub fn prune(mut db: sqlite.Db, now_ms: u64) -> PruneReport needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    tr_begin(mut db, true)?
+    errdefer rollback_quiet(mut db)
+    let report = prune_in_tx(mut db, now_ms)?
+    tr_commit(mut db)?
+    report
+}

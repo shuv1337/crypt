@@ -19,7 +19,7 @@ priv struct dm_Thread {
 }
 
 priv fn dm_text(name: str, mime: str, body: str) -> in_File {
-    in_File { name: name.clone(), mime: mime.clone(), data: std.text.to_bytes(body) }
+    in_File { name: name.clone(), mime: mime.clone(), data: std.bytes.of_str(body) }
 }
 
 /// A single opaque black pixel, for the printer's registration swatch.

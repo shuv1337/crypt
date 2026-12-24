@@ -214,21 +214,20 @@ fn microsoft_go_words(s: Shell) -> str {
 fn microsoft_fields_h(s: Shell) -> f32 { if microsoft_show_app(s) { SETUP_FIELD_H } else { 0.0 } }
 
 /// The Application (client) ID row: its name in the names' column, then its well.
-fn microsoft_fields(s: Shell, k: Look, inner: f32, mut v: ui.slab.View<Act>) {
+fn microsoft_fields(s: Shell, k: Look, inner: f32, mut v: ui.View<Act>) {
     if !microsoft_show_app(s) { return }
     let names: f32 = if inner < 300.0 { 84.0 } else { 104.0 }
-    let rows = v.col("microsoft", .Fill, .Fixed(microsoft_fields_h(s)), 0.0)
+    let rows = v.open_col("microsoft", ui.Box { w: .Fill, h: .Fixed(microsoft_fields_h(s)), gap: 0.0 })
     let app = setup_row(k, "app", "App ID", names, mut v)
     let app_well = setup_well(k, "well", .Fill, mut v)
-    v.field_in("q", "Application (client) ID", .Fill, .Fill, font(PT_CONTROL, ui.FACE_REGULAR),
-        s.setup.microsoft.app, on_microsoft_app)
+    v.text_field("q", "Application (client) ID", s.setup.microsoft.app, ui.FieldSpec { w: .Fill, h: .Fill, font: .Some(font(PT_CONTROL, ui.FACE_REGULAR)) }, on_microsoft_app)
     setup_well_end(k, s.setup.microsoft.app, mut v, move app_well)
     v.end(move app)
     v.end(move rows)
 }
 
 /// The link under the button that switches between Microsoft's sign-in and IMAP.
-fn microsoft_link(s: Shell, k: Look, compact: bool, mut v: ui.slab.View<Act>) {
+fn microsoft_link(s: Shell, k: Look, compact: bool, mut v: ui.View<Act>) {
     if !microsoft_switchable(s) { return }
     let words = if s.setup.microsoft.active { "Use IMAP instead" } else { "Sign in with Microsoft" }
     let label = if compact && !s.setup.microsoft.active { "Microsoft…" } else { words.clone() }

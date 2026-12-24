@@ -47,7 +47,7 @@ pub fn triage_fill(s: Shell, k: Look, i: u64, r: Row) -> ui.Color {
 /// at the row's top or, pinned to the end, at its foot. On two lines the fill stands 2 pt in
 /// from the top and the foot, so a mark is 2 + R_ROW (8) tall: the corners, and this row's half
 /// of the 4 pt between two fills.
-pub fn triage_band_join(mut v: ui.slab.View<Act>, s: Shell, k: Look, i: u64, h: f32) {
+pub fn triage_band_join(mut v: ui.View<Act>, s: Shell, k: Look, i: u64, h: f32) {
     if !tv_picked_at(s, i) { return }
     let above = false
     if i > 0 { above = tv_picked_at(s, i - 1) }
@@ -78,7 +78,7 @@ pub fn triage_band_join(mut v: ui.slab.View<Act>, s: Shell, k: Look, i: u64, h: 
 /// dot, so the key's top is over + (PANE_ROW_LH - size) / 2 under the fill's (1 pt in a 54 pt
 /// row). The group lies over the row's press and takes none of it: only the key's own square
 /// does, and the rest of the row still opens the conversation.
-pub fn triage_check(mut v: ui.slab.View<Act>, s: Shell, k: Look, i: u64, r: Row, h: f32) {
+pub fn triage_check(mut v: ui.View<Act>, s: Shell, k: Look, i: u64, r: Row, h: f32) {
     if !s.picked(r.key) { return }
     let size = std.num.min<f32>(TV_KEY, h - 4.0)
     let left = ui.nonneg_f32(TV_DOT - size / 2.0)
@@ -87,8 +87,8 @@ pub fn triage_check(mut v: ui.slab.View<Act>, s: Shell, k: Look, i: u64, r: Row,
         let over = ui.nonneg_f32((h - 2.0 * TV_SPLIT_AIR - 2.0 * PANE_ROW_LH - TV_SPLIT_GAP) / 2.0)
         top = over + (PANE_ROW_LH - size) / 2.0
     }
-    let spot = v.row("check", .Fill, .Fill, 0.0)
-    v.pad(insets(left, ui.nonneg_f32(top), 0.0, 0.0))
+    let spot = v.open_row("check", ui.Box { w: .Fill, h: .Fill, gap: 0.0 })
+    paper.v_pad(mut v, insets(left, ui.nonneg_f32(top), 0.0, 0.0))
     let _ = pane_key_sized(mut v, s, k, "mark", "checkmark", TV_CHECK_PT, size, "Deselect", Act.PickRow { row: i })
     v.end(move spot)
 }
@@ -96,10 +96,10 @@ pub fn triage_check(mut v: ui.slab.View<Act>, s: Shell, k: Look, i: u64, r: Row,
 /// The floating bar acts on the selection. Star and read state change only when all
 /// selected conversations already share the same mark.
 /// A short bar always leaves room to clear a selection; a wider one exposes every action.
-pub fn triage_dock_keys(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics) {
+pub fn triage_dock_keys(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics) {
     // Only what is true of the place is offered: no Done in Trash or Spam, no Delete in Trash.
     let role = scope_role(s)
-    let picks = v.aligned("picks", .Hug, .Fill, 2.0, .Center)
+    let picks = v.open_row("picks", ui.Box { w: .Hug, h: .Fill, gap: 2.0, align: .Center })
     if role != "trash" && role != "junk" {
         let _ = pane_key(mut v, s, k, "done", "checkmark", TV_BAND_PT, "Mark done", Act.Done)
     }

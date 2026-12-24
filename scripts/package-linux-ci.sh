@@ -309,6 +309,9 @@ u64_le() {
 offset="$(stat -c %s "$STAGE/inbox-appimage")"
 appimage="$OUT_DIR/Crypt-linux-${ARCH}.AppImage"
 { cat "$STAGE/inbox-appimage" "$STAGE/payload.sqfs"; u64_le "$offset"; printf 'INBOXAI1'; } > "$appimage"
+# Stamp AppImage Type 2 magic (AI\x02) in unused ELF e_ident padding bytes 8..10 so launchers recognize it.
+printf 'AI\002' | dd of="$appimage" bs=1 seek=8 count=3 conv=notrunc status=none
+[[ "$(od -An -tx1 -j8 -N3 "$appimage" | tr -d ' \n')" == "414902" ]] || { echo "Missing AppImage AI\\x02 magic" >&2; exit 1; }
 chmod 0755 "$appimage"
 
 # Verify AppImage extraction & --version without LD_LIBRARY_PATH

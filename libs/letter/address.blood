@@ -3,7 +3,7 @@
 namespace letter
 
 /// A parsed `local@domain` mailbox and any trailing comment text found after it.
-@derive(Eq, Clone)
+@derive(Eq)
 struct AddrParsed {
     mailbox: str
     comment: str

@@ -338,7 +338,7 @@ pub fn in_category(address: str, from_me: bool) -> (str, str) {
 /// The oldest subject wins even when history comes in backwards. A reply by the account
 /// owner keeps the entire conversation in People, whichever message arrived first.
 priv fn in_thread(mut db: sqlite.Db, mail: in_Mail, address: str, from_me: bool) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
-    if !thread_exists(mut db, mail.account, mail.thread)? {
+    if !thread_row_exists(mut db, mail.account, mail.thread)? {
         let (category, basis) = in_category(address, from_me)
         exec(mut db, "INSERT INTO threads (account, id, subject, category, basis) VALUES (?1, ?2, ?3, ?4, ?5)",
             [.Text(mail.account.clone()), .Text(mail.thread.clone()), .Text(mail.subject.trim()), .Text(category), .Text(basis)])?
@@ -492,7 +492,7 @@ pub fn in_append(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: 
 pub fn in_new_mail(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     let after: i64 = want_int(args, "after")?
     let limit: u64 = std.num.max<i64>(1, std.num.min<i64>(want_int(args, "limit")?, 500)).to_u64()
-    let last: i64 = get_int(mut db, "SELECT max(seq) FROM arrivals", [])?
+    let last: i64 = get_int(mut db, "SELECT coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'arrivals'), 0)", [])?
     let st = db.prepare("SELECT a.seq, m.account, m.thread, m.id, m.sender, m.address,
         m.subject, m.preview, a.arrived_ms, m.date, t.category, w.thread IS NOT NULL
         FROM arrivals a JOIN messages m ON m.rid = a.rid
@@ -659,7 +659,8 @@ pub fn in_remove(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: 
     exec(mut db, "DELETE FROM op_label_members WHERE EXISTS (SELECT 1 FROM op_labels l WHERE l.op = op_label_members.op AND l.mailbox = op_label_members.mailbox AND l.account = ?1)", [.Text(account.clone())])?
     exec(mut db, "DELETE FROM op_labels WHERE account = ?1", [.Text(account.clone())])?
     exec(mut db, "DELETE FROM ops WHERE NOT EXISTS (SELECT 1 FROM op_items i WHERE i.op = ops.id) AND NOT EXISTS (SELECT 1 FROM op_labels l WHERE l.op = ops.id)", [])?
-    exec(mut db, "DELETE FROM temp.mail_recent WHERE account=?1", [.Text(account.clone())])?
+    exec(mut db, "DELETE FROM org_pin_items WHERE account = ?1", [.Text(account.clone())])?
+    exec(mut db, "DELETE FROM org_pin_ops WHERE NOT EXISTS (SELECT 1 FROM org_pin_items i WHERE i.op = org_pin_ops.id)", [])?
     exec(mut db, "DELETE FROM accounts WHERE id = ?1", [.Text(account.clone())])?
     let _ = bump(mut db)?
     out.text("Removed")

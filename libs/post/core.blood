@@ -222,10 +222,24 @@ pub fn account_address(mut db: sqlite.Db, account: str) -> str needs { sqlite.Sq
     find_text(mut db, "SELECT address FROM accounts WHERE id = ?1", [.Text(account.clone())])? ?? ""
 }
 
-/// Whether the account has this conversation.
-pub fn thread_exists(mut db: sqlite.Db, account: str, thread: str) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+/// True when a `threads` row exists even while transiently holding zero messages (during a move or migration).
+pub fn thread_row_exists(mut db: sqlite.Db, account: str, thread: str) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
     has_row(mut db, "SELECT 1 FROM threads WHERE account = ?1 AND id = ?2", [.Text(account.clone()), .Text(thread.clone())])?
 }
+
+/// Whether the account has this live conversation (at least one message).
+pub fn thread_exists(mut db: sqlite.Db, account: str, thread: str) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    has_row(mut db, "SELECT 1 FROM threads WHERE account = ?1 AND id = ?2 AND messages > 0", [.Text(account.clone()), .Text(thread.clone())])?
+}
+
+/// SQL predicate (correlated on `threads`) matching zero-message rows still holding user metadata.
+pub const THREAD_HAS_META_SQL: str = "(EXISTS (SELECT 1 FROM org_pins p WHERE p.account = threads.account AND p.thread = threads.id)
+    OR EXISTS (SELECT 1 FROM org_snoozes z WHERE z.account = threads.account AND z.thread = threads.id)
+    OR EXISTS (SELECT 1 FROM org_followups f WHERE f.account = threads.account AND f.thread = threads.id)
+    OR EXISTS (SELECT 1 FROM org_muted m WHERE m.account = threads.account AND m.thread = threads.id)
+    OR EXISTS (SELECT 1 FROM thread_viewed v WHERE v.account = threads.account AND v.thread = threads.id)
+    OR EXISTS (SELECT 1 FROM mail_tasks t WHERE t.account = threads.account AND t.thread = threads.id)
+    OR EXISTS (SELECT 1 FROM watched w WHERE w.account = threads.account AND w.thread = threads.id))"
 
 /// The `rid` of the account's message `id`; None when there is none.
 pub fn message_rid(mut db: sqlite.Db, account: str, id: str) -> Option<i64> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
@@ -398,7 +412,17 @@ pub fn refresh_thread(mut db: sqlite.Db, account: str, thread: str) needs { sqli
         [.Text(account.clone()), .Text(thread.clone())])?
     exec(mut db, "UPDATE threads SET messages = (SELECT count(*) FROM messages WHERE account = ?1 AND thread = ?2), date = coalesce((SELECT max(date) FROM messages WHERE account = ?1 AND thread = ?2), 0) WHERE account = ?1 AND id = ?2",
         [.Text(account.clone()), .Text(thread.clone())])?
-    exec(mut db, "DELETE FROM threads WHERE account = ?1 AND id = ?2 AND messages = 0", [.Text(account.clone()), .Text(thread.clone())])?
+    if thread_exists(mut db, account, thread)? {
+        exec(mut db, "DELETE FROM thread_empty WHERE account = ?1 AND thread = ?2", [.Text(account.clone()), .Text(thread.clone())])?
+        return
+    }
+    // Delete empty threads without user metadata immediately; retain ones holding pins, snoozes,
+    // follow-ups, mutes, viewed state, tasks, or watches so an IMAP move or reset cannot wipe them.
+    exec(mut db, "DELETE FROM threads WHERE account = ?1 AND id = ?2 AND messages = 0 AND NOT ${THREAD_HAS_META_SQL}",
+        [.Text(account.clone()), .Text(thread.clone())])?
+    exec(mut db, "INSERT OR IGNORE INTO thread_empty (account, thread, emptied_ms)
+        SELECT account, id, 0 FROM threads WHERE account = ?1 AND id = ?2 AND messages = 0",
+        [.Text(account.clone()), .Text(thread.clone())])?
 }
 /// One person on a From, To or Cc line. `address` is lowercase, "" when the entry gave none.
 pub struct Person {

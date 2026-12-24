@@ -4,6 +4,8 @@ namespace crypt
 /// service does. No RPC command can supply a login or choose a mail server.
 pub struct Transfer {
     change_limit: u64 = 0
+    /// When non-zero, background flush skips queued intents created after this timestamp (Undo grace).
+    intent_cutoff_ms: u64 = 0
     pick: Option<post.DeliveryPick> = .None
     pages: u64 = 0
     complete: bool = false
@@ -20,7 +22,7 @@ pub struct Transfer {
 }
 
 fn register_login(mut db: sqlite.Db, login: SignIn, pull: bool)
-    needs { sqlite.SqliteSys, std.sys.Time } fails { sqlite.SqliteError, post.Fault } {
+    needs { sqlite.SqliteSys, std.sys.Clock } fails { sqlite.SqliteError, post.Fault } {
     let id = login.account.clone()
     let imap = login.kind == "imap"
     let remote = post.Remote {
@@ -52,7 +54,7 @@ fn register_login(mut db: sqlite.Db, login: SignIn, pull: bool)
 
 /// A worker vanished in the middle of these operations. Their fate cannot be
 /// inferred from the absence of a reply. Recovery must precede any new claim.
-fn recover_work(mut db: sqlite.Db) needs { sqlite.SqliteSys, std.sys.Time } fails { sqlite.SqliteError } {
+fn recover_work(mut db: sqlite.Db) needs { sqlite.SqliteSys, std.sys.Clock } fails { sqlite.SqliteError } {
     try {
         let now = wall_ms()
         let _ = post.recover_search(mut db, now, false)?
@@ -98,7 +100,7 @@ fn google_senders(mut db: sqlite.Db, mut link: provider.GmailLink, login: SignIn
 }
 
 priv fn transfer_account(path: str, login: SignIn, pull: bool) -> Transfer
-    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
     let db = sqlite.Db.open(path, .ReadWrite { create: pull })?
     defer { sqlite.Db.close(move db) ?? () }
@@ -108,7 +110,7 @@ priv fn transfer_account(path: str, login: SignIn, pull: bool) -> Transfer
 }
 
 fn prepare_pull(mut db: sqlite.Db, login: SignIn)
-    needs { sqlite.SqliteSys, std.sys.Time } fails { sqlite.SqliteError, post.Fault } {
+    needs { sqlite.SqliteSys, std.sys.Clock } fails { sqlite.SqliteError, post.Fault } {
     register_login(mut db, login, true)?
     // Revoke capabilities before incoming rules can use them. New permissions
     // become available only once the pull itself has succeeded.
@@ -119,7 +121,7 @@ fn prepare_pull(mut db: sqlite.Db, login: SignIn)
 }
 
 fn transfer_mail(mut db: sqlite.Db, login: SignIn, pull: bool) -> Transfer
-    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
     // A pull can span multiple page transactions. Report its outcome once,
     // using a stable local reason rather than a server response.
@@ -144,7 +146,7 @@ fn transfer_mail(mut db: sqlite.Db, login: SignIn, pull: bool) -> Transfer
 }
 
 priv fn exchange_mail(mut db: sqlite.Db, login: SignIn, pull: bool, pick: Option<post.DeliveryPick>) -> Transfer
-    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
     let result = Transfer { pick: pick.clone() }
     if !pull {
@@ -192,13 +194,13 @@ priv fn exchange_mail(mut db: sqlite.Db, login: SignIn, pull: bool, pick: Option
 /// Only an explicit action in the local online window reaches this path.
 /// The account login and all provider I/O stay on the worker.
 fn send_picked(mut db: sqlite.Db, sessions: Vec<SignIn>, pick: post.DeliveryPick) -> str
-    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time } {
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock } {
     for session in sessions {
         if session.account != pick.account || !session.send { continue }
         let login = session.clone()
         login.write = false
         try {
-            if post.path_state(mut db)?.path == "Offline" { fail post.offline() }
+            if post.path_state(db).offline() { fail post.offline() }
             let _ = exchange_mail(mut db, login, false, .Some(pick.clone()))?
         } catch {
             post.Fault { kind, provider, reason, seconds } => return post.err_text(post.Fault {
@@ -216,7 +218,7 @@ fn send_picked(mut db: sqlite.Db, sessions: Vec<SignIn>, pick: post.DeliveryPick
 /// Only status and counts reach the terminal. Even an untrusted server's
 /// refusal text can contain account data or echo part of the sign-in.
 pub fn provider_run(path: str, pull: bool, retry: bool) -> u8
-    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time, std.sys.Stdio } {
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Stdio } {
     let .Some(login) = read_sign_in() else {
         std.sys.Stdio.eprintln("Invalid provider settings.")
         return 2

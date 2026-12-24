@@ -4,14 +4,14 @@
 namespace post
 
 /// The METHOD of one VCALENDAR component.
-@derive(Eq, Clone)
+@derive(Eq)
 priv struct ce_CalMethod {
     method: cal_Method
     other: str = ""
 }
 
 /// One open or collected VEVENT before time placement.
-@derive(Eq, Clone)
+@derive(Eq)
 priv struct ce_Event {
     calendar: u64 = 0
     depth: u64 = 0

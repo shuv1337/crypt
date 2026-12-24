@@ -157,20 +157,20 @@ fn rhdr_rows(s: Shell, msg: Message) -> Vec<RhdrRow> {
     rows
 }
 
-fn rhdr_draw_rows(rows: Vec<RhdrRow>, k: Look, mut v: ui.slab.View<Act>) {
+fn rhdr_draw_rows(rows: Vec<RhdrRow>, k: Look, mut v: ui.View<Act>) {
     for r in rows {
-        let row = v.row(r.key, .Fill, .Hug, 12.0)
-        v.pad(insets(0.0, 5.0, 0.0, 5.0))
-        v.text_box("label", r.label, .Fixed(RHDR_LABEL_W), .Hug, font(PT_META, ui.FACE_MEDIUM))
+        let row = v.open_row(r.key, ui.Box { w: .Fill, h: .Hug, gap: 12.0 })
+        paper.v_pad(mut v, insets(0.0, 5.0, 0.0, 5.0))
+        v.text_box("label", r.label, .Fixed(RHDR_LABEL_W), .Hug, v.style(ui.Style { font: font(PT_META, ui.FACE_MEDIUM) }))
         ink(mut v, k.faint)
-        v.text_box("value", r.value, .Fill, .Hug, font(PT_META, ui.FACE_REGULAR))
+        v.text_box("value", r.value, .Fill, .Hug, v.style(ui.Style { font: font(PT_META, ui.FACE_REGULAR) }))
         ink(mut v, k.text)
         v.end(move row)
     }
 }
 
 /// Read-only message details sheet, declared as a direct child of the root stack.
-pub fn draw_reader_headers(s: Shell, mut v: ui.slab.View<Act>) {
+pub fn draw_reader_headers(s: Shell, mut v: ui.View<Act>) {
     if !s.reader.open || !s.reader.headers_open || s.reader.messages.len() == 0 { return }
     let idx = if s.reader.headers_index < s.reader.messages.len() { s.reader.headers_index } else { s.reader.messages.len() - 1 }
     let msg = s.reader.messages[idx]
@@ -187,29 +187,29 @@ pub fn draw_reader_headers(s: Shell, mut v: ui.slab.View<Act>) {
         est += lines * 18.0 + 10.0
     }
     let tall = est > room
-    let high: ui.slab.Len = if tall { .Fixed(room) } else { .Hug }
+    let high: ui.Sizing = if tall { .Fixed(room) } else { .Hug }
 
     let layer = sheet_layer(mut v, "msg_headers", k)
     let _ = pane_hit(mut v, "close", "Close message details", ui.Color.clear(), ui.Color.clear(), s.hover, 0.0,
         Act.ReaderKey { act: RkAct.CloseHeaders })
-    let pos = v.col("pos", .Fill, .Fill, 0.0)
-    v.pad(insets(side, 32.0, side, 32.0))
+    let pos = v.open_col("pos", ui.Box { w: .Fill, h: .Fill, gap: 0.0 })
+    paper.v_pad(mut v, insets(side, 32.0, side, 32.0))
     v.spacer("over", .Fill, .Fill)
-    let sheet = v.col("sheet", .Fill, high, 0.0)
-    v.style(sheet_style(k))
+    let sheet = v.open_col("sheet", ui.Box { w: .Fill, h: high, gap: 0.0 })
+    paper.v_style(mut v, sheet_style(k))
     v.describe_dialog()
     v.describe(0, "Message details")
 
-    let head = v.aligned("head", .Fill, .Fixed(RHDR_HEAD_H), 8.0, .Center)
-    v.pad(insets(RHDR_SIDE, 0.0, RHDR_SIDE, 0.0))
+    let head = v.open_row("head", ui.Box { w: .Fill, h: .Fixed(RHDR_HEAD_H), gap: 8.0, align: .Center })
+    paper.v_pad(mut v, insets(RHDR_SIDE, 0.0, RHDR_SIDE, 0.0))
     label(mut v, "title", "Message details", font(16.0, ui.FACE_SEMIBOLD), k.text)
     v.spacer("gap", .Fill, .Fixed(1.0))
-    let close = v.stack("escape", .Fixed(42.0), .Fixed(32.0))
+    let close = v.open_stack("escape", ui.Box { w: .Fixed(42.0), h: .Fixed(32.0) })
     let _ = pane_hit(mut v, "button", "Close message details", ui.Color.clear(), k.sheet_lift, s.hover, R_SHEET_ROW,
         Act.ReaderKey { act: RkAct.CloseHeaders })
-    let cap = v.aligned("key", .Fill, .Fill, 0.0, .Center)
+    let cap = v.open_row("key", ui.Box { w: .Fill, h: .Fill, gap: 0.0, align: .Center })
     v.decorative()
-    v.pad(insets(4.0, 0.0, 0.0, 0.0))
+    paper.v_pad(mut v, insets(4.0, 0.0, 0.0, 0.0))
     keycap(mut v, "esc", "Esc", k)
     v.end(move cap)
     v.end(move close)
@@ -217,13 +217,13 @@ pub fn draw_reader_headers(s: Shell, mut v: ui.slab.View<Act>) {
     rule(mut v, "sep", k.hair)
 
     if tall {
-        let body = v.scroll("body", .Fill, .Fill, 0.0)
-        v.pad(insets(RHDR_SIDE, 12.0, RHDR_SIDE, 16.0))
+        let body = v.open_scroll("body", ui.Box { w: .Fill, h: .Fill, gap: 0.0 })
+        paper.v_pad(mut v, insets(RHDR_SIDE, 12.0, RHDR_SIDE, 16.0))
         rhdr_draw_rows(rows, k, mut v)
         v.end(move body)
     } else {
-        let body = v.col("body", .Fill, .Hug, 0.0)
-        v.pad(insets(RHDR_SIDE, 12.0, RHDR_SIDE, 16.0))
+        let body = v.open_col("body", ui.Box { w: .Fill, h: .Hug, gap: 0.0 })
+        paper.v_pad(mut v, insets(RHDR_SIDE, 12.0, RHDR_SIDE, 16.0))
         rhdr_draw_rows(rows, k, mut v)
         v.end(move body)
     }

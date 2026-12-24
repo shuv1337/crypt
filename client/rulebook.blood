@@ -26,7 +26,6 @@ pub const RULE_SHOWN: u64 = 5
 pub const RULE_SCAN: u64 = 2000
 
 /// One condition (`when`) or action (`then`) of a rule, as the service keeps it.
-@derive(Clone)
 pub struct RuleTerm {
     /// A condition's `is` or an action's `do`: "header", "from", "kind", "label", "done"…
     tag: str = ""
@@ -42,7 +41,6 @@ pub struct RuleTerm {
 }
 
 /// A rule as the service keeps it (`rules::Rule`).
-@derive(Clone)
 pub struct RuleItem {
     id: str = ""
     name: str = ""
@@ -61,7 +59,6 @@ pub struct RuleItem {
 }
 
 /// One time a rule acted (`rules::RuleRun`).
-@derive(Clone)
 pub struct RuleRun {
     seq: i64 = 0
     /// The rule's id.
@@ -86,7 +83,6 @@ pub struct RuleShelf {
 
 /// What a dry run found (`rules::RuleMatches`): the newest matches, how many match in all and
 /// how many conversations were looked at.
-@derive(Clone)
 pub struct RuleMatches {
     keys: Vec<Key> = []
     total: u64 = 0
@@ -102,7 +98,6 @@ pub enum RulePage { List, Detail, Delete, Runs, About, Sender, Subject, Account,
 
 /// A new rule while it is made, a step at a time. Every step can be gone back to from the
 /// review; nothing is kept until the review's own row says so.
-@derive(Clone)
 pub struct RuleDraft {
     /// The id it will be kept under, made when the draft began.
     id: str = ""
@@ -128,7 +123,6 @@ pub struct RuleDraft {
 
 /// What the reader made of a sentence (`rules::Reading`): the conditions and actions it
 /// understood, in the sentence's order, and the phrases it did not understand, as typed.
-@derive(Clone)
 pub struct RuleRead {
     when: Vec<RuleTerm> = []
     then: Vec<RuleTerm> = []
@@ -164,7 +158,6 @@ pub struct RuleTest {
 }
 
 /// One filter of a Thunderbird file, as its review shows it.
-@derive(Clone)
 pub struct RuleFilter {
     name: str = ""
     /// Ticked to be imported: as the file has it switched on, until the person changes it.
@@ -228,7 +221,6 @@ pub struct Rulebook {
 
 /// A change that waits for the rules to be read again (`RuleAsk.Check`): it goes on only when
 /// the service still has the rule exactly as it was shown.
-@derive(Clone)
 pub enum RuleStep {
     /// Keep a new rule; `rule.on` says whether it is turned on.
     Keep { rule: RuleItem }
@@ -238,7 +230,6 @@ pub enum RuleStep {
 }
 
 /// One request about rules (`ReqKind.Rule`).
-@derive(Clone)
 pub enum RuleAsk {
     /// `Rules`, for the menu's list.
     List
@@ -266,7 +257,6 @@ pub enum RuleAsk {
 }
 
 /// Every step of the rules menu (`Act.Rule`).
-@derive(Clone)
 pub enum RuleGo {
     /// The menu as the rules kept, read again from the service.
     List

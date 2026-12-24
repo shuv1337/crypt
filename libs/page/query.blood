@@ -139,23 +139,21 @@ pub fn Page.frag_near(p: Page, x: f32, y: f32) -> Option<u32> {
 // ---- Inside a stretch ----
 
 /// A page's measure as the toolkit's caret map asks for it.
-priv struct QrySpan<M: Measure> { m: view M, slot: u8, px: f32, letter: f32 }
-
-impl<M: Measure> ui.SpanWidth for QrySpan<M> {
-    fn width(s: Self, text: Vec<u8>, lo: u64, hi: u64) -> f32 {
+priv layer QrySpan(slot: u8, px: f32, letter: f32): ui.SpanWidth needs { Measure } {
+    fn width(text: Vec<u8>, lo: u64, hi: u64) -> f32 {
         let part = text.view_of()[lo..hi]
         let n: u64 = 0
         for i in 0..part.len { if (part[i] & 192) != 128 { n += 1 } }
-        let more = s.letter * n.to_f32()
+        let more = letter * n.to_f32()
         let before = qry_joins(text, lo)
         let after = qry_joins(text, hi)
-        if !before && !after { return Measure.width<M>(s.m, part, s.slot, s.px) + more }
+        if !before && !after { return Measure.width(part, slot, px) + more }
         // An Arabic letter is as wide as its place in the word makes it: a joiner stands for the letters left out.
         let whole = std.bytes.Bytes.with_capacity(part.len + 6)
         if before { whole.push_str("\u{200d}") }
         whole.push_bytes(part)
         if after { whole.push_str("\u{200d}") }
-        Measure.width<M>(s.m, whole.view_of(), s.slot, s.px) + more
+        Measure.width(whole.view_of(), slot, px) + more
     }
 }
 
@@ -206,7 +204,7 @@ priv fn qry_way(text: str, s: QryStops, i: u64, n: u64) -> u8 {
     }
 }
 
-priv fn qry_stops<M: Measure>(p: Page, m: M, f: Frag) -> QryStops {
+priv fn qry_stops(p: Page, f: Frag) -> QryStops needs { Measure } {
     let s = QryStops {}
     let k = p.looks[f.look.to_u64()]
     let a = f.start.to_u64()
@@ -225,10 +223,15 @@ priv fn qry_stops<M: Measure>(p: Page, m: M, f: Frag) -> QryStops {
         bytes.push(i - a)
     }
     s.at.push(f.end)
-    let text = p.text[a..e].to_bytes()
-    let span = QrySpan<M> { m, slot: k.slot, px: k.size, letter: k.letter }
     let n = bytes.len() - 1
-    if n == 0 || ui.bidi_offsets(span, text, bytes, mut s.xs) != n + 1 {
+    if n == 0 {
+        s.xs = std.Vec.filled<f32>(1, 0.0)
+        s.turns.push(QryTurn { from: 0, to: 0, x: 0.0, w: f.w, back: false })
+        return s
+    }
+    let text = std.bytes.of_str(p.text[a..e])
+    provide { ui.SpanWidth = QrySpan(k.slot, k.size, k.letter) } {
+    if ui.bidi_offsets(text, bytes, mut s.xs) != n + 1 {
         // Nothing here has a width: all of it is one step.
         s.xs = std.Vec.filled<f32>(n + 1, 0.0)
         s.xs[n] = f.w
@@ -246,18 +249,19 @@ priv fn qry_stops<M: Measure>(p: Page, m: M, f: Frag) -> QryStops {
         let to = from + 1
         while to < n && qry_back(p.text, s, to, n) == back {
             // Digits among Hebrew run forward like the Latin after them, but do not stand beside it.
-            if to > from + 1 && std.f32.abs(std.f32.abs(s.xs[to] - s.xs[to - 1]) - ui.SpanWidth.width(span, text, bytes[to - 1], bytes[to])) > 1.0 { break }
+            if to > from + 1 && std.f32.abs(std.f32.abs(s.xs[to] - s.xs[to - 1]) - ui.SpanWidth.width(text, bytes[to - 1], bytes[to])) > 1.0 { break }
             to += 1
         }
-        let w = ui.SpanWidth.width(span, text, bytes[from], bytes[to])
+        let w = ui.SpanWidth.width(text, bytes[from], bytes[to])
         let x = if to > from + 1 {
-            let first = ui.SpanWidth.width(span, text, bytes[from], bytes[from + 1])
+            let first = ui.SpanWidth.width(text, bytes[from], bytes[from + 1])
             if back { s.xs[from + 1] + first - w } else { s.xs[from + 1] - first }
         } else if std.f32.abs(std.f32.abs(s.xs[to] - s.xs[from]) - w) < 1.0 { lesser(s.xs[from], s.xs[to]) }
             // One character against the way of the text round it starts where that text ends.
             else if back { s.xs[from] } else { s.xs[from] - w }
         s.turns.push(QryTurn { from, to, x, w, back })
         from = to
+    }
     }
     s
 }
@@ -280,10 +284,10 @@ priv fn qry_edge(s: QryStops, k: QryTurn, i: u64) -> f32 {
 }
 
 /// The byte a point selects from or to: the nearest gap between two characters of the stretch it means.
-pub fn Page.byte_at<M: Measure>(p: Page, m: M, x: f32, y: f32) -> u32 {
+pub fn Page.byte_at(p: Page, x: f32, y: f32) -> u32 needs { Measure } {
     let .Some(i) = p.frag_near(x, y) else { return 0 }
     let f = p.frags[i.to_u64()]
-    let s = qry_stops(p, m, f)
+    let s = qry_stops(p, f)
     let off = x - f.x
     let best = f.start
     let least = MAX_PX * 4.0
@@ -307,12 +311,12 @@ pub fn Page.byte_at<M: Measure>(p: Page, m: M, x: f32, y: f32) -> u32 {
 
 /// Where a caret in front of byte `at` stands: no width, as tall as its line's text. Between two stretches it stands at
 /// the end of the first when `at` is still in it, else at the start of the next.
-pub fn Page.caret<M: Measure>(p: Page, m: M, at: u32) -> Option<Rect> {
+pub fn Page.caret(p: Page, at: u32) -> Option<Rect> needs { Measure } {
     if p.frags.len() == 0 { return .None }
     let i = p.frag_from(at)
     if i == p.frags.len() || (p.frags[i].start > at && i > 0 && p.frags[i - 1].end == at) { i -= 1 }
     let f = p.frags[i]
-    let s = qry_stops(p, m, f)
+    let s = qry_stops(p, f)
     let x: f32 = 0.0
     for k in s.turns {
         if s.at[k.from] > at && k.from > 0 { break }
@@ -336,7 +340,7 @@ pub fn Page.frag_from(p: Page, at: u32) -> u64 {
 
 /// The rectangles the bytes `from..to` cover, line by line in reading order: a selection's wash, a find's marks. What
 /// touches on one line is one rectangle; text of both directions may need several.
-pub fn Page.rects<M: Measure>(p: Page, m: M, from: u32, to: u32, mut out: Vec<Rect>) {
+pub fn Page.rects(p: Page, from: u32, to: u32, mut out: Vec<Rect>) needs { Measure } {
     let line = NONE
     let i = p.frag_from(from)
     while i < p.frags.len() && p.frags[i].start < to {
@@ -347,7 +351,7 @@ pub fn Page.rects<M: Measure>(p: Page, m: M, from: u32, to: u32, mut out: Vec<Re
             line = f.line
             continue
         }
-        let s = qry_stops(p, m, f)
+        let s = qry_stops(p, f)
         for k in s.turns {
             // Its characters that are at least partly in the range.
             let a = k.from

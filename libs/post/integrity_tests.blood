@@ -1,0 +1,211 @@
+namespace post
+
+const POST_TEST_NOW: u64 = 1_800_000_000_000
+
+priv fn post_test_db() -> sqlite.Db needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let db = sqlite.Db.open_memory()?
+    errdefer { sqlite.Db.close(move db) ?? () }
+    init(mut db)?
+    db
+}
+
+priv fn post_test_mail(account: str, id: str, thread: str, subject: str) -> in_Mail {
+    in_Mail {
+        account: account.clone(), id: id.clone(), thread: thread.clone(), sender: "Sender", address: "sender@example.invalid",
+        recipients: "you@example.invalid", cc: "", subject: subject.clone(), date: POST_TEST_NOW.to_i64(),
+        text: "Hello ${subject}", html: "", unread: true, starred: false,
+        mailbox: "inbox", files: [],
+    }
+}
+
+priv fn post_test_add_account(mut db: sqlite.Db, id: str, addr: str) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let _ = ensure_account(mut db, id, id, "local", "", addr, POST_TEST_NOW)?
+}
+
+test "schema init is idempotent, upgrades v1, and refuses foreign or newer databases" {
+    provide { sqlite.SqliteSys } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        init(mut db)?
+        require_current(mut db)?
+        let sv = get_int(mut db, "PRAGMA schema_version", [])?
+        let rev = revision(mut db)?
+        init(mut db)?
+        assert get_int(mut db, "PRAGMA user_version", [])? == SCHEMA_VERSION
+        assert get_int(mut db, "PRAGMA schema_version", [])? == sv
+        assert revision(mut db)? == rev
+
+        // v1 store passes require_store, fails require_current (and attach_local), upgrades via init.
+        let old = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move old) ?? () }
+        create_v1(mut old)?
+        require_store(mut old)?
+        let refused_cur = try { require_current(mut old)?; false } catch { sqlite.SqliteError { .. } => true }
+        assert refused_cur
+        let refused_attach = try { let _ = attach_local(mut old, "d1", .None, "a.txt", "text/plain", [], POST_TEST_NOW)?; false } catch {
+            sqlite.SqliteError { .. } => true
+            Fault { .. } => false
+        }
+        assert refused_attach
+        let refused_import = try { let _ = import_account_original(mut old, "A", "a@example.invalid", post_test_mail("a", "m1", "t1", "S"), [], "", [], POST_TEST_NOW)?; false } catch {
+            sqlite.SqliteError { .. } => true
+            Fault { .. } => false
+        }
+        assert refused_import
+        init(mut old)?
+        require_current(mut old)?
+
+        // Foreign non-empty database is refused untouched.
+        let foreign = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move foreign) ?? () }
+        foreign.exec("CREATE TABLE other(x INTEGER); INSERT INTO other VALUES (42)")?
+        let refused_foreign = try { init(mut foreign)?; false } catch { sqlite.SqliteError { .. } => true }
+        assert refused_foreign
+        assert get_int(mut foreign, "SELECT x FROM other", [])? == 42
+
+        // Newer schema version is refused untouched.
+        let newer = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move newer) ?? () }
+        init(mut newer)?
+        newer.exec("PRAGMA user_version = ${SCHEMA_VERSION + 1}")?
+        let refused_newer = try { init(mut newer)?; false } catch { sqlite.SqliteError { .. } => true }
+        assert refused_newer
+    }
+}
+
+test "recover_search catches interior FTS5 gaps and rebuilds from messages when corrupt" {
+    provide { sqlite.SqliteSys } {
+        let db = post_test_db()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post_test_add_account(mut db, "a", "a@example.invalid")?
+        assert in_store(mut db, post_test_mail("a", "m1", "t1", "Alpha"), POST_TEST_NOW, true)?
+        assert in_store(mut db, post_test_mail("a", "m2", "t2", "Bravo"), POST_TEST_NOW, true)?
+        assert in_store(mut db, post_test_mail("a", "m3", "t3", "Charlie"), POST_TEST_NOW, true)?
+        assert !recover_search(mut db, POST_TEST_NOW, false)?
+
+        // Delete the middle FTS row so min and max rowids still match.
+        let .Some(mid) = message_rid(mut db, "a", "m2")? else { assert false; return }
+        exec(mut db, "DELETE FROM search WHERE rowid = ?1", [.Int(mid)])?
+        assert get_int(mut db, "SELECT count(*) FROM search", [])? == 2
+        assert recover_search(mut db, POST_TEST_NOW + 1, false)?
+        assert get_int(mut db, "SELECT count(*) FROM search", [])? == 3
+        assert has_row(mut db, "SELECT 1 FROM search WHERE search MATCH 'Bravo'", [])?
+
+        // Explicit corrupt recovery drops/recreates and repopulates from messages even when counts match.
+        exec(mut db, "UPDATE search SET subject = 'Tampered' WHERE rowid = ?1", [.Int(mid)])?
+        assert recover_search(mut db, POST_TEST_NOW + 2, true)?
+        assert has_row(mut db, "SELECT 1 FROM search WHERE search MATCH 'Bravo'", [])?
+        assert !has_row(mut db, "SELECT 1 FROM search WHERE search MATCH 'Tampered'", [])?
+    }
+}
+
+test "UndoLabel does not re-attach a deleted label to a reused message rid" {
+    provide { sqlite.SqliteSys } {
+        let db = post_test_db()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post_test_add_account(mut db, "a", "a@example.invalid")?
+        post_test_add_account(mut db, "b", "b@example.invalid")?
+        assert in_store(mut db, post_test_mail("a", "m1", "t1", "Keep"), POST_TEST_NOW, true)?
+        assert in_store(mut db, post_test_mail("a", "m2", "t2", "Gone"), POST_TEST_NOW, true)?
+        let .Some(r2) = message_rid(mut db, "a", "m2")? else { assert false; return }
+
+        // Create a custom label, assign m2, then delete the label via post.run.
+        let created = run(mut db, "{\"CreateLabel\":{\"account\":\"a\",\"name\":\"Vip\"}}", POST_TEST_NOW)?
+        let label_id = as_text(field(field(field(std.json.decode_value_bytes(created, 32)?, "ok"), "Label"), "label"))?
+        assert label_id.len() > 0
+        exec(mut db, "INSERT INTO placements(rid, mailbox) VALUES (?1, ?2)", [.Int(r2), .Text(label_id.clone())])?
+        let deleted = run(mut db, "{\"DeleteLabel\":{\"account\":\"a\",\"label\":${std.json.encode(label_id)}}}", POST_TEST_NOW + 1)?
+        let del_op = as_int(field(field(field(std.json.decode_value_bytes(deleted, 32)?, "ok"), "Label"), "undo"))?
+        assert del_op > 0
+
+        // Forget m2 (the max rid), then insert a brand-new message in account b which SQLite gives the same rid.
+        forget_message(mut db, r2, POST_TEST_NOW + 2)?
+        assert get_int(mut db, "SELECT count(*) FROM op_label_members WHERE rid = ?1", [.Int(r2)])? == 0
+        assert in_store(mut db, post_test_mail("b", "mb1", "tb1", "OtherAccount"), POST_TEST_NOW + 3, true)?
+        let .Some(rb) = message_rid(mut db, "b", "mb1")? else { assert false; return }
+        assert rb == r2
+
+        // Even if a legacy stale op_label_members row survived, account matching also blocks cross-account tagging.
+        exec(mut db, "INSERT OR IGNORE INTO op_label_members(op, mailbox, rid) VALUES (?1, ?2, ?3)",
+            [.Int(del_op), .Text(label_id.clone()), .Int(rb)])?
+        let undone = run(mut db, "{\"UndoLabel\":${del_op}}", POST_TEST_NOW + 4)?
+        assert undone.starts_with("{\"ok\":")
+        let restored_id = as_text(field(field(field(std.json.decode_value_bytes(undone, 32)?, "ok"), "Label"), "label"))?
+        assert !has_row(mut db, "SELECT 1 FROM placements WHERE rid = ?1 AND mailbox = ?2", [.Int(rb), .Text(restored_id)])?
+    }
+}
+
+test "compare_inbox counts only shown inbox messages, excluding trashed copies" {
+    provide { sqlite.SqliteSys } {
+        let db = post_test_db()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post_test_add_account(mut db, "a", "a@example.invalid")?
+        exec(mut db, "INSERT INTO remotes(account, provider, enabled, registered_ms, updated_ms) VALUES ('a', 'imap', 1, 0, 0)", [])?
+        assert in_store(mut db, post_test_mail("a", "m1", "t1", "Visible"), POST_TEST_NOW, true)?
+        assert in_store(mut db, post_test_mail("a", "m2", "t2", "Trashed"), POST_TEST_NOW, true)?
+        let .Some(r2) = message_rid(mut db, "a", "m2")? else { assert false; return }
+        exec(mut db, "INSERT INTO placements(rid, mailbox) VALUES (?1, 'a:trash')", [.Int(r2)])?
+
+        // Only m1 is visible in inbox (shown excludes rows also placed in trash).
+        let res = compare_inbox(mut db, "a", false, 1, 1, POST_TEST_NOW)?
+        assert res.contains("\"in_step\":true")
+        let mismatch = compare_inbox(mut db, "a", false, 2, 2, POST_TEST_NOW)?
+        assert mismatch.contains("\"in_step\":false")
+    }
+}
+
+test "sign_in_refused resets attempts on kind switch, escalates to SignIn, and sign_in_again steps back" {
+    provide { sqlite.SqliteSys } {
+        let db = post_test_db()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post_test_add_account(mut db, "a", "a@example.invalid")?
+        sync_outcome(mut db, "a", "Other", POST_TEST_NOW)?
+        sync_outcome(mut db, "a", "Other", POST_TEST_NOW + 1)?
+        assert get_int(mut db, "SELECT attempts FROM inbox_trouble WHERE account = 'a'", [])? == 2
+
+        // Switching from Other to ServerRefusing resets attempts to 1 atomically.
+        sign_in_refused(mut db, "a", POST_TEST_NOW + 2)?
+        assert get_int(mut db, "SELECT attempts FROM inbox_trouble WHERE account = 'a'", [])? == 1
+        assert (find_text(mut db, "SELECT kind FROM inbox_trouble WHERE account = 'a'", [])? ?? "") == "ServerRefusing"
+
+        for i in 1..SIGN_IN_TRIES {
+            sign_in_refused(mut db, "a", POST_TEST_NOW + 2 + i)?
+        }
+        assert (find_text(mut db, "SELECT kind FROM inbox_trouble WHERE account = 'a'", [])? ?? "") == "SignIn"
+
+        sign_in_again(mut db, "a")?
+        assert (find_text(mut db, "SELECT kind FROM inbox_trouble WHERE account = 'a'", [])? ?? "") == "ServerRefusing"
+        assert get_int(mut db, "SELECT attempts FROM inbox_trouble WHERE account = 'a'", [])? == (SIGN_IN_TRIES - 1).to_i64()
+    }
+}
+
+test "post.run rejects malformed commands and rolls back on fault" {
+    provide { sqlite.SqliteSys } {
+        let db = post_test_db()?
+        defer { sqlite.Db.close(move db) ?? () }
+        assert run(mut db, "not json", POST_TEST_NOW)?.contains("\"err\":\"Invalid\"")
+        assert run(mut db, "\"NoSuchCommand\"", POST_TEST_NOW)?.contains("\"err\":\"Invalid\"")
+        let rev_before = revision(mut db)?
+        assert run(mut db, "{\"Remove\":\"missing\"}", POST_TEST_NOW)?.contains("\"err\":\"Invalid\"")
+        assert revision(mut db)? == rev_before
+    }
+}
+
+test "q_parse_search matches non-ASCII custom mailbox names case-insensitively (#54)" {
+    provide { sqlite.SqliteSys } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        init(mut db)?
+        let _ = ensure_account(mut db, "a", "A", "local", "", "a@example.invalid", 1_800_000_000_000)?
+        exec(mut db, "INSERT INTO mailboxes(id, account, role, name, ordinal) VALUES
+            ('a:ecrits', 'a', 'custom', 'Écrits', 99),
+            ('a:ecrits26', 'a', 'custom', 'Écrits/2026', 100),
+            ('a:ecrits2', 'a', 'custom', 'Écrits2', 101)", [])?
+        let parsed = q_parse_search(mut db, "in:écrits in:ÉCRITS/", 1_800_000_000_000)?
+        assert parsed.rejected.len() == 0
+        // Deduplicated to 1 group containing parent + child, excluding sibling prefix Écrits2.
+        assert parsed.in_labels.len() == 1 && parsed.in_labels[0].len() == 2
+        assert parsed.in_labels[0].contains("a:ecrits") && parsed.in_labels[0].contains("a:ecrits26")
+        assert q_parse_search(mut db, "in:missing", 1_800_000_000_000)?.rejected.len() == 1
+    }
+}

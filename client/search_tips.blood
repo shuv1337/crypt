@@ -30,7 +30,6 @@ const TIPS_TYPED_W: f32 = 152.0
 /// `lo..hi` are the bytes of `typed` that are the example's own value, selected once the tip
 /// is written; they are both its length for a filter that is whole as it stands. `outside`:
 /// it names a place outside a space's inboxes, so it is no tip while a space is searched.
-@derive(Clone)
 struct SearchTip {
     typed: str = ""
     finds: str = ""
@@ -153,7 +152,7 @@ pub fn search_tips_said(item: PaletteItem) -> str {
 
 /// How wide a row's first words are set (palette.blood `pal_row`): a tip's example keeps a
 /// column of its own. Any other menu's are the message search's to say (find.blood).
-pub fn search_tips_title_w(mode: PaletteMode) -> ui.slab.Len {
+pub fn search_tips_title_w(mode: PaletteMode) -> ui.Sizing {
     if mode == PaletteMode.SearchTips { .Fixed(TIPS_TYPED_W) } else { find_title_w(mode) }
 }
 
@@ -177,7 +176,7 @@ fn stip_from_field(s: Shell) -> bool {
 /// `settle_focus`). Where the caret stands in a field, and what is selected there, is the
 /// window's alone until something is typed: it is written into the field's own model here, so
 /// the field has it again when the list is put away with no tip taken.
-pub fn search_tips_keep(mut s: Shell, w: ui.slab.Window<Act>) {
+pub fn search_tips_keep(mut s: Shell, w: ui.Scene<Act>) {
     if !stip_from_field(s) || w.eph.focus != fid_search() { return }
     if w.eph.selection is .Some(sel) && sel.field == fid_search() {
         s.search.query.select(sel.anchor.to_u64(), sel.head.to_u64())

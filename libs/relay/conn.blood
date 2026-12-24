@@ -2,18 +2,29 @@
 /// idle polling all read through `rc_read`, so a frame is routed the same whenever it comes.
 namespace relay
 
+const WRITE_MS: u64 = 15_000
+
+fn rc_close_code(closed: http.WsClosed) -> u16 {
+    match closed {
+        .Clean(.Status { code, .. }) => code
+        .Clean(.NoStatus) => 1005
+        .Abnormal => 1006
+    }
+}
+
 /// Reads the socket once, for at most `wait_ms` (1 to SLICE_MS), and routes what came. `Some`
 /// is the awaited request's result. A failure ends the session before it is raised; what the
 /// session had kept for `poll` stays readable.
 fn rc_read(mut l: Link, wait_ms: u64) -> Option<str> needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random
-} fails { ws.WsError } {
+} fails { WsError } {
     if l.session.phase is .Ended { fail lost() }
-    l.session.attend(std.sys.Clock.now())
+    let now: u64 = std.sys.Clock.now()
+    l.session.attend(now)
     if l.session.probe() {
         let nothing: Vec<u8> = []
         try {
-            l.client.send_ping(nothing)?
+            l.client.send_ping(nothing, deadline_after(now, WRITE_MS))?
         } catch {
             err => {
                 l.session.end()
@@ -21,51 +32,54 @@ fn rc_read(mut l: Link, wait_ms: u64) -> Option<str> needs {
             }
         }
     }
-    // The socket layer answers a ping itself, and a close with a close.
-    let ev: Option<ws.WsEvent> = try {
-        l.client.recv_next(wait_ms)?
+    let read_by: u64 = deadline_after(std.sys.Clock.now(), wait_ms)
+    let ev: Option<http.WsEvent> = try {
+        l.client.next_event(read_by)?
     } catch {
         err => {
+            if err is .Transport(.Timeout {}) {
+                if l.client.phase() is .Closed || l.session.silent() {
+                    l.session.end()
+                    fail lost()
+                }
+                return .None
+            }
             l.session.end()
             fail broken(err)
         }
     }
-    match ev {
+    match move ev {
         .None => {
-            if l.session.silent() {
-                l.session.end()
-                fail lost()
-            }
-            .None
-        }
-        .Some(ws.WsEvent.Ping { .. }) => {
-            l.session.heard()
-            .None
-        }
-        .Some(ws.WsEvent.Pong { .. }) => {
-            l.session.heard()
-            .None
-        }
-        .Some(ws.WsEvent.Close { code, .. }) => {
             l.session.end()
-            fail .Closed { code, reason: "" }
+            fail lost()
         }
-        .Some(ws.WsEvent.Message { msg }) => {
+        .Some(.Opened { .. }) => .None
+        .Some(.Ping(_)) => {
             l.session.heard()
-            if !(msg.kind is .Text) {
-                l.session.end()
-                fail .Protocol { why: "binary" }
-            }
-            l.session.take(msg.payload)?
+            .None
+        }
+        .Some(.Pong(_)) => {
+            l.session.heard()
+            .None
+        }
+        .Some(.Closed(c)) => {
+            l.session.end()
+            fail .Closed { code: rc_close_code(c), reason: "" }
+        }
+        .Some(.Message(.Text(text))) => {
+            l.session.heard()
+            l.session.take(text)?
+        }
+        .Some(.Message(.Binary(_))) => {
+            l.session.end()
+            fail .Protocol { why: "binary" }
         }
     }
 }
 
-/// Reads until the link leaves `phase`, for `ms` at most: a ping or another frame meanwhile
-/// does not extend it.
 fn rc_stage(mut l: Link, phase: Phase, ms: u64) needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random
-} fails { ws.WsError } {
+} fails { WsError } {
     let by: u64 = deadline_after(std.sys.Clock.now(), ms)
     while l.session.phase == phase {
         let wait: u64 = slice_ms(std.sys.Clock.now(), by)
@@ -74,23 +88,19 @@ fn rc_stage(mut l: Link, phase: Phase, ms: u64) needs {
     }
 }
 
-/// The hello, then the engine's ready: only an open link is handed to a caller.
 fn rc_open(mut l: Link) needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random
-} fails { ws.WsError } {
+} fails { WsError } {
     rc_stage(mut l, .Greeting, HELLO_MS)?
     rc_stage(mut l, .Starting, READY_MS)?
     if !(l.session.phase is .Open) { fail lost() }
 }
 
 /// Opens a link to this computer's service at `endpoint` (`ws://127.0.0.1:<port>/api/connect`,
-/// nothing else) with its registration's secret `grant`, and returns once the service has said
-/// hello for protocol 1 to a local client and its engine is ready. A refused endpoint
-/// (`BadUrl`) or grant (`Protocol`) is never dialed. `Handshake` carries the upgrade's status:
-/// 401 and 403 are final for this grant. Any failure leaves no link, and nothing is tried twice.
+/// nothing else) with its registration's secret `grant`.
 pub fn connect(endpoint: str, grant: str) -> Link needs {
-    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Dns
-} fails { ws.WsError } {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns
+} fails { WsError } {
     if endpoint_port(endpoint) is .None { fail .BadUrl { url: "<redacted>" } }
     if !grant_fits(grant) { fail .Protocol { why: "grant" } }
     let entropy: Vec<u8> = try {
@@ -98,16 +108,24 @@ pub fn connect(endpoint: str, grant: str) -> Link needs {
     } catch {
         std.os.Errno { .. } => fail .Io { why: "random" }
     }
-    let cfg = ws.WsConfig {
-        max_frame_bytes: FRAME_LIMIT
-        max_message_bytes: FRAME_LIMIT
+    let cfg = http.WsDialConfig {
+        allow_insecure: true
+        allow_private_ips: true
         connect_timeout_ms: CONNECT_MS
-        extra_headers: "Authorization: Bearer ${grant}"
-        user_agent: "Crypt/Blood"
-        allow_private: true
+        client: http.WsClientConfig {
+            max_frame_bytes: FRAME_LIMIT
+            max_message_bytes: FRAME_LIMIT
+            auto_pong: true
+        }
     }
-    let client: ws.WsClient = try {
-        ws.WsClient.connect(endpoint, cfg, tls.TrustStore.new())?
+    let headers: Vec<(str, str)> = [
+        ("Authorization", "Bearer ${grant}"),
+        ("User-Agent", "Crypt/Blood"),
+    ]
+    let client: http.WsConn = try {
+        provide { http.DnsLookup } {
+            http.WsConn.connect_with_roots(endpoint, headers, .None, cfg, tls.TrustStore.new())?
+        }
     } catch {
         err => fail sealed(err)
     }
@@ -123,17 +141,14 @@ pub fn connect(endpoint: str, grant: str) -> Link needs {
     l
 }
 
-/// Checks one command and writes it, once. `Some` is the result of one that was not written
-/// (INVALID or FULL); `None`: it is on its way and its reply is awaited. Whether the service
-/// did a command whose write failed is not known here, so nothing is ever written again.
 fn rc_write(mut l: Link, command: str, key: Option<str>) -> Option<str> needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random
-} fails { ws.WsError } {
+} fails { WsError } {
     match l.session.ask(command, key)? {
         .Refused { result } => .Some(result.clone())
         .Frame { text } => {
             try {
-                l.client.send_text(text)?
+                l.client.send_text(text, deadline_after(std.sys.Clock.now(), WRITE_MS))?
             } catch {
                 err => {
                     l.session.end()
@@ -145,10 +160,9 @@ fn rc_write(mut l: Link, command: str, key: Option<str>) -> Option<str> needs {
     }
 }
 
-/// One request: written, and its reply waited for.
 fn rc_request(mut l: Link, command: str, key: Option<str>) -> str needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random
-} fails { ws.WsError } {
+} fails { WsError } {
     if rc_write(mut l, command, key)? is .Some(result) { return result }
     let by: u64 = deadline_after(std.sys.Clock.now(), REPLY_MS)
     loop {
@@ -161,56 +175,29 @@ fn rc_request(mut l: Link, command: str, key: Option<str>) -> str needs {
     }
 }
 
-/// Asks the service one command (the JSON of one Rust `Command`) and returns its result as the
-/// service wrote it: `{"ok":<Answer>}` or `{"err":<Fault>}`. Nothing is written for a command
-/// that is not one or that this client never asks (`{"err":"Invalid"}`), nor while MAX_REQUESTS
-/// replies are owed or not yet polled (`{"err":"Full"}`). Frames the service sends meanwhile
-/// wait for `poll`; its stop answers `{"err":"Closed"}`.
-///
-/// Fails `Timeout` when no reply came within REPLY_MS: the link is still good, and the reply,
-/// if it comes, is read through `poll` as its whole `reply` frame (its `id` is `asked`). Any
-/// other failure means the link is over: close it. The command is written once and never again.
 pub fn request(mut l: Link, command: str) -> str needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random
-} fails { ws.WsError } {
+} fails { WsError } {
     rc_request(mut l, command, .None)?
 }
 
-/// `request`, under the caller's own `key` for this one intent (1 to 64 printable ASCII
-/// characters, no quote or backslash; else `{"err":"Invalid"}`). The service does a command it
-/// is asked again under the same key once, so a caller that never heard a write's reply may ask
-/// it again on a new link under that key. The link itself still asks nothing twice.
 pub fn request_keyed(mut l: Link, command: str, key: str) -> str needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random
-} fails { ws.WsError } {
+} fails { WsError } {
     rc_request(mut l, command, .Some(key.clone()))?
 }
 
-/// Asks one command without waiting for its reply: one the service answers in its own time (a
-/// sign-in that waits for a browser, a download), while other commands are asked and its
-/// progress is polled. `Ok` is its id: `poll` gives the reply as
-/// `{"type":"reply","id":<id>,"result":…}`, and its `authorization`, `check`, `transfer` and
-/// `sign_in` frames name the id as `request`. `Err` is the result of a command that was not
-/// written, as `request` answers one. Fails only when the link is over.
 pub fn submit(mut l: Link, command: str) -> Result<u64, str> needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random
-} fails { ws.WsError } {
+} fails { WsError } {
     if rc_write(mut l, command, .None)? is .Some(result) { return .Err(result) }
     l.session.detach()
     .Ok(l.session.serial)
 }
 
-/// The next frame kept or sent for this caller, as its JSON text: a reply nobody waited for
-/// first, then what the service sent by itself (`notice`, `outgoing`, `draft`, progress,
-/// `stopped`), kept during a request or coming within `wait_ms` (the socket is read once even
-/// for 0). After frames were dropped for want of room, one
-/// `{"type":"refresh_required","missed":n}` says so. `None`: nothing came. A link is polled at
-/// least every 20 s: that is what answers the service's pings.
-///
-/// Fails once the link is over and everything kept has been read: close it.
 pub fn poll(mut l: Link, wait_ms: u64) -> Option<str> needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random
-} fails { ws.WsError } {
+} fails { WsError } {
     if l.session.event() is .Some(text) { return .Some(text) }
     let by: u64 = deadline_after(std.sys.Clock.now(), wait_ms)
     loop {
@@ -222,20 +209,11 @@ pub fn poll(mut l: Link, wait_ms: u64) -> Option<str> needs {
     }
 }
 
-/// Ends the link and gives its socket back. Nothing is said to the service: to it, a client
-/// that goes is a socket that closes.
-pub fn close(move l: Link) needs { std.sys.Net } {
+/// Ends the link and gives its socket back without sending a Close frame.
+pub fn close(move l: Link) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let Link { client, .. } = move l
-    ws.WsClient.close(move client)
+    http.WsConn.abort(move client)
 }
 
-/// The service's hello as it arrived (`version`, `account_count`, `server`).
-pub fn hello(l: Link) -> str {
-    l.session.hello.clone()
-}
-
-/// The id of the last command written, 0 before the first: what its progress frames name as
-/// `request`, and a reply read through `poll` as `id`.
-pub fn asked(l: Link) -> u64 {
-    l.session.serial
-}
+pub fn hello(l: Link) -> str { l.session.hello.clone() }
+pub fn asked(l: Link) -> u64 { l.session.serial }

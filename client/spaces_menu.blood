@@ -105,12 +105,12 @@ fn spm_heading_words(s: Shell) -> str {
 }
 
 /// The quiet group heading over the space editor's rows, spoken once and taking one row slot.
-fn spm_heading(s: Shell, k: Look, mut v: ui.slab.View<Act>) {
+fn spm_heading(s: Shell, k: Look, mut v: ui.View<Act>) {
     let text = spm_heading_words(s)
-    let box = v.col("heading", .Fill, .Fixed(HEADING_H - ROW_INSET), 0.0)
-    v.pad(insets(ROW_INSET + PAL_WORDS_X, 16.0, ROW_INSET + 12.0, 0.0))
+    let box = v.open_col("heading", ui.Box { w: .Fill, h: .Fixed(HEADING_H - ROW_INSET), gap: 0.0 })
+    paper.v_pad(mut v, insets(ROW_INSET + PAL_WORDS_X, 16.0, ROW_INSET + 12.0, 0.0))
     v.describe(0, text)
-    let words = v.col("words", .Fill, .Fill, 0.0)
+    let words = v.open_col("words", ui.Box { w: .Fill, h: .Fill, gap: 0.0 })
     v.decorative()
     line(mut v, "title", text, .Fill, 16.0, font(PT_DAY, ui.FACE_SEMIBOLD), k.faint)
     v.end(move words)
@@ -120,15 +120,15 @@ fn spm_heading(s: Shell, k: Look, mut v: ui.slab.View<Act>) {
 /// The rows' block of the sheet in `PaletteMode.Space` (`pal_rows`): the quiet heading line,
 /// then the menu's own column of rows with the window that follows the cursor, or one quiet
 /// line when there are no inboxes to group.
-pub fn spaces_rows(s: Shell, k: Look, room: u64, mut v: ui.slab.View<Act>) {
+pub fn spaces_rows(s: Shell, k: Look, room: u64, mut v: ui.View<Act>) {
     spm_heading(s, k, mut v)
     let fit: u64 = if room > 1 { room - 1 } else { 1 }
     let n = s.palette.items.len()
-    let list = v.col("rows", .Fill, .Hug, 0.0)
-    v.pad(insets(ROW_INSET, ROW_INSET, ROW_INSET, 6.0))
+    let list = v.open_col("rows", ui.Box { w: .Fill, h: .Hug, gap: 0.0 })
+    paper.v_pad(mut v, insets(ROW_INSET, ROW_INSET, ROW_INSET, 6.0))
     if n == 0 {
-        let cell = v.col("none", .Fill, .Fixed(PALETTE_ROW_H), 0.0)
-        v.pad(insets(PAL_WORDS_X, 13.5, PAL_WORDS_X, 0.0))
+        let cell = v.open_col("none", ui.Box { w: .Fill, h: .Fixed(PALETTE_ROW_H), gap: 0.0 })
+        paper.v_pad(mut v, insets(PAL_WORDS_X, 13.5, PAL_WORDS_X, 0.0))
         line(mut v, "why", "No inboxes to group yet.", .Fill, LH_CONTROL, font(PT_CONTROL, ui.FACE_REGULAR), k.muted)
         v.end(move cell)
     } else {
@@ -143,7 +143,7 @@ pub fn spaces_rows(s: Shell, k: Look, room: u64, mut v: ui.slab.View<Act>) {
 
 /// Draws one row of the space editor: an inbox toggle row with its switch state and check mark,
 /// or a command row as `pal_row` draws it.
-fn spm_draw_row(s: Shell, k: Look, item: PaletteItem, index: u64, under: bool, mut v: ui.slab.View<Act>) {
+fn spm_draw_row(s: Shell, k: Look, item: PaletteItem, index: u64, under: bool, mut v: ui.View<Act>) {
     if item.act is .Space { act: .Toggle { account } } {
         spm_row(s, k, item, account, index, under, mut v)
     } else {
@@ -155,17 +155,17 @@ fn spm_draw_row(s: Shell, k: Look, item: PaletteItem, index: u64, under: bool, m
 /// check mark at its end while ticked. The mark keeps the box the reader's marks have in a
 /// line of words (reader.blood `rd_folded`): it stands on the words' baseline and never
 /// moves it, so a row's words stay where they are as it is ticked.
-fn spm_row(s: Shell, k: Look, item: PaletteItem, account: str, index: u64, under: bool, mut v: ui.slab.View<Act>) {
+fn spm_row(s: Shell, k: Look, item: PaletteItem, account: str, index: u64, under: bool, mut v: ui.View<Act>) {
     let ticked = spaces_ticked(s, account)
     let said = if item.detail.len() > 0 { "${item.title}, ${item.detail}" } else { item.title.clone() }
-    let cell = v.col_ix(index, .Fill, .Fixed(PALETTE_ROW_H), 0.0)
-    let box = v.stack("row", .Fill, .Fill)
+    let cell = v.open_col_ix(index, ui.Box { w: .Fill, h: .Fixed(PALETTE_ROW_H), gap: 0.0 })
+    let box = v.open_stack("row", ui.Box { w: .Fill, h: .Fill })
     let _ = hit(mut v, "pick", said, if under { k.sheet_lift } else { ui.Color.clear() }, k.sheet_lift, s.hover,
         R_SHEET_ROW, Act.PalettePick { index })
     v.describe_switch(ticked)
-    let words = v.aligned("words", .Fill, .Fill, 10.0, .Baseline)
+    let words = v.open_row("words", ui.Box { w: .Fill, h: .Fill, gap: 10.0, align: .Baseline })
     v.decorative()
-    v.pad(insets(PAL_WORDS_X, 13.5, 12.0, 0.0))
+    paper.v_pad(mut v, insets(PAL_WORDS_X, 13.5, 12.0, 0.0))
     line(mut v, "title", item.title, .Hug, LH_CONTROL, font(PT_CONTROL, ui.FACE_REGULAR),
         if under || ticked { k.text } else { k.muted })
     line(mut v, "detail", item.detail, .Fill, LH_CONTROL, font(PT_CONTROL, ui.FACE_REGULAR), k.faint)
@@ -179,14 +179,14 @@ fn spm_row(s: Shell, k: Look, item: PaletteItem, account: str, index: u64, under
 
 /// "New space…" as one quiet row under All inboxes and the spaces in the folders sheet
 /// (`pane_folders`), offered while `spaces_offered` holds.
-pub fn spaces_folders_row(mut v: ui.slab.View<Act>, s: Shell, k: Look) {
-    let cell = v.col("new_space", .Fill, .Fixed(32.0), 0.0)
-    let box = v.stack("row", .Fill, .Fill)
+pub fn spaces_folders_row(mut v: ui.View<Act>, s: Shell, k: Look) {
+    let cell = v.open_col("new_space", ui.Box { w: .Fill, h: .Fixed(32.0), gap: 0.0 })
+    let box = v.open_stack("row", ui.Box { w: .Fill, h: .Fill })
     let id = pane_hit(mut v, "open", "New space", ui.Color.clear(), k.sheet_lift, s.hover,
         R_SHEET_ROW, Act.Space { act: SpaceAct.New })
-    let c = v.aligned("c", .Fill, .Fill, 8.0, .Center)
+    let c = v.open_row("c", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center })
     v.decorative()
-    v.pad(insets(12.0, 0.0, 12.0, 0.0))
+    paper.v_pad(mut v, insets(12.0, 0.0, 12.0, 0.0))
     let tone = if id == s.hover { k.text } else { k.muted }
     symbol(mut v, "glyph", "plus", 16.0, 13.0, tone)
     line(mut v, "words", "New space…", .Fill, PANE_WORDS_LH, font(PT_CONTROL, ui.FACE_REGULAR), tone)

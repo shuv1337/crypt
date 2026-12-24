@@ -7,7 +7,7 @@ namespace post
 pub const CONTINUED_GRACE_MS: u64 = 10000
 
 /// One continued provider draft whose server copy is waiting to be removed.
-@derive(Clone, Eq)
+@derive(Eq)
 pub struct DraftCleanup {
     account: str
     entry: str

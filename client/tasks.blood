@@ -2,7 +2,6 @@ namespace crypt
 
 /// A task always travels with the conversation and version the person saw,
 /// including while they change its title or pick a due date.
-@derive(Clone)
 pub struct ToDo {
     key: Key = Key {}
     title: str = ""
@@ -10,7 +9,6 @@ pub struct ToDo {
     revision: i64 = 0
 }
 
-@derive(Clone)
 pub enum PlanEdit {
     Watch { key: Key, on: bool }
     Save { task: ToDo }

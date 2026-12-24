@@ -32,7 +32,7 @@ priv struct cz_Until {
 }
 
 /// How an observance's yearly RRULE picks its day within the month.
-@derive(Eq, Clone)
+@derive(Eq)
 priv enum cz_Day {
     Nth { n: i64, wd: i64 }
     MonthDay { n: i64 }
@@ -41,7 +41,7 @@ priv enum cz_Day {
 }
 
 /// The yearly recurrence rule of one VTIMEZONE observance.
-@derive(Eq, Clone)
+@derive(Eq)
 priv struct cz_TzRule {
     month: Option<i64>
     day: cz_Day
@@ -50,7 +50,7 @@ priv struct cz_TzRule {
 }
 
 /// One parsed STANDARD or DAYLIGHT observance of a VTIMEZONE.
-@derive(Eq, Clone)
+@derive(Eq)
 priv struct cz_Obs {
     daylight: bool
     from: i64
@@ -61,7 +61,7 @@ priv struct cz_Obs {
 }
 
 /// One parsed VTIMEZONE: its identifier, its observances, and its kept wire block for replies.
-@derive(Eq, Clone)
+@derive(Eq)
 priv struct cz_Zone {
     tzid: str
     obs: Vec<cz_Obs>
@@ -96,7 +96,7 @@ priv struct cz_Dur {
 }
 
 /// The parsed VTIMEZONE definitions of one calendar file, and the work its times have taken.
-@derive(Eq, Clone)
+@derive(Eq)
 pub struct cal_Zones {
     list: Vec<cz_Zone> = []
     /// Transitions worked out so far, against `cz_BUDGET`.

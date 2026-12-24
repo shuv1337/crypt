@@ -33,20 +33,20 @@ fn split_hover(s: Shell, m: Metrics) -> bool {
 
 /// Capture the divider before the list's press and release handlers. Only
 /// a completed drag changes preferences; Escape and focus loss cancel.
-fn split_input(mut s: Shell, mut w: ui.slab.Window<Act>, ev: ui.HostEvent) -> bool {
-    if ev.kind == ui.EV_BLUR || ev.kind == ui.EV_RESIZE || ev.kind == ui.EV_KEY {
+fn split_input(mut s: Shell, mut w: ui.Scene<Act>, ev: ui.engine.HostEvent) -> bool {
+    if ev.kind == ui.engine.EV_BLUR || ev.kind == ui.engine.EV_RESIZE || ev.kind == ui.engine.EV_KEY {
         let held = s.divider.active
         s.divider = Divider {}
         if held { w.invalidate() }
-        return held && ev.kind == ui.EV_KEY && ev.a == ui.HOST_KEY_ESCAPE
+        return held && ev.kind == ui.engine.EV_KEY && ev.a == ui.engine.HOST_KEY_ESCAPE
     }
-    if ev.kind != ui.EV_DOWN && ev.kind != ui.EV_MOVE && ev.kind != ui.EV_UP { return false }
+    if ev.kind != ui.engine.EV_DOWN && ev.kind != ui.engine.EV_MOVE && ev.kind != ui.engine.EV_UP { return false }
     if !s.prefs.split && s.prefs.layout != UiKind.Classic && !s.divider.active { return false }
     let m = metrics(s)
     let x = ev.a.to_f32() / 16.0
     let y = ev.b.to_f32() / 16.0
     let hit = split_hit(s, m, x, y)
-    if ev.kind == ui.EV_DOWN {
+    if ev.kind == ui.engine.EV_DOWN {
         let last = s.divider.clicked_ns
         let dy = y - s.divider.click_y
         s.divider = Divider {}
@@ -60,13 +60,13 @@ fn split_input(mut s: Shell, mut w: ui.slab.Window<Act>, ev: ui.HostEvent) -> bo
         return true
     }
     if !s.divider.active {
-        if ev.kind == ui.EV_MOVE && hit != split_hover(s, m) { w.invalidate() }
+        if ev.kind == ui.engine.EV_MOVE && hit != split_hover(s, m) { w.invalidate() }
         return false
     }
     s.pointer_x = x
     s.pointer_y = y
     s.divider.width = s.divider.start + x - s.divider.anchor
-    if ev.kind == ui.EV_UP {
+    if ev.kind == ui.engine.EV_UP {
         let width = split_width(s, m.tray.w)
         if m.split && !s.covered() && !s.folders_open && width != s.divider.start {
             s.prefs.split_width = width.to_u64()

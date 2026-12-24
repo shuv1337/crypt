@@ -3,7 +3,7 @@ namespace crypt
 /// A live comparison, never a repair. IMAP's empty checkpoint asks EXAMINE
 /// for a complete inventory of UIDs and flags only; Gmail counts threads.
 fn check_step(mut db: sqlite.Db, login: SignIn) -> str
-    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
     post.ready_to_compare(mut db, login.account)?
     let total: u64 = 0
@@ -75,7 +75,7 @@ fn check_star(mut db: sqlite.Db, login: SignIn, message: str) -> str
 /// caller cannot supply credentials, choose another host or enable sending.
 /// The TLS driver signs in and quits without starting a mail transaction.
 fn check_smtp(mut db: sqlite.Db, login: SignIn, args: std.json.Value) -> str
-    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
     if login.kind != "imap" || !login.send || !post.transfer_rights(mut db, login.account)?.queue {
         fail post.refusal("Permission", "smtpPasswordNeeded")

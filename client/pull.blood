@@ -53,7 +53,7 @@ fn received(key: str, uid: u32, thread: str, move bytes: Vec<u8>, date: i64, unr
 }
 
 fn pull_items(mut db: sqlite.Db, batch: post.SyncBatch, mut result: Transfer)
-    needs { sqlite.SqliteSys, std.sys.Clock, std.sys.Time } fails { sqlite.SqliteError, post.Fault } {
+    needs { sqlite.SqliteSys, std.sys.Clock } fails { sqlite.SqliteError, post.Fault } {
     let then = std.sys.Clock.now()
     let report = post.sync_apply(mut db, batch, wall_ms())?
     let stop = std.sys.Clock.now()
@@ -70,7 +70,7 @@ fn pull_items(mut db: sqlite.Db, batch: post.SyncBatch, mut result: Transfer)
 /// Commit a bounded working set. Open batches leave the last complete
 /// checkpoint in place: after a disconnect, fetching again is idempotent.
 fn pull_chunk(mut db: sqlite.Db, mut batch: post.SyncBatch, mut result: Transfer, mut size: u64)
-    needs { sqlite.SqliteSys, std.sys.Clock, std.sys.Time } fails { sqlite.SqliteError, post.Fault } {
+    needs { sqlite.SqliteSys, std.sys.Clock } fails { sqlite.SqliteError, post.Fault } {
     if batch.items.len() < 64 && size < 8_388_608 { return }
     pull_items(mut db, batch, mut result)?
     batch.reset = false
@@ -126,7 +126,7 @@ fn imap_resume(progress: post.SyncProgress) -> str {
 }
 
 fn pull_imap(mut db: sqlite.Db, mut link: provider.ImapLink, login: SignIn, mut result: Transfer)
-    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
     let places: Vec<post.Place> = []
     let selected = ""
@@ -137,7 +137,7 @@ fn pull_imap(mut db: sqlite.Db, mut link: provider.ImapLink, login: SignIn, mut 
         let chosen = folder.name == login.folder || (role is .Inbox && login.folder.eq_ignore_ascii_case("INBOX"))
         let key = if role is .Inbox { "INBOX" } else { post.sha256_hex(folder.name) }
         if chosen { selected = key.clone(); name = folder.name.clone() }
-        places.push(post.Place { key, remote: folder.name.clone(), name: folder.name.clone(), role })
+        places.push(post.Place { key, remote: folder.name.clone(), name: folder.name.clone(), role, delimiter: .Some(folder.delimiter.clone()) })
     }
     if selected == "" { fail provider.ProviderError.Gone }
     result.labels = post.sync_places(mut db, login.account, places, false, wall_ms())?
@@ -243,7 +243,7 @@ fn google_item(mut link: provider.GmailLink, token: str, key: str, known: bool, 
 }
 
 fn pull_google(mut db: sqlite.Db, mut link: provider.GmailLink, login: SignIn, profile_history: str, mut result: Transfer)
-    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
     if !login.skip_meta {
         let places: Vec<post.Place> = []

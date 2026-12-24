@@ -27,7 +27,6 @@ priv const DJ_INBOX_MS: i64 = 2_592_000_000
 priv const DJ_DAY_MS: i64 = 86_400_000
 
 /// What the person does with "Go to date…" (`Act.DateJump`).
-@derive(Clone)
 pub enum DateStep {
     /// "Go to date…": the command menu becomes the date's field.
     Menu
@@ -38,7 +37,6 @@ pub enum DateStep {
 }
 
 /// What a date asks of the service (`ReqKind.DateJump`).
-@derive(Clone)
 pub enum DateAsk {
     /// View after `"date:<ms>"`: the page of the list on screen that starts at `span`. `list`
     /// is `MailList.epoch` as it was asked: an answer that finds the person somewhere else is

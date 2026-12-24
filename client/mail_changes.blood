@@ -5,7 +5,6 @@ namespace crypt
 @derive(Copy, Eq)
 pub enum ChangeChoice { Review, Enable, Disable, Apply, SignOut }
 
-@derive(Clone)
 pub struct ChangeRequest {
     account: str = ""
     ticket: u64 = 0
@@ -35,7 +34,7 @@ fn changes_choose(mut s: Shell, ask: ChangeRequest) {
     if ask.choice == ChangeChoice.Review || !s.setup.offered || !s.setup.signed.contains(ask.account) ||
         ask.ticket != s.palette.changes.ticket || ask.account != s.palette.changes.account ||
         ask.login == 0 || ask.login != s.palette.changes.login || (ask.choice == ChangeChoice.SignOut) != s.palette.changes.leaving { return }
-    s.net.queue.push(Req { kind: .MailboxChanges { ask: ask.clone() }, tries: 2 })
+    request_once(mut s, .MailboxChanges { ask: ask.clone() })
 }
 
 fn changes_menu(mut s: Shell) {
@@ -113,7 +112,7 @@ fn changes_answer(mut s: Shell, ask: ChangeRequest, data: std.json.Value) {
 /// All checks and claims take place on the single SQLite owner. Review is
 /// entirely local. An intervening sync, action or Undo retires the choice.
 fn local_changes(mut db: sqlite.Db, mut logins: Vec<SignIn>, ask: ChangeRequest) -> str
-    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time } {
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock } {
     for i in 0..logins.len() {
         if logins[i].account != ask.account || logins[i].window_ticket == 0 { continue }
         let login = logins[i].clone()
@@ -149,7 +148,7 @@ fn local_changes(mut db: sqlite.Db, mut logins: Vec<SignIn>, ask: ChangeRequest)
                 return "{\"ok\":{\"MailboxChanges\":{}}}"
             }
             if !ask.enabled || pending == 0 { return "{\"err\":\"Stale\"}" }
-            if post.path_state(mut db)?.path == "Offline" { return "{\"err\":\"Offline\"}" }
+            if post.path_state(db).offline() { return "{\"err\":\"Offline\"}" }
             let result = Transfer { change_limit: std.num.min<u64>(pending, CHANGE_BATCH) }
             if login.kind == "gmail" {
                 let link = provider.gmail_open(provider.GMAIL_API, provider.WireLimits {})?
@@ -168,6 +167,7 @@ fn local_changes(mut db: sqlite.Db, mut logins: Vec<SignIn>, ask: ChangeRequest)
             return "{\"ok\":{\"MailboxChanges\":{\"applied\":${result.applied},\"incomplete\":${incomplete}}}}"
         } catch {
             sqlite.SqliteError { .. } => return "{\"err\":\"Storage\"}"
+            post.Fault { kind: .Busy, .. } => return "{\"err\":\"Busy\"}"
             post.Fault { .. } => return "{\"err\":\"Stale\"}"
             provider.ProviderError.Authorization => return "{\"err\":\"SignInNeeded\"}"
             _ => return "{\"err\":\"Offline\"}"

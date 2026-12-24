@@ -385,36 +385,32 @@ fn bt_owed_row(mut page: Vec<Row>, i: u64, deed: Deed) {
     }
 }
 
-/// Re-applies bulk actions still waiting in `s.net.queue` to a `page` read before they ran.
-pub fn batch_owed(s: Shell, mut page: Vec<Row>) {
-    if page.len() == 0 || s.net.queue.len() == 0 { return }
-    for q in s.net.queue {
-        if q.kind is .Bulk { deed, keys, .. } {
-            if keys.len() > 0 && page.len() > 0 {
-                let wanted = bt_wanted(keys)
-                if deed_leaves(s, deed) {
-                    let i: u64 = 0
-                    while i < page.len() {
-                        let hit = page[i].kind == RowKind.Thread && !page[i].key.none()
-                            && wanted.contains(bt_member(page[i].key))
-                        if hit {
-                            let _ = page.remove(i) ?? Row {}
-                        } else {
-                            i += 1
-                        }
-                    }
-                } else if bt_in_place(deed) {
-                    for i in 0..page.len() {
-                        let hit = page[i].kind == RowKind.Thread && !page[i].key.none()
-                            && wanted.contains(bt_member(page[i].key))
-                        if hit {
-                            bt_owed_row(mut page, i, deed)
-                        }
-                    }
-                }
+priv fn bt_owed_kind(s: Shell, kind: ReqKind, mut page: Vec<Row>) {
+    let .Bulk { deed, keys, .. } = kind else { return }
+    if keys.len() == 0 || page.len() == 0 { return }
+    let wanted = bt_wanted(keys)
+    if deed_leaves(s, deed) {
+        let i: u64 = 0
+        while i < page.len() {
+            let hit = page[i].kind == RowKind.Thread && !page[i].key.none()
+                && wanted.contains(bt_member(page[i].key))
+            if hit { let _ = page.remove(i) ?? Row {} } else { i += 1 }
+        }
+    } else if bt_in_place(deed) {
+        for i in 0..page.len() {
+            if page[i].kind == RowKind.Thread && !page[i].key.none()
+                && wanted.contains(bt_member(page[i].key)) {
+                bt_owed_row(mut page, i, deed)
             }
         }
     }
+}
+
+/// Re-applies bulk actions in flight or waiting in `s.net.queue` to a `page` read before they ran.
+pub fn batch_owed(s: Shell, mut page: Vec<Row>) {
+    if page.len() == 0 || (s.net.flying is .None && s.net.queue.len() == 0) { return }
+    if s.net.flying is .Some(r) { bt_owed_kind(s, r.kind, mut page) }
+    for q in s.net.queue { bt_owed_kind(s, q.kind, mut page) }
 }
 
 /// Whether pressing Star on `keys` should star them (`true` when any is unstarred, or none is listed).

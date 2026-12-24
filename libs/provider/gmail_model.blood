@@ -10,7 +10,7 @@ pub const GMAIL_SIMPLE_SEND: u64 = 4194304
 
 /// One Gmail API call, as data. `gmail_request` turns it into an HTTP request without any
 /// authorization header: the transport that owns the credential adds it.
-@derive(Eq, Show, Clone)
+@derive(Eq, Show)
 pub enum GmailCall {
     /// users.getProfile: the address and the current history ID.
     Profile
@@ -56,14 +56,14 @@ pub enum GmailCall {
     DraftDelete { id: str }
 }
 
-@derive(Eq, Show, Clone)
+@derive(Eq, Show)
 pub struct GmailProfile {
     address: str
     history_id: str
     messages_total: Option<u64> = .None
 }
 
-@derive(Eq, Show, Clone)
+@derive(Eq, Show)
 pub struct GmailLabel {
     id: str
     /// The label's name; its ID when Google gives none.
@@ -73,14 +73,14 @@ pub struct GmailLabel {
 }
 
 /// A message as a listing names it.
-@derive(Eq, Show, Clone)
+@derive(Eq, Show)
 pub struct GmailRef {
     id: str
     /// The conversation; the message's own ID when Google gives none.
     thread: str
 }
 
-@derive(Eq, Show, Clone)
+@derive(Eq, Show)
 pub struct GmailListing {
     messages: Vec<GmailRef> = []
     /// The token of the next page, "" on the last.
@@ -88,7 +88,7 @@ pub struct GmailListing {
 }
 
 /// One message read with `Raw` or `Minimal`.
-@derive(Eq, Show, Clone)
+@derive(Eq, Show)
 pub struct GmailMessage {
     id: str
     thread: str
@@ -104,7 +104,7 @@ pub struct GmailMessage {
 }
 
 /// One page of the change log, folded into changes.
-@derive(Eq, Show, Clone)
+@derive(Eq, Show)
 pub struct GmailHistory {
     changes: Vec<Change> = []
     /// The mailbox's history ID as of this page: the next checkpoint once the last page is read.

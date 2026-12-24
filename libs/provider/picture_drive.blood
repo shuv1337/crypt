@@ -117,7 +117,7 @@ fn pictured_ask(at: PictureTarget, cap: u64, by: u64) -> PicturedAnswer
 
 /// The status of the reply's head; 0 until the head is in.
 fn pictured_status(reader: http.Reader) -> u16 {
-    match reader.head {
+    match reader.head_cloned() {
         .Some(head) => head.status,
         .None => 0,
     }
@@ -126,15 +126,15 @@ fn pictured_status(reader: http.Reader) -> u16 {
 /// How many of the bytes `reader` holds are head: all of them until the head is in, then those
 /// before the body.
 fn pictured_head_len(reader: http.Reader) -> u64 {
-    match reader.head {
+    match reader.head_cloned() {
         .Some(head) => head.body_start,
-        .None => reader.plain.len(),
+        .None => reader.plain_len(),
     }
 }
 
 /// The header lines of the reply's head; empty until the head is in.
 fn pictured_headers(reader: http.Reader) -> str {
-    match reader.head {
+    match reader.head_cloned() {
         .Some(head) => head.headers.clone(),
         .None => "",
     }
@@ -184,10 +184,10 @@ fn pictured_more(conn: u64, mut reader: http.Reader, wire: WireLimits, by: u64, 
     if chunk.len() == 0 { return false }
     if taken > most || chunk.len() > most - taken { fail .Limit }
     taken += chunk.len()
-    reader.plain.push_bytes(chunk)
+    reader.push_bytes(chunk)
     try { reader.process()? } catch { err => fail pictured_framing(err) }
     // What was read and is no longer held was an interim reply: it counts as head.
-    let held: u64 = reader.plain.len()
+    let held: u64 = reader.plain_len()
     let dropped: u64 = if taken > held { taken - held } else { 0 }
     if dropped + pictured_head_len(reader) > PICTURED_HEAD_MAX { fail .Limit }
     true
@@ -220,7 +220,7 @@ fn pictured_read(conn: u64, cap: u64, wire: WireLimits, by: u64) -> PicturedAnsw
 
     // The head and what came with it once more, now framed as a reply whose body is held to `cap`.
     let reader: http.Reader = http.Reader.new(cap, false)
-    reader.plain.push_bytes(opening.plain.view_of())
+    reader.push_bytes(opening.plain_view())
     try { reader.process()? } catch { err => fail pictured_framing(err) }
     while !reader.whole() {
         if !pictured_more(conn, mut reader, wire, by, most, mut taken)? {
@@ -287,7 +287,7 @@ fn public_https_once(at: PictureTarget, bearer: str, accept: str, cap: u64, by: 
     if !pictured_identity(headers) { fail .Provider(ProviderFailure.reply("fetch", "encoding")) }
 
     let reader: http.Reader = http.Reader.new(cap, false)
-    reader.plain.push_bytes(opening.plain.view_of())
+    reader.push_bytes(opening.plain_view())
     try { reader.process()? } catch { err => fail pictured_framing(err) }
     while !reader.whole() {
         if !pictured_more(conn, mut reader, wire, by, most, mut taken)? {
@@ -419,7 +419,7 @@ pub fn https_dav_request(url: str, method: str, basic_user: str, basic_pass: str
         out.push_bytes(target)
         out.push_bytes(b" HTTP/1.1\r\nHost: ")
         out.push_bytes(host_hdr)
-        out.push_bytes(b"\r\nUser-Agent: Crypt/0.3.1\r\nAccept-Encoding: identity\r\nConnection: close\r\n")
+        out.push_bytes(b"\r\nUser-Agent: Crypt/0.3.2\r\nAccept-Encoding: identity\r\nConnection: close\r\n")
         if depth.len() > 0 {
             out.push_bytes(b"Depth: ")
             out.push_bytes(depth)
@@ -473,7 +473,7 @@ pub fn https_dav_request(url: str, method: str, basic_user: str, basic_pass: str
         if code == 401 || code == 403 { fail .Authorization }
         if !pictured_identity(headers) { fail .Provider(ProviderFailure.reply("dav", "encoding")) }
         let reader: http.Reader = http.Reader.new(max_bytes, false)
-        reader.plain.push_bytes(opening.plain.view_of())
+        reader.push_bytes(opening.plain_view())
         try { reader.process()? } catch { err => fail pictured_framing(err) }
         while !reader.whole() {
             if !pictured_more(conn, mut reader, wire, by, most, mut taken)? {

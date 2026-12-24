@@ -1,0 +1,236 @@
+/// Connections: `Db` is one linear owner of an `sqlite3*`, opened with every setting this
+/// package relies on (extended codes, a busy timeout before WAL, foreign keys verified on).
+namespace sqlite;
+
+@derive(Copy)
+pub enum OpenMode {
+    ReadOnly,
+    ReadWrite { create: bool },
+    Memory,
+}
+
+/// Per-connection live network path (never persisted to the database file).
+@derive(Copy, Eq)
+pub enum ConnPath {
+    Unknown
+    Offline
+    Constrained
+    Metered
+    Unmetered
+}
+
+/// Per-connection ephemeral worker state owned linearly by `Db` (freed on `Db.close`),
+/// replacing SQLite `TEMP` tables for `bsqlite` compatibility and eliminating SQL overhead.
+pub struct ConnState {
+    pub path: ConnPath = .Unknown
+    pub override_on: bool = false
+    pub active: bool = false
+    pub recent: Map<str, u64> = Map.new()
+}
+
+// Db and Stmt are linear structs, so ownership classifies them as Pinned (neither Portable nor Shareable).
+pub linear struct Db {
+    priv raw: u64,
+    pub conn: ConnState = ConnState {},
+}
+
+/// Whether `path` is SQLite's in-memory database spelling. It names a database, never a file:
+/// `Db.open(":memory:", mode)` opens memory for every mode and touches no directory entry.
+priv fn is_memory_path(path: str) -> bool {
+    path == ":memory:"
+}
+
+/// Opens `path` in `mode`. Writable connections set `synchronous = NORMAL` and request
+/// `PRAGMA journal_mode = WAL`. If SQLite returns a mode other than `wal`, `Db.open` asks
+/// SQLite for the main database file and fails only when it is a real file database, naming the
+/// returned mode. Read-only connections, memory databases in every spelling (including SQLite
+/// URI names), and SQLite's temporary database keep SQLite's native journal mode. Every
+/// connection refuses extension loading, untrusted schema SQL, and verifies `foreign_keys = ON`
+/// by reading it back. A file connection refuses a symbolic link standing at `path` itself; a
+/// symlinked parent directory (macOS `/tmp` -> `/private/tmp`) is resolved by `shim.c` first,
+/// so only the database file's own link is refused.
+pub fn Db.open(path: str, mode: OpenMode) -> Db needs { SqliteSys } fails { SqliteError } {
+    if !no_nul(path) { fail own_error(ErrorKind.Sql { primary: 21u32 }, "path contains a NUL byte") }
+    if is_memory_path(path) {
+        // `:memory:` is a database, not a filename: no `NOFOLLOW`, which names a filesystem path.
+        // `OPEN_MEMORY` is explicit too, so no future flag change can turn the spelling into a
+        // disk file literally named `:memory:` (and its `-wal`/`-shm` siblings).
+        let flags: i32 = if mode is OpenMode.ReadOnly {
+            OPEN_READONLY | OPEN_MEMORY | OPEN_EXRESCODE | OPEN_FULLMUTEX
+        } else {
+            OPEN_READWRITE | OPEN_CREATE | OPEN_MEMORY | OPEN_EXRESCODE | OPEN_FULLMUTEX
+        };
+        return open_inner(path, flags, mode)?
+    }
+    let flags: i32 = match mode {
+        OpenMode.ReadOnly => OPEN_READONLY | OPEN_NOFOLLOW | OPEN_EXRESCODE | OPEN_FULLMUTEX,
+        OpenMode.ReadWrite { create } => OPEN_READWRITE | OPEN_NOFOLLOW | OPEN_EXRESCODE | OPEN_FULLMUTEX | (if create { OPEN_CREATE } else { 0i32 }),
+        OpenMode.Memory => OPEN_READWRITE | OPEN_CREATE | OPEN_MEMORY | OPEN_EXRESCODE | OPEN_FULLMUTEX,
+    };
+    open_inner(path, flags, mode)?
+}
+
+pub fn Db.open_readonly(path: str) -> Db needs { SqliteSys } fails { SqliteError } {
+    Db.open(path, OpenMode.ReadOnly)?
+}
+
+/// An in-memory database: no file, no `-wal` and no `-shm`, however the process is stopped.
+pub fn Db.open_memory() -> Db needs { SqliteSys } fails { SqliteError } {
+    Db.open(":memory:", OpenMode.Memory)?
+}
+
+priv fn open_inner(path: str, flags: i32, mode: OpenMode) -> Db needs { SqliteSys } fails { SqliteError } {
+    let rc: i32 = SQLITE_OK;
+    let raw: u64 = provide { std.mem.Arena } {
+        let cpath: std.ffi.CStr = try { std.ffi.CStr.from_str(path)? } catch {
+            std.Malformed { .. } => fail own_error(ErrorKind.Sql { primary: 21u32 }, "path contains a NUL byte")
+        };
+        SqliteSys.open(cpath, flags, mut rc)
+    };
+    if rc != SQLITE_OK {
+        let err = error_of(raw, rc);
+        if raw != 0u64 { let _ = SqliteSys.close(raw) }
+        fail err
+    }
+    if raw == 0u64 { fail own_error(ErrorKind.Sql { primary: 7u32 }, "sqlite returned no connection") }
+    try { configure(raw, mode)? } catch { err => {
+        let _ = SqliteSys.close(raw);
+        fail err;
+    } }
+    Db { raw }
+}
+
+/// Reads the `main` row's file column from SQLite's own `PRAGMA database_list`. The result is
+/// empty for in-memory and temporary databases; a missing `main` row is an error.
+priv fn main_file_on(raw: u64) -> str needs { SqliteSys } fails { SqliteError } {
+    let st: Stmt = prepare_stmt(raw, "PRAGMA database_list")?
+    defer { Stmt.close(move st) ?? () }
+    while st.step()? {
+        if st.text(1)? == "main" {
+            let main_file: str = st.text(2)?
+            return main_file
+        }
+    }
+    fail own_error(ErrorKind.Sql { primary: 1u32 }, "PRAGMA database_list did not report the main database")
+}
+
+/// Verifies a writable database's journal mode from what SQLite reports. `actual` is the value
+/// returned by `PRAGMA journal_mode = WAL`; `main_file` is SQLite's main database file from
+/// `PRAGMA database_list`, empty for in-memory and temporary databases. Only a non-empty file
+/// database is required to use WAL.
+priv fn check_wal_result(actual: str, main_file: str) -> () fails { SqliteError } {
+    if actual == "wal" || main_file.len == 0u64 { return () }
+    fail own_error(ErrorKind.Sql { primary: 1u32 }, "PRAGMA journal_mode = WAL returned `${actual}`, not `wal`; WAL is required for a writable file database")
+}
+
+priv fn configure(raw: u64, mode: OpenMode) -> () needs { SqliteSys } fails { SqliteError } {
+    if SqliteSys.serialized(raw) == 0i32 {
+        fail own_error(ErrorKind.Sql { primary: 21u32 }, "libsqlite3 is not compiled with SQLITE_THREADSAFE")
+    }
+    check_rc(raw, SqliteSys.extended_result_codes(raw, 1i32))?
+    check_rc(raw, SqliteSys.harden(raw))?
+    check_rc(raw, SqliteSys.busy_timeout(raw, 5000i32))?
+    exec_sql(raw, "PRAGMA trusted_schema = OFF")?
+    exec_sql(raw, "PRAGMA temp_store = MEMORY")?
+    exec_sql(raw, "PRAGMA cache_size = -64000")?
+    exec_sql(raw, "PRAGMA foreign_keys = ON")?
+    if query_int_on(raw, "PRAGMA foreign_keys", [])? != 1i64 {
+        fail own_error(ErrorKind.Sql { primary: 1u32 }, "PRAGMA foreign_keys did not stay ON")
+    }
+    if mode is OpenMode.ReadOnly { return () }
+    let actual: str = query_text_on(raw, "PRAGMA journal_mode = WAL", [])?
+    if actual != "wal" {
+        let main_file: str = main_file_on(raw)?
+        check_wal_result(actual, main_file)?
+    }
+    exec_sql(raw, "PRAGMA synchronous = NORMAL")?
+    ()
+}
+
+/// Uses sqlite3_close_v2: live statements retain the connection until their finalization.
+/// No SQLITE_BUSY handle is discarded; callers must still close every linear Stmt.
+pub fn Db.close(move db: Db) needs { SqliteSys } fails { SqliteError } {
+    let Db { raw, conn: _ } = db
+    check_rc(0u64, sys_close(raw))?
+}
+
+pub fn Db.exec(mut db: Db, sql: str) -> () needs { SqliteSys } fails { SqliteError } {
+    exec_sql(db.raw, sql)?
+}
+
+pub fn Db.exec_params(mut db: Db, sql: str, params: std.Vec<Value>) needs { SqliteSys } fails { SqliteError } {
+    exec_params_on(db.raw, sql, params)?
+}
+
+pub fn Db.query_int(mut db: Db, sql: str, params: std.Vec<Value>) -> i64 needs { SqliteSys } fails { SqliteError } {
+    query_int_on(db.raw, sql, params)?
+}
+
+pub fn Db.query_text(mut db: Db, sql: str, params: std.Vec<Value>) -> str needs { SqliteSys } fails { SqliteError } {
+    query_text_on(db.raw, sql, params)?
+}
+
+priv fn query_text_on(raw: u64, sql: str, params: std.Vec<Value>) -> str needs { SqliteSys } fails { SqliteError } {
+    let st: Stmt = prepare_stmt(raw, sql)?
+    defer { Stmt.close(move st) ?? () }
+    bind_all(st.raw, raw, params)?
+    let _ = st.step()?
+    st.text(0)?
+}
+
+priv fn exec_params_on(raw: u64, sql: str, params: std.Vec<Value>) needs { SqliteSys } fails { SqliteError } {
+    let st: Stmt = prepare_stmt(raw, sql)?
+    defer { Stmt.close(move st) ?? () }
+    bind_all(st.raw, raw, params)?
+    while st.step()? { () }
+}
+
+priv fn query_int_on(raw: u64, sql: str, params: std.Vec<Value>) -> i64 needs { SqliteSys } fails { SqliteError } {
+    query_int_with(raw, sql, params, false)?
+}
+
+priv fn query_int_with(raw: u64, sql: str, params: std.Vec<Value>, readonly: bool) -> i64 needs { SqliteSys } fails { SqliteError } {
+    let st: Stmt = if readonly { prepare_read_stmt(raw, sql)? } else { prepare_stmt(raw, sql)? }
+    defer { Stmt.close(move st) ?? () }
+    bind_all(st.raw, raw, params)?
+    let _ = st.step()?
+    st.int(0)?
+}
+
+pub fn Db.changes(db: Db) -> i64 needs { SqliteSys } {
+    sys_changes(db.raw)
+}
+
+pub fn Db.last_insert_rowid(db: Db) -> i64 needs { SqliteSys } {
+    sys_last_insert_rowid(db.raw)
+}
+
+/// Copies this database into `dest` as one transactionally consistent file (`VACUUM INTO`), the
+/// backup form every SQLite build opens. The destination's directory is resolved exactly as
+/// `Db.open` resolves a database path's parent (macOS `/tmp` -> `/private/tmp`), so the file is
+/// written under the real directory and the name is joined back untouched; a `'` in the path is
+/// doubled, so no byte of a file name can end the quoted SQL literal early. `dest` must name a
+/// file that does not exist yet: the leaf is probed without following a link before any SQL runs,
+/// so an existing file (a 0-byte one included), a directory, or a symbolic link standing at `dest`
+/// is refused and a backup never destroys an earlier file or writes through a link. A `:memory:`
+/// destination is refused: it names a database, never a file, and a
+/// connection opened with `Db.open_memory()` is refused too: `SQLITE_OPEN_MEMORY` makes
+/// `VACUUM INTO` a silent no-op, so a backup of a memory database is an error here, never a
+/// backup that does not exist.
+pub fn Db.vacuum_into(mut db: Db, dest: str) -> () needs { SqliteSys } fails { SqliteError } {
+    if dest.len == 0u64 { fail own_error(ErrorKind.Sql { primary: 14u32 }, "backup destination is empty") }
+    if is_memory_path(dest) { fail own_error(ErrorKind.Sql { primary: 14u32 }, "a backup destination names a file, never `:memory:`") }
+    if !no_nul(dest) { fail own_error(ErrorKind.Sql { primary: 21u32 }, "backup destination contains a NUL byte") }
+    // SQLITE_OPEN_MEMORY makes VACUUM INTO a silent no-op: it steps to DONE and writes no file,
+    // so a database with no file of its own is refused by name instead of "succeeding".
+    let main_file: str = db.query_text("SELECT file FROM pragma_database_list WHERE name = 'main'", [])?
+    if main_file.len == 0u64 { fail own_error(ErrorKind.Sql { primary: 14u32 }, "a memory database has no file for VACUUM INTO to copy") }
+    let rc: i32 = provide { std.mem.Arena } {
+        let cdest: std.ffi.CStr = try { std.ffi.CStr.from_str(dest)? } catch {
+            std.Malformed { .. } => fail own_error(ErrorKind.Sql { primary: 21u32 }, "backup destination contains a NUL byte")
+        };
+        sys_vacuum_into(db.raw, cdest)
+    };
+    if rc != SQLITE_OK { fail error_of(db.raw, rc) }
+    ()
+}

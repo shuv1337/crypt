@@ -60,7 +60,7 @@ pub fn org_pin_undo(mut db: sqlite.Db, op: i64, now_ms: u64) needs { sqlite.Sqli
         SELECT account, thread FROM org_pin_items WHERE op = ?1 AND was_ms IS NULL)", [.Int(id)])?
     exec(mut db, "INSERT OR REPLACE INTO org_pins (account, thread, at_ms)
         SELECT i.account, i.thread, i.was_ms FROM org_pin_items i
-        JOIN threads t ON t.account = i.account AND t.id = i.thread
+        JOIN threads t ON t.account = i.account AND t.id = i.thread AND t.messages > 0
         WHERE i.op = ?1 AND i.was_ms IS NOT NULL", [.Int(id)])?
     exec(mut db, "UPDATE org_pin_ops SET undone = 1, undone_ms = ?2 WHERE id = ?1", [.Int(id), .UInt(now_ms)])?
     let _ = org_settle(mut db, before, true)?
@@ -78,7 +78,7 @@ pub fn org_pin_undo_cmd(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mu
 pub fn org_pinned(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     let _ = now_ms
     if !is_null(args) { fail invalid() }
-    let st = db.prepare("SELECT account, thread FROM org_pins ORDER BY at_ms DESC, account, thread")?
+    let st = db.prepare("SELECT p.account, p.thread FROM org_pins p JOIN threads t ON t.account = p.account AND t.id = p.thread AND t.messages > 0 ORDER BY p.at_ms DESC, p.account, p.thread")?
     defer { let _ = try st.close() }
     out.obj()
     out.key("Pinned")

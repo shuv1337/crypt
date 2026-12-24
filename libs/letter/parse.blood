@@ -176,7 +176,7 @@ enum ParseParent {
 
 /// A branch's body choices and limits. Files append directly to the shared Mail in wire order,
 /// so choosing a different rendition never copies or discards a file.
-@derive(Eq, Clone)
+@derive(Eq)
 struct ParseAcc {
     text: str = ""
     html: str = ""

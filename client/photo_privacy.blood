@@ -22,7 +22,6 @@ pub struct Photos {
     failed: bool = false
 }
 
-@derive(Clone)
 pub enum PhotoStep {
     Retry { epoch: u64, message: str }
     Once { epoch: u64, message: str, show: bool }
@@ -32,7 +31,6 @@ pub enum PhotoStep {
     Forget { sender: str }
 }
 
-@derive(Clone)
 pub enum PhotoAsk {
     Auto { on: bool }
     List

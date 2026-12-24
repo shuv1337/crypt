@@ -259,8 +259,8 @@ pub fn picks_ordered(s: Shell) -> Vec<Key> {
 
 /// A modified press operates on the row under the pointer, even when the
 /// keyboard cursor is elsewhere. A sticky day heading covers the row below.
-fn pick_press(mut s: Shell, mut w: ui.slab.Window<Act>, ev: ui.HostEvent) -> bool {
-    let mods = ui.mac_mods(ev.mods)
+fn pick_press(mut s: Shell, mut w: ui.Scene<Act>, ev: ui.engine.HostEvent) -> bool {
+    let mods = ui.engine.mac_mods(ev.mods)
     if !(mods.shift || mods.cmd || (mods.ctrl && !std.os.macos())) || mods.opt { return false }
     let x = ev.a.to_f32() / 16.0
     let y = ev.b.to_f32() / 16.0

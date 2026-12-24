@@ -1,5 +1,7 @@
 Package {
     name: "post"
+    caps: [.Clock, .Fs]
+    test_caps: [.Clock, .Fs, .Env, .Stdio]
     ffi: .Some { value: Ffi {} }
     deps: [
         Dep { name: "letter" }

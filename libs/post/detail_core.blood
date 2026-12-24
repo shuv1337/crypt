@@ -23,7 +23,7 @@ pub const DETAIL_AUTO_SIGNIN: str = "auto_archive_signin"
 /// `to` is one plain ASCII mailbox, `subject` one line with no control character, `body`
 /// plain text with LF line breaks. Whatever else a mailto asks for (cc, bcc, from, another
 /// to) was left out and is never honoured.
-@derive(Eq, Clone)
+@derive(Eq)
 pub struct detail_Mailto {
     to: str
     subject: str
@@ -31,7 +31,7 @@ pub struct detail_Mailto {
 }
 
 /// What a message's List-Unsubscribe offers: the wire's `Unsubscribe` without its done facts.
-@derive(Eq, Clone)
+@derive(Eq)
 pub struct detail_Unsubscribe {
     /// https targets in header order, as written. Nothing in this package opens one.
     https: Vec<str>
@@ -42,7 +42,7 @@ pub struct detail_Unsubscribe {
 }
 
 /// A finished unsubscribe, kept for one sender's list: when, and how ("mail" or "oneClick").
-@derive(Eq, Clone)
+@derive(Eq)
 pub struct detail_Done {
     at_ms: i64
     how: str
@@ -50,7 +50,7 @@ pub struct detail_Done {
 
 /// What a stored original's header block says beyond what the message row keeps. Each value
 /// is as the message wrote it; nothing here was checked against a server.
-@derive(Eq, Clone)
+@derive(Eq)
 pub struct detail_Facts {
     /// The Message-ID without angle brackets; "" when the block has none that reads as one.
     message_id: str = ""

@@ -146,7 +146,7 @@ fn msd_settle(mut a: MsAttempt, move read: Result<MsQuery, ConsentIgnored>) -> M
         q.wipe()
         return .Over(why)
     }
-    if a.state.len() != CONSENT_SECRET_LEN || q.state.len() != a.state.len() || !tls.ct_eq(q.state, a.state) {
+    if a.state.len() != CONSENT_SECRET_LEN || q.state.len() != a.state.len() || !std.crypto.ct_eq(q.state, a.state) {
         q.wipe()
         return .Ignored(ConsentIgnored.WrongState)
     }
@@ -224,11 +224,11 @@ fn msd_trade(token_path: str, form: [u8], limits: WireLimits) -> ConsentdReply n
     if sent is .Err(f) { fail wire_error(f) }
 
     let reader: http.Reader = http.Reader.new(MS_ANSWER_MAX, false)
-    reader.plain.reserve(CONSENTD_REPLY_MAX)
-    reader.body.reserve(MS_ANSWER_MAX)
+    reader.reserve_plain(CONSENTD_REPLY_MAX)
+    reader.reserve_body(MS_ANSWER_MAX)
     let read: Result<http.Reply, ProviderError> = try { .Ok(consentd_read(conn, mut reader, wire, by)?) } catch { e => .Err(e) }
-    reader.plain.zeroize()
-    reader.body.zeroize()
+    reader.zeroize_plain()
+    reader.zeroize_body()
     let reply: http.Reply = match move read {
         .Ok(whole) => whole,
         .Err(e) => fail e,

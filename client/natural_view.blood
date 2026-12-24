@@ -155,26 +155,26 @@ fn nat_fit(text: str, room: f32) -> str {
 /// under the words typed, and the key that takes them; the whole of it is the press that does
 /// the same. Declared as a child of the root stack (pane.blood `draw_root`), on the layer the
 /// notice floats on, in a group that takes no input of its own.
-pub fn draw_natural(s: Shell, m: Metrics, k: Look, mut v: ui.slab.View<Act>) {
+pub fn draw_natural(s: Shell, m: Metrics, k: Look, mut v: ui.View<Act>) {
     if !natural_at_field(s) { return }
     let offer = natural_offer(s)
     if offer == "" { return }
     let x = nat_left(m)
     let room = nat_room(m)
     let fits = nat_fits(offer, room)
-    let wide: ui.slab.Len = if fits { .Hug } else { .Fill }
+    let wide: ui.Sizing = if fits { .Hug } else { .Fill }
     let shown = if fits { offer.clone() } else { nat_fit(offer, room - NAT_WORDS_X - NAT_TAIL) }
-    let pos = v.aligned("suggest", .Fill, .Fill, 0.0, .Start)
-    v.style(ui.slab.Style { overlay: true, blocks_input: false, fill_color: .Some(ui.Color.clear()) })
-    v.pad(insets(x, nat_top(), ui.nonneg_f32(m.width - x - room), 0.0))
-    let box = v.stack("box", wide, .Fixed(NAT_H))
+    let pos = v.open_row("suggest", ui.Box { w: .Fill, h: .Fill, gap: 0.0, align: .Start })
+    paper.v_style(mut v, ui.Style { overlay: true, blocks_input: false, bg: .Some(ui.Color.clear()) })
+    paper.v_pad(mut v, insets(x, nat_top(), ui.nonneg_f32(m.width - x - room), 0.0))
+    let box = v.open_stack("box", ui.Box { w: wide, h: .Fixed(NAT_H) })
     let st = float_style(k)
-    v.style(ui.slab.Style { radius: R_WELL, pad: insets(NAT_EDGE, NAT_EDGE, NAT_EDGE, NAT_EDGE), ..st })
+    paper.v_style(mut v, ui.Style { radius: R_WELL, pad: insets(NAT_EDGE, NAT_EDGE, NAT_EDGE, NAT_EDGE), ..st })
     let id = pane_hit(mut v, "take", "Use suggested search: ${offer}", ui.Color.clear(), k.sheet_lift, s.hover,
         R_WELL - NAT_EDGE, Act.SearchSuggest)
-    let c = v.aligned("c", wide, .Fill, NAT_GAP, .Center)
+    let c = v.open_row("c", ui.Box { w: wide, h: .Fill, gap: NAT_GAP, align: .Center })
     v.decorative()
-    v.pad(insets(NAT_PAD_L - NAT_EDGE, 0.0, NAT_PAD_R - NAT_EDGE, 0.0))
+    paper.v_pad(mut v, insets(NAT_PAD_L - NAT_EDGE, 0.0, NAT_PAD_R - NAT_EDGE, 0.0))
     symbol(mut v, "glyph", "magnifyingglass", 16.0, 13.0, if id == s.hover { k.text } else { k.muted })
     line(mut v, "words", shown, wide, PANE_WORDS_LH, font(PT_CONTROL, ui.FACE_REGULAR), k.text)
     keycap(mut v, "tab", "Tab", k)

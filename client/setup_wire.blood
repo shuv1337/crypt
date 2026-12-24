@@ -48,11 +48,13 @@ pub fn setup_found(data: std.json.Value, address: str, smtp: bool) -> Option<Set
     for i in 0..length(servers) {
         if i >= 8 { break }
         let entry = wire_at(servers, i)
-        if wire_string(field(entry, "security")) != "Implicit" { continue }
+        let sec = wire_string(field(entry, "security"))
         let .Some(host) = provider.wire_host(wire_string(field(entry, "host"))) else { continue }
         if !(field(entry, "port") is .Number { .. }) { continue }
         let port = wire_num(entry, "port")
         if port == 0 || port > 65535 || port == 143 { continue }
+        let allow_starttls = smtp && port == provider.MS_SMTP_PORT.to_u64()
+        if (allow_starttls && sec != "Starttls") || (!allow_starttls && sec != "Implicit") { continue }
         let user = setup_wire_user(field(entry, "username"), address)
         if smtp && !sending_port(port.to_u16()) { continue }
         return .Some(SetupFound { host, port: port.to_u16(), user, saved: wire_flag(data, "saved") })

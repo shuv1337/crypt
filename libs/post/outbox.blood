@@ -13,7 +13,7 @@ priv const ob_ACTIVE: str = "('held', 'scheduled', 'submitting', 'uncertain', 'u
 
 /// Over `outbox o` and `drafts d`: the draft and its files are still the exact revision and
 /// manifest `o.frozen` locked, the same condition `dl_envelope` checks in `delivery.blood`.
-priv const ob_FROZEN_MATCH: str = "CASE WHEN json_valid(o.frozen) THEN
+pub const ob_FROZEN_MATCH: str = "CASE WHEN json_valid(o.frozen) THEN
     d.revision = json_extract(o.frozen, '$.revision') AND json_type(o.frozen, '$.attachments') = 'array'
     AND json_array_length(o.frozen, '$.attachments') = (SELECT count(*) FROM draft_files WHERE draft = d.id)
     AND json_array_length(o.frozen, '$.attachments') = (

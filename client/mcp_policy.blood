@@ -4,12 +4,12 @@ namespace crypt
 
 pub const AGENT_HOLD_DEFAULT_MS: u64 = 10_000
 pub const AGENT_HOLD_MIN_MS: u64 = 10_000
+pub const AGENT_HOLD_MAX_MS: u64 = 300_000
 pub const AGENT_FILE_MAX: u64 = 1_048_576
 pub const AGENT_ID_MAX: u64 = 64
 pub const AGENT_CLIENTS_MAX: u64 = 64
 
 /// Runtime configuration for one MCP connection or single `inboxctl tool` call.
-@derive(Clone)
 pub struct McpConfig {
     profile_dir: str = ""
     client_id: str = "default"
@@ -27,22 +27,36 @@ pub enum McpTier {
     Manage
 }
 
+/// Parsed scope of an agent client: either all mail or an explicit allowlist of account/mailbox IDs.
+@derive(Eq)
+pub enum AgentScope {
+    All
+    Only { ids: Vec<str> }
+}
+
+pub fn AgentScope.is_all(s: AgentScope) -> bool { s is .All }
+
+/// Parsed MCP mailbox/scope argument (rejects empty strings and unknown `@`-prefixed scopes).
+@derive(Eq)
+pub enum MailboxTarget {
+    Unified { name: str }
+    LiveAccount { account: str }
+    Space { accounts: Vec<str> }
+    Direct { id: str }
+}
+
 /// Stored policy for one agent client in `<profile_dir>/agents.json`.
-@derive(Clone)
 pub struct AgentPolicy {
     id: str = "default"
     allow_send: bool = false
     allow_manage: bool = false
-    /// When true, `"scope": "all"`. When false, `scope_ids` lists allowed account or mailbox IDs.
-    scope_all: bool = true
-    scope_ids: Vec<str> = []
+    scope: AgentScope = .All
     send_hold_ms: u64 = AGENT_HOLD_DEFAULT_MS
     first_ms: u64 = 0
     seen_ms: u64 = 0
 }
 
 /// Snapshot of the active desktop view, persisted to `<profile_dir>/view_state.json`.
-@derive(Clone)
 pub struct ViewSnapshot {
     mailbox: str = "@inboxes"
     split: str = ""
@@ -58,9 +72,10 @@ pub struct ViewSnapshot {
 pub fn fs_write_atomic_0600(path: str, data: str) -> bool needs { std.sys.Fs } {
     if path.len() == 0 { return false }
     let leaf = std.path.file_name(path) ?? ""
-    let dir = std.path.parent(path) ?? ""
-    if leaf.len() == 0 || dir.len() == 0 { return false }
-    let bytes = std.text.to_bytes(data)
+    let raw_dir = std.path.parent(path) ?? ""
+    let dir = if raw_dir.len() == 0 { "." } else { raw_dir }
+    if leaf.len() == 0 { return false }
+    let bytes = std.bytes.of_str(data)
     let (pid, seed) = std.sys.Fs.temp_seed(leaf)
     for attempt: u64 in 0..64 {
         let tmp = std.os.temp_name(dir, leaf, pid, std.u64.wrapping_add(seed, attempt))
@@ -146,49 +161,48 @@ pub fn agent_default(id: str) -> AgentPolicy {
     AgentPolicy { id: agent_clean_id(id) }
 }
 
-priv fn agent_parse_scope_into(mut p: AgentPolicy, v: std.json.Value) {
+priv fn agent_parse_scope_ids(v: std.json.Value, strict: bool) -> Option<Vec<str>> {
+    let .List { items } = v else { return .None }
+    let ids: Vec<str> = []
+    for i in 0..items.len() {
+        let .Str { value } = items.get(i) else { if strict { return .None }; continue }
+        let t = value.trim().clone()
+        if t.len() == 0 { if strict { return .None }; continue }
+        if !ids.contains(t) { ids.push(t) }
+    }
+    .Some(ids)
+}
+
+/// Keeps `.All` as the sole representation of unrestricted scope (normalizes arrays containing `"all"`).
+priv fn agent_scope_from_ids(move ids: Vec<str>) -> AgentScope {
+    for i in 0..ids.len() {
+        if ids[i] == "all" { return .All }
+    }
+    .Only { ids: move ids }
+}
+
+priv fn agent_parse_scope_value(v: std.json.Value) -> Option<AgentScope> {
     if v is .Str { value } {
-        if value == "all" {
-            p.scope_all = true
-            p.scope_ids.clear()
-        } else if value.len() > 0 {
-            p.scope_all = false
-            p.scope_ids = [value.clone()]
-        }
-        return
+        if value == "all" { return .Some(.All) }
+        if value.len() > 0 { return .Some(.Only { ids: [value.clone()] }) }
+        return .None
     }
-    if v is .List { items } {
-        p.scope_all = false
-        let ids: Vec<str> = []
-        for i in 0..items.len() {
-            if items.get(i) is .Str { value } {
-                let t = value.trim().clone()
-                if t.len() > 0 && !ids.contains(t) { ids.push(t) }
-            }
-        }
-        p.scope_ids = move ids
-        return
+    if agent_parse_scope_ids(v, false) is .Some(ids) {
+        return .Some(agent_scope_from_ids(move ids))
     }
-    // Also accept Rust Scope JSON shape: {"allowed_accounts":[...], ...}
+    // Also accept Rust Scope JSON shape: {"allowed_accounts":[...]}. Any malformed object or
+    // unsupported constraint key fails closed to an empty allowlist.
     if v is .Object { .. } {
         let accs = field(v, "allowed_accounts")
-        if accs is .List { items } {
-            if items.len() == 0 {
-                p.scope_all = true
-                p.scope_ids.clear()
-            } else {
-                p.scope_all = false
-                let ids: Vec<str> = []
-                for i in 0..items.len() {
-                    if items.get(i) is .Str { value } {
-                        let t = value.trim().clone()
-                        if t.len() > 0 && !ids.contains(t) { ids.push(t) }
-                    }
-                }
-                p.scope_ids = move ids
-            }
+        if mcpc_only(v, ["allowed_accounts"]) && accs is .List { items } && items.len() == 0 {
+            return .Some(.All)
         }
+        if mcpc_only(v, ["allowed_accounts"]) && agent_parse_scope_ids(accs, true) is .Some(ids) {
+            return .Some(agent_scope_from_ids(move ids))
+        }
+        return .Some(.Only { ids: [] })
     }
+    .None
 }
 
 priv fn agent_parse_one(fallback_id: str, obj: std.json.Value) -> Option<AgentPolicy> {
@@ -202,7 +216,7 @@ priv fn agent_parse_one(fallback_id: str, obj: std.json.Value) -> Option<AgentPo
     else if field(obj, "manage") is .Bool { value } { p.allow_manage = value }
     if field(obj, "send_hold_ms") is .Number { value } {
         let n = std.num.parse_u64(value.text) ?? AGENT_HOLD_DEFAULT_MS
-        p.send_hold_ms = if n < AGENT_HOLD_MIN_MS { AGENT_HOLD_MIN_MS } else { n }
+        p.send_hold_ms = std.num.max<u64>(AGENT_HOLD_MIN_MS, std.num.min<u64>(n, AGENT_HOLD_MAX_MS))
     } else if field(obj, "hold_seconds") is .Number { value } {
         let secs = std.num.parse_u64(value.text) ?? 10
         let clamped = std.num.max<u64>(10, std.num.min<u64>(secs, 300))
@@ -210,7 +224,12 @@ priv fn agent_parse_one(fallback_id: str, obj: std.json.Value) -> Option<AgentPo
     }
     if field(obj, "first_ms") is .Number { value } { p.first_ms = std.num.parse_u64(value.text) ?? 0 }
     if field(obj, "seen_ms") is .Number { value } { p.seen_ms = std.num.parse_u64(value.text) ?? 0 }
-    agent_parse_scope_into(mut p, field(obj, "scope"))
+    if mcpc_has(obj, "scope") {
+        p.scope = match agent_parse_scope_value(field(obj, "scope")) {
+            .Some(sc) => move sc
+            .None => .Only { ids: [] }
+        }
+    }
     .Some(p)
 }
 
@@ -226,38 +245,41 @@ pub fn agent_parse_legacy_flat(root: std.json.Value) -> Option<AgentPolicy> {
         || (field(root, "send_hold_ms") is .Number { .. })
         || (field(root, "scope") is .Str { .. })
         || (field(root, "scope") is .List { .. })
+        || (field(root, "scope") is .Object { .. })
     if !has_flat { return .None }
     agent_parse_one("default", root)
 }
 
-/// Loads all client policies from `<profile_dir>/agents.json`. Missing/invalid file returns empty.
-pub fn agents_load(profile_dir: str) -> Vec<AgentPolicy> needs { std.sys.Fs } {
+/// Loads client policies from `<profile_dir>/agents.json`. Returns `.Ok([])` only when absent;
+/// returns `.Err(())` when present but unreadable, wrong-mode, oversized, or malformed so callers fail closed.
+priv fn agents_load_checked(profile_dir: str) -> Result<Vec<AgentPolicy>, ()> needs { std.sys.Fs } {
     let out: Vec<AgentPolicy> = []
     let path = agents_path(profile_dir)
-    if path.len() == 0 { return out }
+    if path.len() == 0 { return .Ok(out) }
     let text = try {
         let st = std.sys.Fs.stat(path)?
-        if !(st.kind is .File) || st.len > AGENT_FILE_MAX { return out }
-        if !std.os.windows() && (st.mode & 63u16) != 0u16 { return out }
+        if !(st.kind is .File) || st.len > AGENT_FILE_MAX { return .Err(()) }
+        if !std.os.windows() && (st.mode & 63u16) != 0u16 { return .Err(()) }
         std.sys.Fs.read_text(path)?
     } catch {
-        std.sys.IoError { .. } => return out
-        std.Malformed { .. } => return out
+        std.sys.IoError { kind, .. } => if kind is .NotFound { return .Ok(out) } else { return .Err(()) }
+        std.Malformed { .. } => return .Err(())
     }
     let root = std.json.decode_value_bytes(text, 32) ?? std.json.Value.Null
-    if !(root is .Object { .. }) { return out }
-    let list = field(root, "clients")
-    if list is .List { items } {
+    if !(root is .Object { .. }) { return .Err(()) }
+    if mcpc_has(root, "clients") {
+        let .List { items } = field(root, "clients") else { return .Err(()) }
+        if items.len() > AGENT_CLIENTS_MAX { return .Err(()) }
         for i in 0..items.len() {
-            if out.len() >= AGENT_CLIENTS_MAX { break }
-            if agent_parse_one("", items.get(i)) is .Some(p) { out.push(p) }
+            let .Some(p) = agent_parse_one("", items.get(i)) else { return .Err(()) }
+            out.push(p)
         }
-        return out
+        return .Ok(out)
     }
     // Support legacy flat single-client form: {"allow_send": ..., "hold_seconds": ...}
     if agent_parse_legacy_flat(root) is .Some(flat) {
         out.push(flat)
-        return out
+        return .Ok(out)
     }
     // Also support flat map form: {"default": {...}, ...}
     if root is .Object { keys, values } {
@@ -268,16 +290,25 @@ pub fn agents_load(profile_dir: str) -> Vec<AgentPolicy> needs { std.sys.Fs } {
             }
         }
     }
-    out
+    .Ok(out)
+}
+
+/// Loads all client policies from `<profile_dir>/agents.json`. Missing/invalid file returns empty.
+pub fn agents_load(profile_dir: str) -> Vec<AgentPolicy> needs { std.sys.Fs } {
+    match agents_load_checked(profile_dir) {
+        .Ok(all) => all
+        .Err(()) => []
+    }
 }
 
 pub fn agent_write_scope(mut out: post.Out, p: AgentPolicy) {
-    if p.scope_all {
-        out.text("all")
-    } else {
-        out.list()
-        for i in 0..p.scope_ids.len() { out.text(p.scope_ids[i]) }
-        out.end_list()
+    match p.scope {
+        .All => out.text("all")
+        .Only { ids } => {
+            out.list()
+            for i in 0..ids.len() { out.text(ids[i]) }
+            out.end_list()
+        }
     }
 }
 
@@ -316,19 +347,22 @@ pub fn agents_save(profile_dir: str, policies: Vec<AgentPolicy>) -> bool needs {
     fs_write_atomic_0600(path, "${out.finish()}\n")
 }
 
-/// Looks up `client_id` in `<profile_dir>/agents.json`, returning safe defaults if missing.
+/// Looks up `client_id` in `<profile_dir>/agents.json`. Missing file returns defaults;
+/// a corrupt, unreadable, or wrong-mode file fails closed (empty scope, no send/manage).
 pub fn agent_get(profile_dir: str, client_id: str) -> AgentPolicy needs { std.sys.Fs } {
     let id = agent_clean_id(client_id)
-    let all = agents_load(profile_dir)
+    let .Ok(all) = agents_load_checked(profile_dir) else {
+        return AgentPolicy { id, scope: .Only { ids: [] } }
+    }
     for i in 0..all.len() {
         if all[i].id == id { return all[i].clone() }
     }
     agent_default(id)
 }
 
-/// Inserts or updates a client policy in `<profile_dir>/agents.json`.
+/// Inserts or updates a client policy in `<profile_dir>/agents.json`. Refuses to overwrite an unreadable/corrupt file.
 pub fn agent_upsert(profile_dir: str, move policy: AgentPolicy) -> bool needs { std.sys.Fs } {
-    let all = agents_load(profile_dir)
+    let .Ok(all) = agents_load_checked(profile_dir) else { return false }
     let replaced = false
     for i in 0..all.len() {
         if all[i].id == policy.id {
@@ -354,7 +388,7 @@ pub fn agent_upsert(profile_dir: str, move policy: AgentPolicy) -> bool needs { 
 pub fn agent_touch(profile_dir: str, client_id: str, now_ms: u64) needs { std.sys.Fs } {
     if profile_dir.len() == 0 { return }
     let id = agent_clean_id(client_id)
-    let all = agents_load(profile_dir)
+    let .Ok(all) = agents_load_checked(profile_dir) else { return }
     for i in 0..all.len() {
         if all[i].id == id {
             if now_ms > all[i].seen_ms + 60_000 {
@@ -371,7 +405,7 @@ pub fn agent_touch(profile_dir: str, client_id: str, now_ms: u64) needs { std.sy
 /// Removes `client_id` from `<profile_dir>/agents.json`. Returns true if it was present and saved.
 pub fn agent_forget(profile_dir: str, client_id: str) -> bool needs { std.sys.Fs } {
     let id = agent_clean_id(client_id)
-    let all = agents_load(profile_dir)
+    let .Ok(all) = agents_load_checked(profile_dir) else { return false }
     let found = false
     let i: u64 = 0
     while i < all.len() {
@@ -387,25 +421,61 @@ pub fn agent_forget(profile_dir: str, client_id: str) -> bool needs { std.sys.Fs
 }
 
 /// Whether `policy` allows an account ID or mailbox ID (e.g. `"acct:inbox"`).
-/// A mailbox entry never authorizes its whole parent account.
+/// Fails closed on empty targets when scoped; a mailbox entry never authorizes its parent account.
 pub fn agent_scope_allows(p: AgentPolicy, target: str) -> bool {
-    if p.scope_all || target.len() == 0 { return true }
-    for i in 0..p.scope_ids.len() {
-        let entry = p.scope_ids[i]
-        if entry == "all" || entry == target { return true }
-        // An account entry `"acct"` allows any mailbox `"acct:..."`.
-        if target.starts_with("${entry}:") { return true }
+    let .Only { ids } = p.scope else { return true }
+    if target.len() == 0 { return false }
+    for i in 0..ids.len() {
+        let entry = ids[i]
+        if entry == target || target.starts_with("${entry}:") { return true }
     }
     false
 }
 
-/// Whether `policy` allows listing account `account` as a container when some of its mailboxes
-/// are in scope. Only for account listings whose mailboxes are filtered individually.
+/// Parses a raw mailbox or `@`-prefixed scope into a typed `MailboxTarget`.
+pub fn mailbox_target_parse(mailbox: str) -> Option<MailboxTarget> {
+    if mailbox.len() == 0 { return .None }
+    if mailbox.starts_with("@live-account:") {
+        let acc = mailbox[14..mailbox.len()].clone()
+        return if acc.len() > 0 { .Some(.LiveAccount { account: acc }) } else { .None }
+    }
+    if post.space_scope(mailbox) {
+        let group = try { post.space_read(mailbox)? } catch { post.Fault { .. } => return .None }
+        if group.accounts.len() == 0 { return .None }
+        return .Some(.Space { accounts: group.accounts })
+    }
+    if mailbox == "@inboxes" || mailbox == "@live" || mailbox == "@everywhere"
+        || mailbox == "@starred" || mailbox == "@drafts" || mailbox == "@sent"
+        || mailbox == "@junk" || mailbox == "@trash" {
+        return .Some(.Unified { name: mailbox.clone() })
+    }
+    if mailbox.starts_with("@") { return .None }
+    .Some(.Direct { id: mailbox.clone() })
+}
+
+/// Whether `policy` allows a mailbox or `@`-prefixed scope (including `@live-account:` and `@space:`).
+/// Callers must still filter returned rows and strip global counts on plain unified `@` scopes.
+pub fn agent_scope_allows_mailbox(p: AgentPolicy, mailbox: str) -> bool {
+    if p.scope.is_all() { return true }
+    let .Some(target) = mailbox_target_parse(mailbox) else { return false }
+    match target {
+        .Unified { .. } => true
+        .LiveAccount { account } => agent_scope_allows(p, account)
+        .Space { accounts } => {
+            for acc in accounts { if !agent_scope_allows(p, acc) { return false } }
+            true
+        }
+        .Direct { id } => agent_scope_allows(p, id)
+    }
+}
+
+/// Whether `policy` allows listing `account` as a container when at least one of its mailboxes is in scope.
 pub fn agent_scope_allows_account_prefix(p: AgentPolicy, account: str) -> bool {
-    if p.scope_all || account.len() == 0 { return true }
+    let .Only { ids } = p.scope else { return true }
+    if account.len() == 0 { return false }
     if agent_scope_allows(p, account) { return true }
-    for i in 0..p.scope_ids.len() {
-        if p.scope_ids[i].starts_with("${account}:") { return true }
+    for i in 0..ids.len() {
+        if ids[i].starts_with("${account}:") { return true }
     }
     false
 }
@@ -425,44 +495,27 @@ pub fn agent_check_tier(cfg: McpConfig, p: AgentPolicy, tier: McpTier) -> str {
     "Managing accounts, labels, or settings is not allowed for client \"${p.id}\". Enable manage permission in Crypt > Settings > Agents or run: inboxctl agents allow ${p.id} manage"
 }
 
-/// Effective send hold duration in milliseconds (always at least 10 seconds).
+/// Effective send hold duration in milliseconds, clamped to [10s, 300s].
 pub fn agent_hold_ms(p: AgentPolicy) -> u64 {
-    if p.send_hold_ms < AGENT_HOLD_MIN_MS { AGENT_HOLD_MIN_MS } else { p.send_hold_ms }
+    std.num.max<u64>(AGENT_HOLD_MIN_MS, std.num.min<u64>(p.send_hold_ms, AGENT_HOLD_MAX_MS))
 }
 
-/// Parses a scope argument (`"all"` or JSON array / object) into `(scope_all, scope_ids)`.
-pub fn agent_parse_scope_arg(raw: str) -> Option<(bool, Vec<str>)> {
+/// Parses a CLI scope argument (`"all"`, JSON array, or `{"allowed_accounts":[...]}`).
+pub fn agent_parse_scope_arg(raw: str) -> Option<AgentScope> {
     let trimmed = raw.trim()
-    if trimmed == "all" { return .Some((true, [])) }
+    if trimmed == "all" { return .Some(.All) }
     let v = std.json.decode_value_bytes(trimmed, 16) ?? std.json.Value.Null
     if v is .Str { value } {
-        if value == "all" { return .Some((true, [])) }
-        return .None
+        return if value == "all" { .Some(.All) } else { .None }
     }
-    if v is .List { items } {
-        let ids: Vec<str> = []
-        for i in 0..items.len() {
-            let .Str { value } = items.get(i) else { return .None }
-            let t = value.trim().clone()
-            if t.len() == 0 { return .None }
-            if !ids.contains(t) { ids.push(t) }
-        }
-        return .Some((false, move ids))
+    if agent_parse_scope_ids(v, true) is .Some(ids) {
+        return .Some(agent_scope_from_ids(move ids))
     }
     if v is .Object { .. } {
-        let accs = field(v, "allowed_accounts")
-        if accs is .List { items } {
-            let ids: Vec<str> = []
-            for i in 0..items.len() {
-                let .Str { value } = items.get(i) else { return .None }
-                let t = value.trim().clone()
-                if t.len() == 0 { return .None }
-                if !ids.contains(t) { ids.push(t) }
-            }
-            if ids.len() == 0 { return .Some((true, [])) }
-            return .Some((false, move ids))
+        if !mcpc_only(v, ["allowed_accounts"]) { return .None }
+        if agent_parse_scope_ids(field(v, "allowed_accounts"), true) is .Some(ids) {
+            return if ids.len() == 0 { .Some(.All) } else { .Some(agent_scope_from_ids(move ids)) }
         }
-        return .None
     }
     .None
 }

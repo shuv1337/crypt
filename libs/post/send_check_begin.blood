@@ -130,6 +130,7 @@ pub fn start_diagnostic(mut db: sqlite.Db, args: std.json.Value, now_ms: u64) ->
 /// retire abandoned runs only. Ordinary BeginSendCheck holds remain manual.
 /// Keep every accepted, rejected or ambiguous handoff in its actual state.
 pub fn finish_diagnostic(mut db: sqlite.Db, op: i64) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    require_current(mut db)?
     db.exec("BEGIN IMMEDIATE")?
     errdefer rollback_quiet(mut db)
     exec(mut db, "DELETE FROM drafts WHERE state='sending' AND id IN
@@ -138,5 +139,5 @@ pub fn finish_diagnostic(mut db: sqlite.Db, op: i64) needs { sqlite.SqliteSys } 
     exec(mut db, "UPDATE outbox SET state='canceled' WHERE state='held'
         AND id IN (SELECT op FROM send_runs WHERE ?1=0 OR op=?1)", [.Int(op)])?
     exec(mut db, "DELETE FROM send_runs WHERE ?1=0 OR op=?1", [.Int(op)])?
-    tr_commit(mut db)?
+    db.exec("COMMIT")?
 }

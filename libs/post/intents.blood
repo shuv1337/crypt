@@ -477,18 +477,37 @@ priv fn wi_dest_lost(mut db: sqlite.Db, account: str, verb: IntentVerb, dest: st
 
 /// The queued intents of `account` whose turn it is, oldest first, at most `limit`: none
 /// while an earlier one of the same message is unresolved.
-priv fn wi_next_rows(mut db: sqlite.Db, account: str, limit: u64) -> Vec<wi_IntentRow> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+/// SQL predicate selecting only head-of-line queued intents (not blocked behind an earlier
+/// unresolved intent on the same message).
+priv const wi_HEAD_OF_LINE: str = "AND NOT EXISTS (
+    SELECT 1 FROM intents e
+    WHERE e.rid = i.rid AND e.id < i.id AND e.state IN ('queued', 'sending', 'uncertain')
+)"
+
+/// Count of unblocked queued intents for `account` with `created_ms <= cutoff_ms` (capped at
+/// `max_count`) and the oldest unblocked queued intent's `created_ms`, if any.
+pub fn intents_ripe_summary(mut db: sqlite.Db, account: str, cutoff_ms: u64, max_count: u64) -> (u64, Option<u64>)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let raw = find_int(mut db, "SELECT count(*) FROM intents i
+        WHERE i.account = ?1 AND i.state = 'queued' AND i.created_ms <= ?2 ${wi_HEAD_OF_LINE}",
+        [.Text(account.clone()), .UInt(cutoff_ms)])? ?? 0
+    let count = if raw <= 0 { 0u64 } else { std.num.min<u64>(raw.to_u64(), max_count) }
+    let oldest_i = find_int(mut db, "SELECT min(i.created_ms) FROM intents i
+        WHERE i.account = ?1 AND i.state = 'queued' ${wi_HEAD_OF_LINE}",
+        [.Text(account.clone())])?
+    let oldest: Option<u64> = if oldest_i is .Some(ms) && ms > 0 { .Some(ms.to_u64()) } else { .None }
+    (count, oldest)
+}
+
+priv fn wi_next_rows(mut db: sqlite.Db, account: str, limit: u64, max_created_ms: u64) -> Vec<wi_IntentRow> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
     let rows: Vec<wi_IntentRow> = []
     let st = db.prepare("SELECT i.id, i.op, i.cid, i.undo, i.verb, i.dest, i.state, i.attempt
         FROM intents i
-        WHERE i.account = ?1 AND i.state = 'queued'
-            AND NOT EXISTS (
-                SELECT 1 FROM intents e
-                WHERE e.rid = i.rid AND e.id < i.id AND e.state IN ('queued', 'sending', 'uncertain')
-            )
+        WHERE i.account = ?1 AND i.state = 'queued' AND (?3 = 0 OR i.created_ms <= ?3)
+            ${wi_HEAD_OF_LINE}
         ORDER BY i.id ASC LIMIT ?2")?
     defer { let _ = try st.close() }
-    bind(mut st, [.Text(account.clone()), .UInt(limit)])?
+    bind(mut st, [.Text(account.clone()), .UInt(limit), .UInt(max_created_ms)])?
     while st.step()? {
         rows.push(wi_IntentRow {
             id: st.int(0)?,
@@ -508,14 +527,14 @@ priv fn wi_next_rows(mut db: sqlite.Db, account: str, limit: u64) -> Vec<wi_Inte
 /// One whose copy is gone ends as gone, and one whose label or folder is no longer a place
 /// of the account as a conflict, with what waited for it let go: neither is handed over, and
 /// the queue is looked at again, so what cannot be sent never holds back what can.
-pub fn wi_claim(mut db: sqlite.Db, account: str, limit: u64, now_ms: u64) -> Vec<Intent> needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+pub fn wi_claim(mut db: sqlite.Db, account: str, limit: u64, now_ms: u64, max_created_ms: u64) -> Vec<Intent> needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     let _ = remote_gate(mut db, account)?
     let capped: u64 = wi_clamp_limit(limit)
     let out: Vec<Intent> = []
     let waiting: bool = true
     // Every look that claims nothing has settled each intent it found, so the looks end.
     while waiting && out.len() == 0 {
-        let rows: Vec<wi_IntentRow> = wi_next_rows(mut db, account, capped)?
+        let rows: Vec<wi_IntentRow> = wi_next_rows(mut db, account, capped, max_created_ms)?
         waiting = rows.len() > 0
         for r in rows {
             let copy_opt: Option<wi_CopyInfo> = wi_copy_info(mut db, r.cid)?

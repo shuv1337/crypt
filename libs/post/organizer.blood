@@ -13,7 +13,13 @@ pub fn init_organizer(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqli
         account TEXT NOT NULL, thread TEXT NOT NULL, at_ms INTEGER NOT NULL,
         PRIMARY KEY(account,thread),
         FOREIGN KEY(account,thread) REFERENCES threads(account,id) ON DELETE CASCADE
-        ) WITHOUT ROWID;")?
+        ) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS thread_empty(
+        account TEXT NOT NULL, thread TEXT NOT NULL, emptied_ms INTEGER NOT NULL,
+        PRIMARY KEY(account,thread),
+        FOREIGN KEY(account,thread) REFERENCES threads(account,id) ON DELETE CASCADE
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS threads_empty ON threads(account,id) WHERE messages = 0;")?
 }
 
 pub struct MailTask {
@@ -106,7 +112,7 @@ pub fn watch_thread(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut ou
 }
 
 pub fn list_watched(mut db: sqlite.Db, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
-    let st = db.prepare("SELECT account,thread FROM watched ORDER BY at_ms DESC,account,thread")?
+    let st = db.prepare("SELECT w.account,w.thread FROM watched w JOIN threads t ON t.account=w.account AND t.id=w.thread AND t.messages>0 ORDER BY w.at_ms DESC,w.account,w.thread")?
     defer { let _ = try st.close() }
     out.obj()
     out.key("Watched")

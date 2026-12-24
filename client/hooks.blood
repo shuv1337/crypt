@@ -23,7 +23,6 @@ const HOOKS_RESEND_HOST: str = "api.resend.com"
 const HOOKS_NIGHTMAIL_DEFAULT_HOST: str = "nightmail.dev"
 const HOOKS_ROUTE_CHARS: str = "abcdefghijklmnopqrstuvwxyz0123456789"
 
-@derive(Clone)
 pub struct HookConfig {
     id: str = ""
     /// `"resend"`, `"cloudflare"`, or `"nightmail"`.
@@ -42,7 +41,6 @@ pub struct HookConfig {
     created_ms: u64 = 0
 }
 
-@derive(Clone)
 pub struct HooksFile {
     version: u64 = 1
     /// Saved 16-char lowercase route label so `https://<route>.<id>.opentunnel.xyz` stays stable.
@@ -129,21 +127,51 @@ priv fn hk_bool(v: std.json.Value, name: str, def: bool) -> bool {
     }
 }
 
-pub fn hooks_load(profile_dir: str) -> HooksFile needs { std.sys.Fs } {
+/// Loads `webhooks.json`, distinguishing a missing file (`.Ok(empty)`) from an unreadable,
+/// non-regular, oversized, wrong-mode, or malformed file (`.Err(reason)`) so mutating CLI
+/// commands refuse to overwrite existing hooks.
+pub fn hooks_load_checked(profile_dir: str) -> Result<HooksFile, str> needs { std.sys.Fs } {
     let path = hooks_path(profile_dir)
-    if path.len() == 0 { return HooksFile {} }
-    let text = try {
-        if !std.sys.Fs.exists(path)? { return HooksFile {} }
-        let st = std.sys.Fs.lstat(path)?
-        if !(st.kind is .File) || st.len > HOOKS_MAX_FILE { return HooksFile {} }
-        if !std.os.windows() && (st.mode & 63u16) != 0u16 { return HooksFile {} }
-        std.sys.Fs.read_text(path)?
-    } catch {
-        std.sys.IoError { .. } => return HooksFile {}
-        std.Malformed { .. } => return HooksFile {}
+    if path.len() == 0 { return .Ok(HooksFile {}) }
+    let pre = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return .Ok(HooksFile {}) }
+            return .Err("could not read ${path}")
+        }
     }
-    let root = json_value(text)
-    if !(root is .Object { .. }) { return HooksFile {} }
+    if !(pre.kind is .File) || pre.len > HOOKS_MAX_FILE {
+        return .Err("could not read ${path}: not a regular file or exceeds size limit")
+    }
+    let fd = try { std.sys.Fs.open(path, .ReadNonBlock)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return .Ok(HooksFile {}) }
+            return .Err("could not read ${path}")
+        }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = try { std.sys.Fs.stat_fd(fd)? } catch {
+        std.sys.IoError { .. } => return .Err("could not read ${path}")
+    }
+    if !(st.kind is .File) || st.dev != pre.dev || st.inode != pre.inode || st.inode_hi != pre.inode_hi {
+        return .Err("could not read ${path}: file changed during open")
+    }
+    if st.len > HOOKS_MAX_FILE { return .Err("could not read ${path}: exceeds size limit") }
+    if !std.os.windows() && (st.mode & 63u16) != 0u16 {
+        return .Err("refusing to read ${path}: permissions must be 0600 (owner-only)")
+    }
+    let buf = std.bytes.Bytes.new()
+    try {
+        while std.sys.Fs.read_some(fd, mut buf)? > 0 {
+            if buf.len() > HOOKS_MAX_FILE { return .Err("could not read ${path}: exceeds size limit") }
+        }
+    } catch { std.sys.IoError { .. } => return .Err("could not read ${path}") }
+    let text = try { std.text.from_utf8_slice(buf.view_of())? } catch {
+        std.Malformed { .. } => return .Err("could not read ${path}: invalid UTF-8")
+    }
+    let root = try { std.json.decode_value_bytes(text, 32)? } catch {
+        std.json.Bad { .. } => return .Err("could not read ${path}: malformed JSON")
+    }
+    if !(root is .Object { .. }) { return .Err("could not read ${path}: expected a JSON object") }
     let cfg = HooksFile {
         version: wire_num(root, "version"),
         tunnel_route: word(root, "tunnel_route"),
@@ -152,16 +180,24 @@ pub fn hooks_load(profile_dir: str) -> HooksFile needs { std.sys.Fs } {
     if cfg.version == 0 { cfg.version = 1 }
     let tp = wire_num(root, "tunnel_port")
     if tp >= 1024 && tp <= 65535 { cfg.tunnel_port = tp.to_u16() }
-    if cfg.tunnel_route != "" && !hooks_valid_route_name(cfg.tunnel_route) { cfg.tunnel_route = "" }
+    if cfg.tunnel_route != "" && !hooks_valid_route_name(cfg.tunnel_route) {
+        return .Err("could not read ${path}: invalid tunnel_route")
+    }
     let arr = field(root, "hooks")
-    let n = std.num.min<u64>(length(arr), HOOKS_MAX_COUNT)
+    let n: u64 = 0
+    if mcpc_has(root, "hooks") {
+        if !(arr is .List { .. }) { return .Err("could not read ${path}: hooks must be an array") }
+        n = length(arr)
+        if n > HOOKS_MAX_COUNT { return .Err("could not read ${path}: too many hooks") }
+    }
     for i in 0..n {
         let item = wire_at(arr, i)
+        if !(item is .Object { .. }) { return .Err("could not read ${path}: invalid hook entry") }
         let id = word(item, "id")
         let provider = word(item, "provider")
         let account = word(item, "account")
         if !hooks_valid_id(id) || !hooks_valid_provider(provider) || account.len() == 0 || account.len() > 128 {
-            continue
+            return .Err("could not read ${path}: invalid hook entry")
         }
         cfg.hooks.push(HookConfig {
             id,
@@ -176,7 +212,11 @@ pub fn hooks_load(profile_dir: str) -> HooksFile needs { std.sys.Fs } {
             created_ms: wire_num(item, "created_ms"),
         })
     }
-    cfg
+    .Ok(cfg)
+}
+
+pub fn hooks_load(profile_dir: str) -> HooksFile needs { std.sys.Fs } {
+    match hooks_load_checked(profile_dir) { .Ok(cfg) => cfg, .Err(_) => HooksFile {} }
 }
 
 pub fn hooks_save(profile_dir: str, cfg: HooksFile) -> bool needs { std.sys.Fs } {
@@ -265,7 +305,7 @@ priv fn hooks_ct_secret_eq(a: [u8], b: [u8]) -> bool {
     if a.len() == 0 || b.len() == 0 { return false }
     let da: [u8; 32] = std.crypto.sha256(a)
     let db: [u8; 32] = std.crypto.sha256(b)
-    tls.ct_eq(da, db)
+    std.crypto.ct_eq(da, db)
 }
 
 /// Verify `Authorization: Bearer <secret>` in constant time.
@@ -317,7 +357,7 @@ pub fn hooks_verify_standard_webhooks(secret: str, id: str, timestamp: str, sig_
     mac.update(b".")
     mac.update(raw_body)
     mac.finish_into_wipe(mut expected)
-    mac.disarm()
+    mac.wipe()
     // Wipe decoded key material from the scratch buffer.
     let key_mut = std.buf.slice_mut<u8>(mut key_buf, 0, key_len)
     for i in 0..key_len { key_mut[i] = 0 }
@@ -340,7 +380,7 @@ pub fn hooks_verify_standard_webhooks(secret: str, id: str, timestamp: str, sig_
         } catch { std.Malformed { .. } => continue }
         if got_len == 32 {
             let got_slice: [u8] = std.buf.slice<u8>(got_buf, 0, 32)
-            if tls.ct_eq(got_slice, expected) { matched = true }
+            if std.crypto.ct_eq(got_slice, expected) { matched = true }
         }
     }
     matched
@@ -513,6 +553,7 @@ priv fn hooks_ingest_raw(mut db: sqlite.Db, cfg: HookConfig, raw: [u8], fallback
     try {
         .Ok(post.import_account_original(mut db, acct_name, cfg.address, mail, raw, m.id, m.references, now_ms)?)
     } catch {
+        post.Fault { kind: .Busy, .. } => .Err(503)
         post.Fault { .. } => .Err(400)
         sqlite.SqliteError { .. } => .Err(500)
     }
@@ -561,6 +602,7 @@ priv fn hooks_ingest_structured(mut db: sqlite.Db, cfg: HookConfig, id_in: str, 
     try {
         .Ok(post.import_account_original(mut db, acct_name, cfg.address, mail, empty_raw, mid, refs, now_ms)?)
     } catch {
+        post.Fault { kind: .Busy, .. } => .Err(503)
         post.Fault { .. } => .Err(400)
         sqlite.SqliteError { .. } => .Err(500)
     }
@@ -621,7 +663,7 @@ priv fn hooks_handle_resend(mut db: sqlite.Db, cfg: HookConfig, api_key: str,
                         let rv: [u8] = raw_bytes.view_of()
                         match hooks_ingest_raw(mut db, cfg, rv, "resend:${email_id}", word(detail, "from"), hooks_join_str_list(field(detail, "to")), "", now_ms) {
                             .Ok(stored) => return (200, if stored { "{\"ok\":true,\"stored\":true}" } else { "{\"ok\":true,\"duplicate\":true}" }, stored)
-                            .Err(_) => ()
+                            .Err(code) => if code >= 500 { return (code, "{\"error\":\"store_failed\"}", false) }
                         }
                     }
                 }
@@ -704,7 +746,13 @@ priv fn hooks_fetch_nightmail_raw(cfg: HookConfig, api_key: str, raw_url: str) -
     // fetch_public_bytes strips Authorization before following the single redirect hop.
     try {
         .Ok(provider.fetch_public_bytes(raw_url, api_key, "message/rfc822, */*", HOOKS_FETCH_RAW_MAX, 1)?)
-    } catch { _ => .Err(true) }
+    } catch {
+        err => match err {
+            .Limit | .Unsupported | .Gone | .InvalidCheckpoint => .Err(false)
+            .Provider { failure } => if failure.kind is .Refused || failure.reason == "encoding" { .Err(false) } else { .Err(true) }
+            _ => .Err(true)
+        }
+    }
 }
 
 priv fn hooks_handle_nightmail(mut db: sqlite.Db, cfg: HookConfig, api_key: str,
@@ -730,7 +778,7 @@ priv fn hooks_handle_nightmail(mut db: sqlite.Db, cfg: HookConfig, api_key: str,
             let rb: [u8] = raw_str
             match hooks_ingest_raw(mut db, cfg, rb, fb_id, word(field(email, "from"), "text"), word(email, "recipient"), mailbox, now_ms) {
                 .Ok(stored) => return (200, if stored { "{\"ok\":true,\"stored\":true}" } else { "{\"ok\":true,\"duplicate\":true}" }, stored)
-                .Err(_) => ()
+                .Err(code) => if code >= 500 { return (code, "{\"error\":\"store_failed\"}", false) }
             }
         }
         let raw_url = word(parsed, "rawUrl")
@@ -739,10 +787,10 @@ priv fn hooks_handle_nightmail(mut db: sqlite.Db, cfg: HookConfig, api_key: str,
                 let rv: [u8] = raw_bytes.view_of()
                 match hooks_ingest_raw(mut db, cfg, rv, fb_id, word(field(email, "from"), "text"), word(email, "recipient"), mailbox, now_ms) {
                     .Ok(stored) => return (200, if stored { "{\"ok\":true,\"stored\":true}" } else { "{\"ok\":true,\"duplicate\":true}" }, stored)
-                    .Err(_) => ()
+                    .Err(code) => if code >= 500 { return (code, "{\"error\":\"store_failed\"}", false) }
                 }
             }
-            .Err(_) => ()
+            .Err(transient) => if transient { return (502, "{\"error\":\"upstream_fetch_failed\"}", false) }
         }
         let (sender, addr) = hooks_nightmail_addr_group(field(email, "from"))
         let to_str = hooks_nightmail_list_group(field(email, "to"))
@@ -776,7 +824,7 @@ priv fn hooks_handle_nightmail(mut db: sqlite.Db, cfg: HookConfig, api_key: str,
         let rb: [u8] = raw_str
         match hooks_ingest_raw(mut db, cfg, rb, fb_id, "", hooks_join_str_list(field(data, "recipients")), mailbox, now_ms) {
             .Ok(stored) => return (200, if stored { "{\"ok\":true,\"stored\":true}" } else { "{\"ok\":true,\"duplicate\":true}" }, stored)
-            .Err(_) => ()
+            .Err(code) => if code >= 500 { return (code, "{\"error\":\"store_failed\"}", false) }
         }
     }
     let raw_url = word(data, "rawUrl")
@@ -791,7 +839,7 @@ priv fn hooks_handle_nightmail(mut db: sqlite.Db, cfg: HookConfig, api_key: str,
             let rv: [u8] = raw_bytes.view_of()
             match hooks_ingest_raw(mut db, cfg, rv, fb_id, "", hooks_join_str_list(field(data, "recipients")), mailbox, now_ms) {
                 .Ok(stored) => return (200, if stored { "{\"ok\":true,\"stored\":true}" } else { "{\"ok\":true,\"duplicate\":true}" }, stored)
-                .Err(_) => ()
+                .Err(code) => if code >= 500 { return (code, "{\"error\":\"store_failed\"}", false) }
             }
         }
         .Err(transient) => if transient {
@@ -840,7 +888,7 @@ priv fn hooks_handle_cloudflare(mut db: sqlite.Db, cfg: HookConfig, req: depot.H
             let rb: [u8] = raw_str
             return match hooks_ingest_raw(mut db, cfg, rb, fb_id, env_from, env_to, "", now_ms) {
                 .Ok(stored) => (200, if stored { "{\"ok\":true,\"stored\":true}" } else { "{\"ok\":true,\"duplicate\":true}" }, stored)
-                .Err(code) => (code, "{\"error\":\"invalid_mime\"}", false)
+                .Err(code) => (code, if code >= 500 { "{\"error\":\"store_failed\"}" } else { "{\"error\":\"invalid_mime\"}" }, false)
             }
         }
         let raw_b64 = word(root, "raw_base64")
@@ -853,7 +901,7 @@ priv fn hooks_handle_cloudflare(mut db: sqlite.Db, cfg: HookConfig, req: depot.H
             let ds: [u8] = std.buf.slice<u8>(dec, 0, dn)
             return match hooks_ingest_raw(mut db, cfg, ds, fb_id, env_from, env_to, "", now_ms) {
                 .Ok(stored) => (200, if stored { "{\"ok\":true,\"stored\":true}" } else { "{\"ok\":true,\"duplicate\":true}" }, stored)
-                .Err(code) => (code, "{\"error\":\"invalid_mime\"}", false)
+                .Err(code) => (code, if code >= 500 { "{\"error\":\"store_failed\"}" } else { "{\"error\":\"invalid_mime\"}" }, false)
             }
         }
         let (sender, addr) = hooks_split_mailbox(env_from)
@@ -869,17 +917,20 @@ priv fn hooks_handle_cloudflare(mut db: sqlite.Db, cfg: HookConfig, req: depot.H
     }
     match hooks_ingest_raw(mut db, cfg, body_bytes, delivery_id, req.crypt_from, req.crypt_to, "", now_ms) {
         .Ok(stored) => (200, if stored { "{\"ok\":true,\"stored\":true}" } else { "{\"ok\":true,\"duplicate\":true}" }, stored)
-        .Err(code) => (code, "{\"error\":\"invalid_mime\"}", false)
+        .Err(code) => (code, if code >= 500 { "{\"error\":\"store_failed\"}" } else { "{\"error\":\"invalid_mime\"}" }, false)
     }
 }
 
 /// Verify and ingest one incoming `POST /hooks/<provider>/<id>` request on the SQLite owner.
 /// Returns `(http_status, json_body, changed)`.
 pub fn hooks_handle(mut db: sqlite.Db, profile_dir: str, req: depot.HookRequest) -> (u16, str, bool)
-    needs { NativeKeychain, provider.NativeMail, provider.MailWire, sqlite.SqliteSys, std.sys.Clock, std.sys.Time, std.sys.Fs }
+    needs { NativeKeychain, provider.NativeMail, provider.MailWire, sqlite.SqliteSys, std.sys.Clock, std.sys.Fs }
     fails { sqlite.SqliteError } {
     if profile_dir.len() == 0 { return (404, "{\"error\":\"not_found\"}", false) }
-    let file = hooks_load(profile_dir)
+    let file = match hooks_load_checked(profile_dir) {
+        .Ok(f) => f
+        .Err(_) => return (503, "{\"error\":\"config_unavailable\"}", false)
+    }
     let found: Option<HookConfig> = .None
     for h in file.hooks {
         if h.id == req.id && h.provider == req.provider {

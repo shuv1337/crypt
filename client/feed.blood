@@ -110,8 +110,8 @@ fn fd_rebuild_with(mut s: Shell, keep: bool, saved: FdAnchor) {
     s.feed.row_h = rh
 
     let n = s.rows.len()
-    let head_u = ui.slab.units(HEADING_H)
-    let row_u = ui.slab.units(rh)
+    let head_u = ui.engine.units(HEADING_H)
+    let row_u = ui.engine.units(rh)
     let heights = Vec.with_capacity<i64>(n)
     let heads = Vec.with_capacity<bool>(n)
     for i in 0..n {
@@ -121,7 +121,7 @@ fn fd_rebuild_with(mut s: Shell, keep: bool, saved: FdAnchor) {
     }
 
     let cap = std.num.max<u64>(n, 1)
-    s.feed.index = ui.slab.VList.from(cap, 0, heights, heads, vh - dock_reach(vh), FD_OVER_PT)
+    s.feed.index = ui.VList.from(cap, 0, heights, heads, vh - dock_reach(vh), FD_OVER_PT)
     s.feed.count = n
 
     if keep {
@@ -317,7 +317,7 @@ pub fn feed_reveal(mut s: Shell) -> bool {
         return s.feed.index.scroll_to(row_top)
     }
     let row_bot = row_top + row_h_u
-    let head_u: i64 = if s.feed.index.heads.top(cur) > 0 { ui.slab.units(HEADING_H) } else { 0 }
+    let head_u: i64 = if s.feed.index.heads.top(cur) > 0 { ui.engine.units(HEADING_H) } else { 0 }
     let top_pad: i64 = if view >= head_u + row_h_u { head_u } else { view - row_h_u }
     let min_off = row_bot - view
     let max_off = row_top - top_pad
@@ -340,7 +340,7 @@ pub fn feed_cursor_visible(s: Shell) -> bool {
     let off = s.feed.index.offset()
     let row_top = s.feed.index.rows.top(cur)
     let row_bot = row_top + row_h_u
-    let head_u = ui.slab.units(HEADING_H)
+    let head_u = ui.engine.units(HEADING_H)
     let has_head = s.feed.index.heads.top(cur) > 0
     let top_pad: i64 = if has_head && view >= head_u + row_h_u { head_u } else { 0 }
     row_top >= off + top_pad && row_bot <= off + view
@@ -358,26 +358,26 @@ pub fn feed_row_at(s: Shell, y: f32) -> Option<u64> {
     let n = std.num.min<u64>(s.rows.len(), s.feed.index.len())
     if n == 0 { return .None }
     let total = s.feed.index.rows.total()
-    let at = s.feed.index.offset() + ui.slab.units(y)
+    let at = s.feed.index.offset() + ui.engine.units(y)
     if at < 0 || at >= total { return .None }
     let row = s.feed.index.rows.seek(at).row
     if row >= n { .None } else { .Some(row) }
 }
 
 /// Window of rows and sticky day heading for `v.list` to realize this frame.
-pub fn feed_at(s: Shell) -> ui.slab.ListAt {
+pub fn feed_at(s: Shell) -> ui.ListAt {
     let n = s.rows.len()
-    if n == 0 || s.feed.index.len() == 0 { return ui.slab.ListAt.none() }
+    if n == 0 || s.feed.index.len() == 0 { return ui.ListAt.none() }
     let at = s.feed.index.shown()
     let end = std.num.min<u64>(at.end, n)
     let first = std.num.min<u64>(at.first, end)
     let anchor = std.num.min<u64>(at.anchor, n - 1)
-    let sticky: Option<ui.slab.Sticky> = if at.sticky is .Some(st) && st.row < n {
+    let sticky: Option<ui.Sticky> = if at.sticky is .Some(st) && st.row < n {
         .Some(st)
     } else {
         .None
     }
-    ui.slab.ListAt { first, end, anchor, top: at.top, sticky, count: n }
+    ui.ListAt { first, end, anchor, top: at.top, sticky, count: n }
 }
 
 /// Whether the list should ask for its next page.

@@ -185,7 +185,7 @@ fn scrub_order(mut pieces: Vec<ScrubPiece>) {
 }
 
 /// Strict media type and byte-exact boundary. An empty kind means leave the body alone.
-@derive(Eq, Clone)
+@derive(Eq)
 struct ScrubType {
     kind: str = ""
     boundary: Vec<u8> = []

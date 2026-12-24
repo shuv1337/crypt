@@ -1,0 +1,100 @@
+namespace crypt
+
+test "pull_command_conflicts matches Remove, DisableGoogleWrites, CheckNow, and ServiceAsk" {
+    assert pull_command_conflicts("{\"Remove\":\"a\"}")
+    assert pull_command_conflicts("{\"DisableGoogleWrites\":{\"account\":\"a\"}}")
+    assert pull_command_conflicts("{\"SignOut\":\"a\"}")
+    assert pull_command_conflicts("{\"CheckNow\":\"a\"}")
+    assert pull_command_conflicts("\"CheckNow\"")
+    assert pull_command_conflicts("\"NetworkChanged\"")
+    assert pull_command_conflicts("{\"Sync\":\"a\"}")
+    assert pull_command_conflicts("{\"SyncPages\":{\"account\":\"a\"}}")
+    assert pull_command_conflicts("{\"CheckNew\":\"a\"}")
+    assert pull_command_conflicts("{\"RetryUnreadable\":\"a\"}")
+    assert pull_command_conflicts("{\"RequestKeychainAccess\":\"a\"}")
+    assert pull_command_conflicts("{\"AdoptClientNow\":\"a\"}")
+    assert pull_command_conflicts("{\"RunSendCheck\":{}}")
+    assert !pull_command_conflicts("{\"RemoveAccount\":\"a\"}")
+    assert !pull_command_conflicts("\"Directory\"")
+    assert !pull_command_conflicts("{\"SearchMail\":{\"query\":\"Remove\"}}")
+
+    provide { provider.NativeMail, provider.NativeMailWire, std.sys.Host } {
+        let active = ActivePull.None
+        let parked = ParkedPulls.none()
+        defer active_pull_close(move active)
+        defer parked_pulls_close(move parked)
+        assert !active_pull_conflicts(active, parked, .Command { json: "{\"Remove\":\"a\"}" })
+    }
+}
+
+test "kc_classify_refresh_err and idle_stop_for distinguish transient from permanent errors" {
+    assert kc_classify_refresh_err(.Authorization) == RefreshState.Revoked
+    assert kc_classify_refresh_err(.Provider(provider.ProviderFailure.local(.Permission, "grantEnded"))) == RefreshState.Revoked
+    assert kc_classify_refresh_err(.Provider(provider.ProviderFailure.local(.InvalidRequest, "msNotPublicClient"))) == RefreshState.Revoked
+    assert kc_classify_refresh_err(.Provider(provider.ProviderFailure.local(.InvalidRequest, "otherTransient"))) == RefreshState.Transient
+    assert kc_classify_refresh_err(.Provider(provider.ProviderFailure.local(.Unavailable, "down"))) == RefreshState.Transient
+    assert kc_classify_refresh_err(.Provider(provider.ProviderFailure.local(.RateLimited, "rate"))) == RefreshState.Transient
+    assert kc_classify_refresh_err(.Offline) == RefreshState.Transient
+    assert kc_classify_refresh_err(.Tls) == RefreshState.Transient
+
+    assert idle_stop_for(.Authorization) == IdleStop.Park
+    assert idle_stop_for(.Limit) == IdleStop.Throttled
+    assert idle_stop_for(.Provider(provider.ProviderFailure.local(.RateLimited, "rateLimited"))) == IdleStop.Throttled
+    assert idle_stop_for(.Tls) == IdleStop.Retry
+    assert idle_stop_for(.Offline) == IdleStop.Retry
+}
+
+test "autosync_set_idle_active preserves active paused catch-up timer" {
+    let sched = AutoSync {}
+    let now: u64 = 100_000
+    let idx = pace_index(mut sched, "a")
+    sched.paces[idx].last_sync_ms = 50_000
+    sched.paces[idx].next_sync_ms = now + AUTOSYNC_RESUME_MS
+    autosync_set_idle_active(mut sched, "a", true, now)
+    assert sched.paces[idx].next_sync_ms == now + AUTOSYNC_RESUME_MS
+
+    let idx2 = pace_index(mut sched, "b")
+    sched.paces[idx2].last_sync_ms = 50_000
+    sched.paces[idx2].next_sync_ms = now + 60_000
+    autosync_set_idle_active(mut sched, "b", true, now)
+    assert sched.paces[idx2].next_sync_ms == now + AUTOSYNC_IDLE_FALLBACK_MS
+}
+
+test "intents_ripe_summary excludes blocked queued intents and intents_claim honors max_created_ms" {
+    provide { sqlite.SqliteSys } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        let _ = post.ensure_account(mut db, "a", "A", "imap", "", "a@example.invalid", 1000)?
+        post.exec(mut db, "INSERT INTO remotes(account, provider, enabled, registered_ms, updated_ms) VALUES ('a','gmail',1,0,0)", [])?
+        let m1 = post.in_Mail { account: "a", id: "m1", thread: "t1", sender: "S", address: "s@example.invalid", recipients: "a@example.invalid", cc: "", subject: "S1", date: 1000, text: "hi", html: "", unread: true, starred: false, mailbox: "inbox", files: [] }
+        let m2 = post.in_Mail { account: "a", id: "m2", thread: "t2", sender: "S", address: "s@example.invalid", recipients: "a@example.invalid", cc: "", subject: "S2", date: 1000, text: "hi", html: "", unread: true, starred: false, mailbox: "inbox", files: [] }
+        assert post.in_store(mut db, m1, 1000, true)?
+        assert post.in_store(mut db, m2, 1000, true)?
+        post.exec(mut db, "INSERT INTO copies(cid, account, rid, key, place, uid) VALUES (1,'a',1,'k1','',1), (2,'a',2,'k2','',2)", [])?
+        post.exec(mut db, "INSERT INTO ops(id, kind, verb, at_ms) VALUES (1,'mail','read',1000), (2,'mail','read',1000), (3,'mail','read',20000)", [])?
+        // rid=1 has an uncertain intent followed by an old queued intent (blocked!).
+        post.exec(mut db, "INSERT INTO intents(id, account, op, rid, cid, undo, verb, dest, state, attempt, created_ms)
+            VALUES (1,'a',1,1,1,0,'read','','uncertain',1,1000), (2,'a',2,1,1,0,'unread','','queued',0,2000)", [])?
+        let (cnt0, old0) = post.intents_ripe_summary(mut db, "a", 15000, 50)?
+        assert cnt0 == 0 && old0 is .None
+
+        // rid=2 has a fresh queued intent newer than cutoff (must not be counted as ripe or claimed with cutoff).
+        post.exec(mut db, "INSERT INTO intents(id, account, op, rid, cid, undo, verb, dest, state, attempt, created_ms)
+            VALUES (3,'a',3,2,2,0,'read','','queued',0,20000)", [])?
+        let (cnt1, old1) = post.intents_ripe_summary(mut db, "a", 15000, 50)?
+        assert cnt1 == 0 && old1 == .Some(20000u64)
+        let claimed_early = post.intents_claim(mut db, "a", 10, 25000, 15000)?
+        assert claimed_early.len() == 0
+        let claimed_due = post.intents_claim(mut db, "a", 10, 35000, 25000)?
+        assert claimed_due.len() == 1
+    }
+}
+
+test "gmail_history emits Present without duplicate Placements for newly added messages" {
+    let body = "{\"history\":[{\"id\":\"10\",\"messagesAdded\":[{\"message\":{\"id\":\"g1\",\"threadId\":\"t1\",\"labelIds\":[\"INBOX\",\"UNREAD\"]}}]}],\"historyId\":\"10\"}"
+    let reply = http.FetchReply { status: 200, headers: "", body: std.bytes.of_str(body), final_url: "" }
+    let hist = provider.gmail_history(reply)?
+    assert hist.changes.len() == 1
+    assert match hist.changes[0] { .Present { key, .. } => key == "g1", _ => false }
+}

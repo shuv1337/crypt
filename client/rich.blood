@@ -506,7 +506,7 @@ fn rich_copy_runs(
 }
 
 fn rich_block_cost_in(
-    mut v: ui.slab.View<Act>,
+    mut v: ui.View<Act>,
     doc: paper.Document,
     b: paper.Block,
     extra_ind: f32,
@@ -625,7 +625,7 @@ fn rich_block_cost_in(
 pub fn rich_cost(doc: paper.Document, block: u64) -> u64 {
     if block >= doc.blocks.len() { return 0 }
     let extra = rich_extra_list_ind(doc, block)
-    let v = ui.slab.View.new<Act>(256, 320.0, 600.0)
+    let v = ui.View.new<Act>(256, 320.0, 600.0)
     rich_block_cost_in(mut v, doc, doc.blocks[block], extra, 0, 0)
 }
 
@@ -746,7 +746,7 @@ fn rich_snap_cut(text: str, lo: u64, hi: u64, raw: u64) -> u64 {
 }
 
 fn rich_split_inside_run(
-    mut v: ui.slab.View<Act>,
+    mut v: ui.View<Act>,
     mut doc: paper.Document,
     mut rest: Vec<paper.Block>,
     skip_rest_idx: u64,
@@ -849,7 +849,7 @@ fn rich_split_inside_run(
 }
 
 fn rich_split_inline(
-    mut v: ui.slab.View<Act>,
+    mut v: ui.View<Act>,
     mut doc: paper.Document,
     mut rest: Vec<paper.Block>,
     skip_rest_idx: u64,
@@ -974,7 +974,7 @@ fn rich_pre_nl_valid(doc: paper.Document, b: paper.Block, nl: u32) -> bool {
 }
 
 fn rich_split_pre(
-    mut v: ui.slab.View<Act>,
+    mut v: ui.View<Act>,
     mut doc: paper.Document,
     mut rest: Vec<paper.Block>,
     skip_rest_idx: u64,
@@ -1095,7 +1095,7 @@ fn rich_split_pre(
 }
 
 fn rich_split_table(
-    mut v: ui.slab.View<Act>,
+    mut v: ui.View<Act>,
     mut doc: paper.Document,
     b: paper.Block,
     table: u32,
@@ -1185,7 +1185,7 @@ fn rich_split_table(
 }
 
 fn rich_split_block(
-    mut v: ui.slab.View<Act>,
+    mut v: ui.View<Act>,
     mut doc: paper.Document,
     mut rest: Vec<paper.Block>,
     skip_rest_idx: u64,
@@ -1201,7 +1201,7 @@ fn rich_split_block(
     }
 }
 
-fn rich_exceeds_budget(mut v: ui.slab.View<Act>, doc: paper.Document, b: paper.Block, budget: u64) -> bool {
+fn rich_exceeds_budget(mut v: ui.View<Act>, doc: paper.Document, b: paper.Block, budget: u64) -> bool {
     if b.start >= b.end || b.end.to_u64() > doc.text.len() { return false }
     match b.kind {
         .Pre => {
@@ -1268,7 +1268,7 @@ pub fn rich_more(mut doc: paper.Document, mut rest: Vec<paper.Block>, budget: u6
 fn rich_take(mut doc: paper.Document, mut rest: Vec<paper.Block>, own: u64, budget: u64) -> (u64, u64) {
     let stop = std.num.min<u64>(own, rest.len())
     if stop == 0 { return (0, 0) }
-    let v = ui.slab.View.new<Act>(512, 320.0, 600.0)
+    let v = ui.View.new<Act>(512, 320.0, 600.0)
     let added: u64 = 0
     let idx: u64 = 0
 

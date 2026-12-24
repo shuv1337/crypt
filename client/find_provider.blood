@@ -8,7 +8,7 @@ priv fn search_limits() -> provider.WireLimits {
 
 priv fn search_account(mut db: sqlite.Db, login: SignIn, scope: post.Scope, text: str, limit: u64, by: u64,
                        mut found: post.ServerMatches)
-    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
     let kind = post.remote_gate(mut db, login.account)?
     if (kind == post.RemoteKind.Gmail) != (login.kind == "gmail") { fail post.invalid() }
@@ -27,7 +27,7 @@ priv fn search_account(mut db: sqlite.Db, login: SignIn, scope: post.Scope, text
 }
 
 fn provider_search(mut db: sqlite.Db, sessions: Vec<SignIn>, args: std.json.Value) -> str
-    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError, post.Fault } {
     let (text, scope, limit) = post.search_request(mut db, args)?
     let by = provider.wire_deadline(std.sys.Clock.now(), 30000)
@@ -64,7 +64,7 @@ fn provider_search(mut db: sqlite.Db, sessions: Vec<SignIn>, args: std.json.Valu
 
 fn read_search_hits(mut db: sqlite.Db, mut link: provider.GmailLink, login: SignIn, keys: Vec<str>,
                     reread: bool, by: u64, mut found: post.ServerMatches)
-    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
     let result = Transfer {}
     let size: u64 = 0
@@ -84,7 +84,7 @@ fn read_search_hits(mut db: sqlite.Db, mut link: provider.GmailLink, login: Sign
 
 fn read_folder_hits(mut db: sqlite.Db, mut link: provider.ImapLink, account: str, folder: post.PlaceState,
                     validity: u32, uids: Vec<u32>, limit: u64, by: u64, mut found: post.ServerMatches)
-    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
     if folder.resetting || (folder.validity != 0 && folder.validity != validity) { fail post.stale() }
     let place = provider.ImapPlace { mailbox: folder.remote.clone(), key: folder.key.clone(), validity }
@@ -129,7 +129,7 @@ priv fn google_profile(mut link: provider.GmailLink, login: SignIn)
 /// Validate a named Gmail entry before opening the profile. A Message-ID
 /// and an entry list may overlap, but each copy is refreshed at most once.
 fn lookup_google(mut db: sqlite.Db, login: SignIn, args: std.json.Value) -> str
-    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
     if login.kind != "gmail" { fail post.bad_request("lookUpGmailOnly") }
     if post.remote_gate(mut db, login.account)? != post.RemoteKind.Gmail { fail post.invalid() }
@@ -160,7 +160,7 @@ fn lookup_google(mut db: sqlite.Db, login: SignIn, args: std.json.Value) -> str
 
 priv fn query_google(mut db: sqlite.Db, login: SignIn, text: str, scope: post.Scope, places: Vec<post.PlaceState>,
                      limit: u64, by: u64, mut found: post.ServerMatches)
-    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
     let label = if scope.role == "flagged" { "STARRED" }
         else if scope.role == "all" { "" }
@@ -179,7 +179,7 @@ priv fn query_google(mut db: sqlite.Db, login: SignIn, text: str, scope: post.Sc
 
 priv fn query_imap(mut db: sqlite.Db, login: SignIn, terms: post.q_ParsedSearch, scope: post.Scope,
                    places: Vec<post.PlaceState>, limit: u64, by: u64, mut found: post.ServerMatches)
-    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
     if terms.rejected.len() != 0 || terms.has_attachment || terms.in_roles.len() != 0 ||
             terms.in_labels.len() != 0 || (terms.require_read && terms.require_unread) ||

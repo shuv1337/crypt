@@ -2,7 +2,6 @@ namespace crypt
 
 /// A list request is a regular held message. Keep the exact offer on the
 /// confirmation card, and send only the message's identity to the owner.
-@derive(Clone)
 pub struct ListOffer {
     to: str = ""
     subject: str = ""
@@ -10,7 +9,6 @@ pub struct ListOffer {
     done: bool = false
 }
 
-@derive(Clone)
 pub struct ListRequest {
     key: Key
     message: str

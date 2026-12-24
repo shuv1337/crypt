@@ -2,7 +2,7 @@
 namespace scribe
 
 /// The text column in window points. Moving it or changing its height needs no new shaping.
-pub fn layout(mut e: Editor, mut sh: ui.WindowShell, x: f32, y: f32, width: f32, height: f32) needs { ui.WindowHost } {
+pub fn layout(mut e: Editor, mut sh: ui.Window, x: f32, y: f32, width: f32, height: f32) needs { ui.WindowHost } {
     let left = if std.f32.is_finite(x) { x } else { 0.0 }
     let top = if std.f32.is_finite(y) { y } else { 0.0 }
     e.view = ui.Rect.new(left, top, ui.nonneg_f32(width), ui.nonneg_f32(height))
@@ -19,7 +19,7 @@ fn lay_clamp(value: f32, limit: f32) -> f32 {
 /// the caret's line when a caret move asked for it, and updates the IME cursor. It is cheap
 /// when nothing changed, so every handled event and every frame can end with it.
 /// Only a caret move asks to reveal a line. A wheel scroll survives subsequent frames.
-pub fn relayout(mut e: Editor, mut sh: ui.WindowShell) needs { ui.WindowHost } {
+pub fn relayout(mut e: Editor, mut sh: ui.Window) needs { ui.WindowHost } {
     // Marked text was dropped behind the input method's back (a new document, a host-free edit):
     // the host lets go of its copy, and whatever it sent in the meantime goes with it.
     if e.ime.discard {
@@ -128,7 +128,7 @@ fn lay_copy(e: Editor, old: Para, start: u64, mut rows: LayRows) {
     }
 }
 
-fn lay_wrap(mut e: Editor, sh: ui.WindowShell, reuse: bool) needs { ui.WindowHost } {
+fn lay_wrap(mut e: Editor, sh: ui.Window, reuse: bool) needs { ui.WindowHost } {
     let shown = e.shown.clone()
     let bytes: [u8] = shown
     let ps = lay_paras(shown, e.paras.len() + 1)
@@ -165,14 +165,14 @@ fn lay_wrap(mut e: Editor, sh: ui.WindowShell, reuse: bool) needs { ui.WindowHos
     e.laid_fonts = sh.fontset_rev
 }
 
-fn lay_width(e: Editor, sh: ui.WindowShell, bytes: [u8]) -> f32 needs { ui.WindowHost } {
+fn lay_width(e: Editor, sh: ui.Window, bytes: [u8]) -> f32 needs { ui.WindowHost } {
     if bytes.len == 0 { return 0.0 }
     sh.measure_bytes(bytes, e.font_pt, e.face, bytes[0..0])
 }
 
 /// Bracket a line with bounded, doubling probes. Never shape the whole remaining paragraph
 /// just to find a short prefix. A cluster wider than the column gets a line to itself.
-fn lay_fit(e: Editor, sh: ui.WindowShell, bytes: [u8], start: u64, end: u64) -> u64 needs { ui.WindowHost } {
+fn lay_fit(e: Editor, sh: ui.Window, bytes: [u8], start: u64, end: u64) -> u64 needs { ui.WindowHost } {
     if start == end || e.wrap_w <= MIN_WRAP_W { return end }
     let width = e.wrap_w - WRAP_SLACK
     let lo = start
@@ -223,7 +223,7 @@ fn lay_break(bytes: [u8], start: u64, fit: u64, limit: u64) -> (u64, u64) {
     (end, vis)
 }
 
-fn lay_paragraph(e: Editor, sh: ui.WindowShell, bytes: [u8], p: Para, mut rows: LayRows,
+fn lay_paragraph(e: Editor, sh: ui.Window, bytes: [u8], p: Para, mut rows: LayRows,
     mut run: LayRun) needs { ui.WindowHost } {
     let start = p.start
     loop {
@@ -241,7 +241,7 @@ fn lay_paragraph(e: Editor, sh: ui.WindowShell, bytes: [u8], p: Para, mut rows: 
 }
 
 /// Keep offsets in logical order even when the host's x coordinates run backwards.
-fn lay_shape(e: Editor, sh: ui.WindowShell, bytes: [u8], mut run: LayRun) needs { ui.WindowHost } {
+fn lay_shape(e: Editor, sh: ui.Window, bytes: [u8], mut run: LayRun) needs { ui.WindowHost } {
     run.stops.clear()
     run.stops.push(0)
     let pos: u64 = 0
@@ -265,7 +265,7 @@ fn lay_shape(e: Editor, sh: ui.WindowShell, bytes: [u8], mut run: LayRun) needs 
 
 /// The host replaces committed UTF-16 units, but its candidate panel follows the displayed
 /// caret, including marked text. Reuse the conversion across scrolling and blink frames.
-pub fn ime_sync(mut e: Editor, mut sh: ui.WindowShell) needs { ui.WindowHost } {
+pub fn ime_sync(mut e: Editor, mut sh: ui.Window) needs { ui.WindowHost } {
     if !e.focused {
         ime_reset(mut e, mut sh)
         return
@@ -290,7 +290,7 @@ pub fn ime_sync(mut e: Editor, mut sh: ui.WindowShell) needs { ui.WindowHost } {
 
 /// Release the IME only if this editor held it; another field may already be using it. The
 /// host discards its marked text as the cursor goes down, so nothing is left to let go of.
-pub fn ime_reset(mut e: Editor, mut sh: ui.WindowShell) needs { ui.WindowHost } {
+pub fn ime_reset(mut e: Editor, mut sh: ui.Window) needs { ui.WindowHost } {
     if e.ime.live {
         let _ = sh.set_ime_cursor(ui.ImeCursor.inactive())
         e.ime.live = false
@@ -300,7 +300,7 @@ pub fn ime_reset(mut e: Editor, mut sh: ui.WindowShell) needs { ui.WindowHost } 
 
 /// Puts `text` on the pasteboard and keeps a copy, which is all a windowless shell has.
 /// Returns whether it was written: a cut deletes only then. Empty text writes nothing.
-pub fn clip_write(mut e: Editor, sh: ui.WindowShell, text: str) -> bool needs { ui.WindowHost } {
+pub fn clip_write(mut e: Editor, sh: ui.Window, text: str) -> bool needs { ui.WindowHost } {
     if text.len() == 0 { return false }
     e.clip = text.clone()
     if sh.host_handle() == 0 { return true }
@@ -309,7 +309,7 @@ pub fn clip_write(mut e: Editor, sh: ui.WindowShell, text: str) -> bool needs { 
 
 /// The pasteboard's text, `""` when it holds none: never the kept copy while a host has the
 /// real pasteboard, which another app may have changed.
-pub fn clip_read(e: Editor, sh: ui.WindowShell) -> str needs { ui.WindowHost } {
+pub fn clip_read(e: Editor, sh: ui.Window) -> str needs { ui.WindowHost } {
     if sh.host_handle() == 0 { return e.clip.clone() }
     sh.clipboard_read() ?? ""
 }

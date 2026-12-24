@@ -779,8 +779,7 @@ pub fn dr_reorder_attachments(mut db: sqlite.Db, args: std.json.Value, now_ms: u
 /// without first making 90 MB of base64 and a JSON copy for a 64 MiB file.
 pub fn attach_local(mut db: sqlite.Db, draft: str, revision: Option<i64>, name: str, mime: str, move bytes: Vec<u8>, now_ms: u64)
     -> str needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
-    require_store(mut db)?
-    db.exec("BEGIN IMMEDIATE")?
+    tr_begin(mut db, true)?
     errdefer rollback_quiet(mut db)
     dr_file_revision(mut db, draft, revision)?
     let ordinal = dr_next_slot(mut db, draft)?
@@ -791,6 +790,6 @@ pub fn attach_local(mut db: sqlite.Db, draft: str, revision: Option<i64>, name: 
     out.key("ok")
     dr_take(mut db, draft, id, ordinal, file, now_ms, mut out)?
     out.end_obj()
-    db.exec("COMMIT")?
+    tr_commit(mut db)?
     out.finish()
 }

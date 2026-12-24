@@ -1,0 +1,221 @@
+namespace crypt
+
+fn trail_test_row(id: str) -> Row {
+    Row { kind: RowKind.Thread, key: Key { account: "personal", id: id.clone() }, subject: "About ${id}" }
+}
+
+fn trail_test_shell() -> Shell {
+    let s = Shell {}
+    rows_set(mut s, [trail_test_row("a"), trail_test_row("b")], false)
+    s
+}
+
+fn trail_test_do(mut s: Shell, act: Act) { let _ = reduce(mut s, act) }
+
+/// A press of a side button, as the native hooks report it.
+fn trail_test_press(mut s: Shell, button: i32) {
+    let e = ui.engine.HostEvent { kind: MOUSE_NAV_EVENT, mods: 0, a: button, b: 0, t_ns: 0 }
+    if trail_act(e) is .Some(act) { trail_test_do(mut s, act) }
+}
+
+fn trail_test_reads(s: Shell, id: str) -> bool { s.reader.open && s.reader.key.id == id }
+
+test "side buttons 3 and 4 are Back and Forward, and nothing else is" {
+    let e = ui.engine.HostEvent { kind: MOUSE_NAV_EVENT, mods: 0, a: 3, b: 0, t_ns: 0 }
+    assert trail_act(e) is .Some(.TrailBack)
+    e.a = 4
+    assert trail_act(e) is .Some(.TrailForward)
+    for button in [0i32, 1i32, 2i32, 5i32] {
+        e.a = button
+        assert trail_act(e) is .None
+    }
+    e.a = 3
+    e.kind = ui.engine.EV_DOWN
+    assert trail_act(e) is .None
+}
+
+test "Back leaves a conversation for the list and Forward reads it again, as often as asked" {
+    let s = trail_test_shell()
+    trail_test_do(mut s, Act.OpenRow { row: 1 })
+    for _ in 0..3 {
+        trail_test_press(mut s, 3)
+        assert !s.reader.open
+        trail_test_press(mut s, 3)
+        assert !s.reader.open
+        trail_test_press(mut s, 4)
+        assert trail_test_reads(s, "b") && s.reader.title == "About b" && s.reader.loading
+        trail_test_press(mut s, 4)
+        assert trail_test_reads(s, "b")
+    }
+}
+
+test "Back and Forward with nowhere to go leave everything as it is" {
+    let s = trail_test_shell()
+    s.say("Archived", .Quiet, "Undo", .Nothing, 5000)
+    trail_test_press(mut s, 3)
+    trail_test_press(mut s, 4)
+    assert !s.reader.open && s.notice.on
+    let bare = Shell {}
+    trail_test_press(mut bare, 4)
+    trail_test_press(mut bare, 3)
+    assert !bare.reader.open
+}
+
+test "opening another conversation, by any way, ends what was ahead" {
+    let s = trail_test_shell()
+    trail_test_do(mut s, Act.OpenRow { row: 0 })
+    trail_test_press(mut s, 3)
+    trail_test_do(mut s, Act.OpenRow { row: 1 })
+    trail_test_press(mut s, 4)
+    assert trail_test_reads(s, "b")
+    // Left with Escape: the conversation ahead of the last Back is still not ahead of this.
+    trail_test_do(mut s, Act.Back)
+    trail_test_press(mut s, 4)
+    assert !s.reader.open
+}
+
+test "Back steps out of a search and Forward steps into it again" {
+    let s = trail_test_shell()
+    s.search.query.set("invoice")
+    trail_test_do(mut s, Act.SearchSubmit)
+    rows_set(mut s, [trail_test_row("found")], false)
+    s.list.loading = false
+    trail_test_do(mut s, Act.OpenRow { row: 0 })
+    trail_test_press(mut s, 3)
+    assert !s.reader.open && s.search.open && s.search.asked == "invoice"
+    trail_test_press(mut s, 3)
+    assert !s.search.open && s.search.asked == ""
+    trail_test_press(mut s, 4)
+    assert s.search.open && s.search.asked == "invoice" && s.search.query.value == "invoice" && !s.reader.open
+    trail_test_press(mut s, 4)
+    assert trail_test_reads(s, "found")
+    // Closing the search with Escape goes somewhere else than Back did.
+    trail_test_press(mut s, 3)
+    trail_test_do(mut s, Act.Back)
+    trail_test_press(mut s, 4)
+    assert !s.search.open && !s.reader.open
+}
+
+test "a conversation gone from the list is still read again" {
+    let s = trail_test_shell()
+    trail_test_do(mut s, Act.OpenRow { row: 0 })
+    trail_test_press(mut s, 3)
+    rows_set(mut s, [trail_test_row("b")], false)
+    trail_test_press(mut s, 4)
+    assert trail_test_reads(s, "a")
+}
+
+test "Back and Forward do nothing under a menu or a sheet" {
+    let s = trail_test_shell()
+    trail_test_do(mut s, Act.OpenRow { row: 0 })
+    s.prefs_open = true
+    trail_test_press(mut s, 3)
+    assert s.prefs_open && trail_test_reads(s, "a")
+    s.prefs_open = false
+    trail_test_do(mut s, Act.PaletteOpen)
+    trail_test_press(mut s, 3)
+    assert s.palette.open && trail_test_reads(s, "a")
+    trail_test_do(mut s, Act.PaletteClose)
+    trail_test_press(mut s, 3)
+    assert !s.reader.open
+    s.prefs_open = true
+    trail_test_press(mut s, 4)
+    assert s.prefs_open && !s.reader.open
+    s.prefs_open = false
+    trail_test_press(mut s, 4)
+    assert trail_test_reads(s, "a")
+}
+
+test "Back puts Files away and Forward does not cross it" {
+    let s = trail_test_shell()
+    trail_test_do(mut s, Act.OpenRow { row: 0 })
+    trail_test_press(mut s, 3)
+    trail_test_do(mut s, Act.Shelf { act: .Open })
+    assert shelf_showing(s)
+    trail_test_press(mut s, 4)
+    assert shelf_showing(s)
+    trail_test_press(mut s, 3)
+    assert !s.shelf.open && !s.reader.open
+    trail_test_press(mut s, 4)
+    assert !s.reader.open
+}
+test "going to another place, search field or date ends what was ahead" {
+    for way in 0..3 {
+        let s = trail_test_shell()
+        s.dir.places.push(Place { id: "sent", name: "Sent" })
+        trail_test_do(mut s, Act.OpenRow { row: 0 })
+        trail_test_press(mut s, 3)
+        if way == 0 { trail_test_do(mut s, Act.PlacePick { index: 0 }) }
+        else if way == 1 { trail_test_do(mut s, Act.SearchOpen) }
+        else { list_load(mut s) }
+        trail_test_press(mut s, 4)
+        assert !s.reader.open
+    }
+}
+
+test "Back out of one person's mail is not a search to step into again" {
+    let s = trail_test_shell()
+    s.search.query.set("from:ana@example.invalid")
+    trail_test_do(mut s, Act.SearchSubmit)
+    // The same words were searched for before their mail was asked for.
+    s.search.lens = CorLens {
+        on: true, text: "from:ana@example.invalid", prior_open: true,
+        prior_asked: "from:ana@example.invalid", prior_query: "from:ana@example.invalid"
+    }
+    rows_set(mut s, [trail_test_row("theirs")], false)
+    trail_test_do(mut s, Act.OpenRow { row: 0 })
+    trail_test_press(mut s, 3)
+    trail_test_press(mut s, 3)
+    assert s.search.open && !s.search.lens.on
+    trail_test_press(mut s, 4)
+    assert !s.reader.open && !s.search.lens.on
+}
+
+test "Back lets picked conversations go before it leaves anything" {
+    let s = trail_test_shell()
+    trail_test_do(mut s, Act.OpenRow { row: 0 })
+    trail_test_press(mut s, 3)
+    trail_test_do(mut s, Act.PickRow { row: 1 })
+    assert s.picking()
+    trail_test_press(mut s, 4)
+    assert s.picking() && !s.reader.open
+    trail_test_press(mut s, 3)
+    assert !s.picking()
+    trail_test_press(mut s, 4)
+    assert trail_test_reads(s, "a")
+}
+
+test "Back puts a message being written away, but not from under its own menu" {
+    let s = trail_test_shell()
+    trail_test_do(mut s, Act.OpenRow { row: 0 })
+    s.draft.open = true
+    s.draft.people.target = fid_to()
+    s.draft.people.query = "an"
+    s.draft.people.hits.push(Contact { name: "Ana", address: "ana@example.invalid" })
+    s.focus = fid_to()
+    assert people_visible(s)
+    trail_test_press(mut s, 3)
+    assert s.draft.open
+    dismiss_people(mut s)
+    trail_test_press(mut s, 4)
+    assert s.draft.open
+    trail_test_press(mut s, 3)
+    assert !s.draft.open && trail_test_reads(s, "a")
+}
+
+test "Forward does not cross a look at a file, and takes the keys off search's field" {
+    let s = trail_test_shell()
+    trail_test_do(mut s, Act.OpenRow { row: 0 })
+    trail_test_press(mut s, 3)
+    s.shelf.open = true
+    s.shelf.files.push(ShelfFile { key: s.rows[0].key.clone(), message: "m", part: "p" })
+    s.shelf_look = ShelfLook { phase: SlPhase.Asking, round: s.shelf.round, key: s.rows[0].key.clone(), message: "m", part: "p" }
+    assert shelf_look_up(s)
+    trail_test_press(mut s, 4)
+    assert !s.reader.open
+    s.shelf.open = false
+    s.shelf_look.phase = SlPhase.Closed
+    s.blur_next = false
+    trail_test_press(mut s, 4)
+    assert trail_test_reads(s, "a") && s.blur_next
+}

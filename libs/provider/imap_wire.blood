@@ -456,14 +456,14 @@ fn imapw_parse_paren_flags(bytes: [u8], from: u64, to: u64) -> Option<Vec<str>> 
     let i: u64 = scan_spaces(bytes, s + 1, e - 1)
     while i < e - 1 {
         let j: u64 = i
+        let ok: bool = true
         while j < e - 1 {
             let b: u8 = bytes[j]
             if b == ' ' { break }
-            if b < 0x20 || b == '(' || b == ')' || b == '"' || b == '{' { return .None }
+            if b < 0x20 || b == '(' || b == ')' || b == '"' || b == '{' || b == '[' || b == ']' || b == 0x7f { ok = false }
             j += 1
         }
-        if j == i { return .None }
-        out.push(scan_text(bytes, i, j))
+        if ok && j > i { out.push(scan_text(bytes, i, j)) }
         i = scan_spaces(bytes, j, e - 1)
     }
     .Some(out)
@@ -556,7 +556,33 @@ fn imapw_status_tail(line: [u8], after_status: u64) -> ImapwStatusTail {
         return ImapwStatusTail { code: .Absent, text: "" }
     }
     if line[i] == '[' {
-        let close: u64 = std.bytes.find_byte(line, i + 1, n, ']')
+        let first_close: u64 = std.bytes.find_byte(line, i + 1, n, ']')
+        let close: u64 = first_close
+        let ks: u64 = scan_spaces(line, i + 1, n)
+        if ks + 14 <= n && scan_is(line, ks, ks + 14, "PERMANENTFLAGS") && (ks + 14 == n || line[ks + 14] == ' ') {
+            // Track parenthesized lists (and quoted escapes) only for PERMANENTFLAGS so a malformed
+            // keyword like `OIB-Seen-[Gmail]/All` cannot truncate the list; fall back to first ']'.
+            let p: u64 = ks + 14
+            let depth: u64 = 0
+            let in_q: bool = false
+            while p < n {
+                let b: u8 = line[p]
+                if in_q {
+                    if b == '\\' && p + 1 < n { p += 2; continue }
+                    if b == '"' { in_q = false }
+                } else if b == '"' {
+                    in_q = true
+                } else if b == '(' {
+                    depth += 1
+                } else if b == ')' && depth > 0 {
+                    depth -= 1
+                } else if b == ']' && depth == 0 {
+                    break
+                }
+                p += 1
+            }
+            if p < n { close = p }
+        }
         if close < n {
             let code: ImapCode = imapw_parse_code(line, i + 1, close)
             let ts: u64 = scan_spaces(line, close + 1, n)

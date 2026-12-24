@@ -7,7 +7,6 @@ namespace crypt
 const FIND_TITLE_CHARS: u64 = 24
 
 /// One whitespace-separated token of a search query, with `op` empty when it carries no operator.
-@derive(Clone)
 struct FindToken {
     op: str = ""
     value: str = ""
@@ -167,7 +166,7 @@ fn find_cut(s: str, max_chars: u64) -> str {
     let head_end = n
     let over = false
     for i in 0..n {
-        if !ui.utf8_is_cont(s.byte(i)) {
+        if ui.utf8_is_lead(s.byte(i)) {
             if count == max_chars {
                 head_end = i
                 over = true
@@ -241,7 +240,7 @@ fn find_cut_bytes(flat: str, max_bytes: u64) -> str {
     if flat.len() <= max_bytes { return flat.clone() }
     if max_bytes == 0 { return "" }
     let end = max_bytes
-    while end > 0 && ui.utf8_is_cont(flat.byte(end)) { end -= 1 }
+    while end > 0 && !ui.utf8_is_lead(flat.byte(end)) { end -= 1 }
     while end > 0 && flat.byte(end - 1) == ' ' { end -= 1 }
     if end == 0 { "" } else { flat[0..end].clone() }
 }
@@ -318,7 +317,7 @@ pub fn find_flat(text: str, max_bytes: u64) -> str {
         idx -= 1
     }
     let end = room
-    while end > 0 && ui.utf8_is_cont(flat.byte(end)) { end -= 1 }
+    while end > 0 && !ui.utf8_is_lead(flat.byte(end)) { end -= 1 }
     while end > 0 && flat.byte(end - 1) == ' ' { end -= 1 }
     if end == 0 { return "…" }
     let out = std.text.with_capacity(end + 3)

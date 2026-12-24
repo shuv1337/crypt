@@ -1,6 +1,5 @@
 namespace crypt
 
-@derive(Clone)
 pub struct ImapFolder {
     name: str
     role: str

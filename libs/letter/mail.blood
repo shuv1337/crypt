@@ -38,7 +38,7 @@ pub const FOLD_AT: u64 = 78
 pub const MAX_DATE_MS: u64 = 253_402_300_799_999
 
 /// A file a message carries.
-@derive(Eq, Clone)
+@derive(Eq)
 pub struct Attachment {
     /// The file name, safe to show and to save under (`safe_name`); `unnamed part` when the
     /// message names none.
@@ -60,7 +60,7 @@ pub struct Attachment {
 /// One message, read (`decode`) or to be written (`encode`). Address fields are RFC 5322
 /// address lists as text, names decoded: `Ana Li <ana@x.example>, bo@y.example`, a name that
 /// holds a comma or other special written in double quotes.
-@derive(Eq, Clone)
+@derive(Eq)
 pub struct Mail {
     /// The From mailbox's display name; the address itself when From carries no name. `decode`
     /// of a From that holds no mailbox at all (a bounce's `MAILER-DAEMON`) keeps what it says
@@ -112,7 +112,7 @@ pub struct Mail {
 }
 
 /// One mailbox of an address list.
-@derive(Eq, Clone)
+@derive(Eq)
 pub struct Address {
     /// The display name, decoded; empty when the mailbox has none.
     name: str
@@ -131,7 +131,7 @@ pub struct Stamp {
 
 /// One header field as it stands in a message: for the headers `Mail` does not model
 /// (List-Unsubscribe, Delivered-To, Authentication-Results and the rest).
-@derive(Eq, Clone)
+@derive(Eq)
 pub struct Field {
     /// The name as written.
     name: str

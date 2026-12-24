@@ -7,15 +7,15 @@ fn photo_settings_h(s: Shell, inner: f32) -> f32 {
     HEADING_H + PRF_NOTE_Y + prf_note_h(inner) + 6.0 + PRF_ACCOUNT_H
 }
 
-fn photo_settings(s: Shell, k: Look, inner: f32, mut v: ui.slab.View<Act>) {
+fn photo_settings(s: Shell, k: Look, inner: f32, mut v: ui.View<Act>) {
     if !s.photos.local { return }
     prf_heading(k, "images", "Images", mut v)
     prf_switch(s, k, "automatic-images", "Load images automatically", "Loading images can tell senders you opened their mail.",
         prf_note_h(inner), s.dir.auto_images, photo_toggle(s), mut v)
-    let cell = v.col("image-senders", .Fill, .Fixed(PRF_ACCOUNT_H), 0.0)
-    let box = v.stack("row", .Fill, .Fill)
+    let cell = v.open_col("image-senders", ui.Box { w: .Fill, h: .Fixed(PRF_ACCOUNT_H), gap: 0.0 })
+    let box = v.open_stack("row", ui.Box { w: .Fill, h: .Fill })
     let id = hit(mut v, "senders", "Manage image senders", ui.Color.clear(), k.sheet_lift, s.hover, R_SHEET_ROW, .Photos { step: .Senders })
-    let row = v.aligned("words", .Fill, .Fill, 8.0, .Center)
+    let row = v.open_row("words", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center })
     v.decorative()
     line(mut v, "label", "Manage image senders…", .Fill, LH_CONTROL, font(PT_CONTROL, ui.FACE_REGULAR),
         if id == s.hover { k.text } else { k.muted })
@@ -38,10 +38,10 @@ fn photo_always(s: Shell, m: Message, sender: str) -> Act {
 
 /// The keys to a message's pictures, over its text. When only the quoted history has any they stand beside its key
 /// (`rd_quote_key`): over the text they would push all of it down as the history opens.
-fn photo_controls(s: Shell, k: Look, m: Message, room: f32, mut v: ui.slab.View<Act>) {
+fn photo_controls(s: Shell, k: Look, m: Message, room: f32, mut v: ui.View<Act>) {
     if !photo_offered(s, m) || photo_quoted(m) { return }
-    let row = v.aligned("images", .Fill, .Fixed(40.0), 8.0, .Center)
-    v.pad(insets(0.0, 4.0, 0.0, 0.0))
+    let row = v.open_row("images", ui.Box { w: .Fill, h: .Fixed(40.0), gap: 8.0, align: .Center })
+    paper.v_pad(mut v, insets(0.0, 4.0, 0.0, 0.0))
     photo_keys(s, k, m, room, mut v)
     v.end(move row)
 }
@@ -49,7 +49,7 @@ fn photo_controls(s: Shell, k: Look, m: Message, room: f32, mut v: ui.slab.View<
 fn photo_offered(s: Shell, m: Message) -> bool { s.photos.local && pic_reads(m) && photo_present(m) }
 
 /// Those keys, in the open row, which has `room` for them.
-fn photo_keys(s: Shell, k: Look, m: Message, room: f32, mut v: ui.slab.View<Act>) {
+fn photo_keys(s: Shell, k: Look, m: Message, room: f32, mut v: ui.View<Act>) {
     let enabled = photo_enabled(m)
     let sender = photo_sender(m)
     let _ = key_button_in(mut v, "once", if enabled { "Hide images" } else { "Show images" }, 28.0, s, k, photo_once(s, m))

@@ -16,25 +16,25 @@ pub fn mail_tabs_visible(s: Shell) -> bool {
     !s.draft.open && !s.search.open && !shelf_showing(s) && !reader_preview_up(s) && !s.reader.open
 }
 
-pub fn ui_mail_draw(s: Shell, mut v: ui.slab.View<Act>) {
+pub fn ui_mail_draw(s: Shell, mut v: ui.View<Act>) {
     let k = s.look()
     let m = metrics(s)
-    let root = v.stack("root", .Fill, .Fill)
-    v.style(ui.slab.Style { fill_color: .Some(k.canvas) })
+    let root = v.open_stack("root", ui.Box { w: .Fill, h: .Fill })
+    paper.v_style(mut v, ui.Style { bg: .Some(k.canvas) })
     draw_keys(s, mut v)
-    let frame = v.col("frame", .Fill, .Fill, 0.0)
+    let frame = v.open_col("frame", ui.Box { w: .Fill, h: .Fill, gap: 0.0 })
     if mail_tabs_visible(s) {
         ui_mail_band(mut v, s, k, m)
         ui_mail_tabs(mut v, s, k, m)
     } else {
         pane_band(mut v, s, k, m)
     }
-    let body = v.row("body", .Fill, .Fill, 0.0)
+    let body = v.open_row("body", ui.Box { w: .Fill, h: .Fill, gap: 0.0 })
     v.spacer("lead", .Fixed(m.tray.x), .Fill)
-    let tray = v.stack("tray", .Fixed(m.tray.w), .Fixed(m.tray.h))
+    let tray = v.open_stack("tray", ui.Box { w: .Fixed(m.tray.w), h: .Fixed(m.tray.h) })
     let tk = tone_tray(s, m, k)
-    v.style(ui.slab.Style {
-        fill_color: .Some(tk.tray), border_w: 1.0, border_color: .Some(tk.tray_edge)
+    paper.v_style(mut v, ui.Style {
+        bg: .Some(tk.tray), border_w: 1.0, border: .Some(tk.tray_edge)
         radius: R_KEY, clip_children: true
     })
     pane_tray_body(s, k, m, mut v)
@@ -52,14 +52,14 @@ pub fn ui_mail_draw(s: Shell, mut v: ui.slab.View<Act>) {
 /// Top-pinned header band holding the brand wordmark (or folders key when narrow), the wide
 /// flat `Search mail…  ⌘K` bar centered over the inbox, a Compose button when the sidebar is
 /// collapsed, and Settings on the right.
-fn ui_mail_band(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics) {
-    let band = v.aligned("band", .Fill, .Fixed(BAND), 0.0, .Center)
+fn ui_mail_band(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics) {
+    let band = v.open_row("band", ui.Box { w: .Fill, h: .Fixed(BAND), gap: 0.0, align: .Center })
     if m.nav > 0.0 {
         let lead_pad = std.num.max<f32>(GUTTER + 14.0, s.controls_end + 8.0)
         let brand_w = ui.nonneg_f32(m.tray.x - lead_pad - 8.0)
         let right_pad = GUTTER + 10.0
-        v.pad(insets(lead_pad, 0.0, right_pad, 0.0))
-        let brand = v.aligned("brand", .Fixed(brand_w), .Fill, 0.0, .Center)
+        paper.v_pad(mut v, insets(lead_pad, 0.0, right_pad, 0.0))
+        let brand = v.open_row("brand", ui.Box { w: .Fixed(brand_w), h: .Fill, gap: 0.0, align: .Center })
         if brand_w >= 48.0 {
             line(mut v, "name", "Crypt", .Fill, PANE_TAB_LH, font(PT_TAB, ui.FACE_SEMIBOLD), k.text)
         }
@@ -85,7 +85,7 @@ fn ui_mail_band(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics) {
         let compose_w: f32 = if !can_compose { 0.0 } else if show_compose_text { 108.0 + 8.0 } else { PANE_KEY + 8.0 }
         let search_room = ui.nonneg_f32(usable - PANE_KEY - 8.0 - compose_w - PANE_KEY - 8.0)
         let search_w = std.num.min<f32>(MAIL_SEARCH_MAX, search_room)
-        v.pad(insets(lead_pad, 0.0, right_pad, 0.0))
+        paper.v_pad(mut v, insets(lead_pad, 0.0, right_pad, 0.0))
 
         let count_s = fmt_count(s.dir.inbox_unread)
         let said = if s.dir.inbox_unread > 0 { "Folders, ${count_s} unread in the inbox" } else { "Folders" }
@@ -120,7 +120,7 @@ fn mail_tab_width(name: str) -> f32 {
 /// 36 px strip directly beneath `BAND`, aligned with the tray: left-aligned flat underline
 /// category tabs (2 px `k.accent` bottom rule on the active tab, regular-weight label) and a
 /// quiet right-aligned unread count.
-fn ui_mail_tabs(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics) {
+fn ui_mail_tabs(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics) {
     let inset: f32 = 12.0
     let inner_w = ui.nonneg_f32(m.tray.w - 2.0 * inset)
     let tabs = tabs_list(s)
@@ -135,8 +135,8 @@ fn ui_mail_tabs(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics) {
     let unread_w: f32 = if show_unread { std.num.min<f32>(unread_cap, pane_guess_w(unread, PT_META) + 16.0) } else { 0.0 }
     let tabs_room = ui.nonneg_f32(inner_w - unread_w)
 
-    let bar = v.aligned("tabbar", .Fill, .Fixed(MAIL_TABS_H), 0.0, .Center)
-    v.pad(insets(m.tray.x + inset, 0.0, GUTTER + inset, 0.0))
+    let bar = v.open_row("tabbar", ui.Box { w: .Fill, h: .Fixed(MAIL_TABS_H), gap: 0.0, align: .Center })
+    paper.v_pad(mut v, insets(m.tray.x + inset, 0.0, GUTTER + inset, 0.0))
 
     if n == 0 {
         let raw_title = if s.list.title != "" { s.list.title.clone() } else { "Inbox" }
@@ -145,13 +145,13 @@ fn ui_mail_tabs(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics) {
         let fitted = middle_fit(title, pane_guess_w(title, PT_CONTROL), w)
         line(mut v, "place", fitted, .Fixed(w), PANE_WORDS_LH, font(PT_CONTROL, ui.FACE_MEDIUM), k.text)
     } else if track_w <= tabs_room {
-        let strip = v.aligned("tabs", .Fixed(track_w), .Fill, 0.0, .Center)
+        let strip = v.open_row("tabs", ui.Box { w: .Fixed(track_w), h: .Fill, gap: 0.0, align: .Center })
         for i in 0..n {
             let t = tabs[i]
             let current = t.on
             let w = mail_tab_width(t.name)
-            let cell = v.col_ix(i, .Fixed(w), .Fill, 0.0)
-            let box = v.stack("tab", .Fill, .Fill)
+            let cell = v.open_col_ix(i, ui.Box { w: .Fixed(w), h: .Fill, gap: 0.0 })
+            let box = v.open_stack("tab", ui.Box { w: .Fill, h: .Fill })
             if current {
                 let _ = v.paint_rect(ui.PaintRect {
                     at: ui.Rect.new(10.0, 0.0, ui.nonneg_f32(w - 20.0), 2.0)
@@ -162,7 +162,7 @@ fn ui_mail_tabs(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics) {
             let active = if current { ", selected" } else { "" }
             let id = pane_hit(mut v, "pick", "${t.name}${band_tab_kind(t)}${count}${active}",
                 ui.Color.clear(), ui.Color.clear(), s.hover, 0.0, Act.TabPick { index: i })
-            let words = v.aligned("words", .Fill, .Fill, 0.0, .Center)
+            let words = v.open_row("words", ui.Box { w: .Fill, h: .Fill, gap: 0.0, align: .Center })
             v.decorative()
             let name = middle_fit(t.name, pane_guess_w(t.name, PT_CONTROL), ui.nonneg_f32(w - 24.0))
             line(mut v, "name", name, .Fill, PANE_WORDS_LH, font_mid(PT_CONTROL, ui.FACE_REGULAR),

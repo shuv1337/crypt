@@ -46,18 +46,18 @@ fn dock_under(s: Shell, m: Metrics, x: f32, y: f32) -> bool {
     dock_show(s, m) && dock_box(s, m).contains(x, y)
 }
 
-fn dock_ask(s: Shell, k: Look, m: Metrics, mut v: ui.slab.View<Act>) {
-    let inner = v.stack("ask", .Fill, .Fill)
+fn dock_ask(s: Shell, k: Look, m: Metrics, mut v: ui.View<Act>) {
+    let inner = v.open_stack("ask", ui.Box { w: .Fill, h: .Fill })
     let id = pane_hit(mut v, "open", "Search or run a command", k.well_sheet, k.key_hover,
         s.hover, R_FLOAT - DOCK_PAD, Act.PaletteOpen)
-    let row = v.aligned("prompt", .Fill, .Fill, 9.0, .Center)
+    let row = v.open_row("prompt", ui.Box { w: .Fill, h: .Fill, gap: 9.0, align: .Center })
     v.decorative()
-    v.pad(insets(11.0, 0.0, 6.0, 0.0))
+    paper.v_pad(mut v, insets(11.0, 0.0, 6.0, 0.0))
     let ink = if id == s.hover { k.text } else { k.muted }
     symbol(mut v, "search", "magnifyingglass", 16.0, 14.0, ink)
     let words = if m.list.w >= 327.0 { "Search or run a command" } else { "Commands" }
     line(mut v, "name", words, .Fill, PANE_WORDS_LH, font(PT_CONTROL, ui.FACE_REGULAR), ink)
-    let caps = v.aligned("caps", .Hug, .Fill, 4.0, .Center)
+    let caps = v.open_row("caps", ui.Box { w: .Hug, h: .Fill, gap: 4.0, align: .Center })
     keycap(mut v, "mod", "⌘", k)
     keycap(mut v, "k", "K", k)
     v.end(move caps)
@@ -65,17 +65,17 @@ fn dock_ask(s: Shell, k: Look, m: Metrics, mut v: ui.slab.View<Act>) {
     v.end(move inner)
 }
 
-fn draw_dock(s: Shell, k: Look, m: Metrics, mut v: ui.slab.View<Act>) {
+fn draw_dock(s: Shell, k: Look, m: Metrics, mut v: ui.View<Act>) {
     if !dock_show(s, m) { return }
     let at = dock_box(s, m)
-    let place = v.col("actions", .Fill, .Fill, 0.0)
-    v.style(ui.slab.Style { overlay: true, blocks_input: false, fill_color: .Some(ui.Color.clear()) })
-    v.pad(insets(at.x, at.y, ui.nonneg_f32(m.width - at.x - at.w), 0.0))
-    let bar = v.aligned("bar", .Fixed(at.w), .Fixed(at.h), 0.0, .Center)
+    let place = v.open_col("actions", ui.Box { w: .Fill, h: .Fill, gap: 0.0 })
+    paper.v_style(mut v, ui.Style { overlay: true, blocks_input: false, bg: .Some(ui.Color.clear()) })
+    paper.v_pad(mut v, insets(at.x, at.y, ui.nonneg_f32(m.width - at.x - at.w), 0.0))
+    let bar = v.open_row("bar", ui.Box { w: .Fixed(at.w), h: .Fixed(at.h), gap: 0.0, align: .Center })
     let st = float_style(k)
-    v.style(ui.slab.Style {
-        pad: ui.slab.Insets.xy(DOCK_PAD, DOCK_PAD)
-        transition: .Some(ui.motion.Spring { duration: 0.19, bounce: 0.0 })
+    paper.v_style(mut v, ui.Style {
+        pad: ui.Insets.xy(DOCK_PAD, DOCK_PAD)
+        transition: .Curve(ui.motion.Spring { duration: 0.19, bounce: 0.0 })
         ..st
     })
     if s.picking() {

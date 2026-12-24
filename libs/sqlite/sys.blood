@@ -1,0 +1,107 @@
+/// Every raw SQLite C call in one place: the `extern service`, open flags and result codes.
+/// `shim.c` wraps the calls whose C signature cannot be written safely from Blood (transient
+/// text/blob binds with an explicit length, mutex-checked column reads, multi-statement exec).
+///
+/// `shareable`: SQLite is built `SQLITE_THREADSAFE=1` and every handle `OPEN_FULLMUTEX`; each
+/// `Db`/`Stmt` is one linear owner, and `shim.c` holds a connection's recursive mutex across each
+/// column observation, so a worker may call these C functions on handles it owns.
+namespace sqlite;
+
+priv const SQLITE_OK: i32 = 0;
+priv const SQLITE_ROW: i32 = 100;
+priv const SQLITE_DONE: i32 = 101;
+
+priv const OPEN_READONLY: i32 = 0x00000001;
+priv const OPEN_READWRITE: i32 = 0x00000002;
+priv const OPEN_CREATE: i32 = 0x00000004;
+priv const OPEN_MEMORY: i32 = 0x00000080;
+priv const OPEN_FULLMUTEX: i32 = 0x00010000;
+priv const OPEN_NOFOLLOW: i32 = 0x01000000;
+priv const OPEN_EXRESCODE: i32 = 0x02000000;
+
+/// Error codes returned by `blood_sqlite_col_*` (non-negative values are lengths or booleans).
+priv const COL_NO_ROW: i32 = -1;
+priv const COL_OUT_OF_RANGE: i32 = -2;
+priv const COL_TYPE_MISMATCH: i32 = -3;
+priv const COL_NOMEM: i32 = -4;
+priv const COL_BAD_UTF8: i32 = -6;
+
+pub shareable extern service SqliteSys {
+    priv fn serialized(db: u64) -> i32 = "blood_sqlite_serialized";
+    priv fn memory_used() -> i64 = "sqlite3_memory_used";
+    priv fn read_guard(db: u64, on: i32) -> i32 = "blood_sqlite_read_guard";
+    priv fn open(path: std.ffi.CStr, flags: i32, mut rc: i32) -> u64 = "blood_sqlite_open";
+    priv fn close(db: u64) -> i32 = "blood_sqlite_close";
+    priv fn harden(db: u64) -> i32 = "blood_sqlite_harden";
+    priv fn busy_timeout(db: u64, ms: i32) -> i32 = "blood_sqlite_busy_timeout";
+    priv fn extended_result_codes(db: u64, on: i32) -> i32 = "blood_sqlite_extended_result_codes";
+    priv fn exec(db: u64, sql: [u8], mut err_base: u32) -> i32 = "blood_sqlite_exec";
+    priv fn vacuum_into(db: u64, dest: std.ffi.CStr) -> i32 = "blood_sqlite_vacuum_into";
+    priv fn prepare(db: u64, sql: [u8], mut rc: i32, mut err_base: u32) -> u64 = "blood_sqlite_prepare";
+    priv fn stmt_readonly(st: u64) -> i32 = "blood_sqlite_stmt_readonly";
+    priv fn finalize(st: u64) -> i32 = "blood_sqlite_finalize";
+    priv fn step(st: u64) -> i32 = "sqlite3_step";
+    priv fn reset(st: u64) -> i32 = "sqlite3_reset";
+    priv fn bind_int64(st: u64, index: i32, value: i64) -> i32 = "sqlite3_bind_int64";
+    priv fn bind_double(st: u64, index: i32, value: f64) -> i32 = "sqlite3_bind_double";
+    priv fn bind_text(st: u64, index: i32, bytes: [u8]) -> i32 = "blood_sqlite_bind_text";
+    priv fn bind_blob(st: u64, index: i32, bytes: [u8]) -> i32 = "blood_sqlite_bind_blob";
+    priv fn bind_null(st: u64, index: i32) -> i32 = "sqlite3_bind_null";
+    priv fn column_count(st: u64) -> i32 = "sqlite3_column_count";
+    priv fn col_is_null(st: u64, col: u32) -> i32 = "blood_sqlite_col_is_null";
+    priv fn col_int64(st: u64, col: u32, mut out: i64) -> i32 = "blood_sqlite_col_int64";
+    priv fn col_double(st: u64, col: u32, mut out: f64) -> i32 = "blood_sqlite_col_double";
+    priv fn col_text_cstr(st: u64, col: u32, mut status: i32) -> Option<str> = "blood_sqlite_col_text_cstr";
+    priv fn col_name_cstr(st: u64, col: u32, mut status: i32) -> Option<str> = "blood_sqlite_col_name_cstr";
+    priv fn col_text_copy(st: u64, col: u32, mut out: [u8]) -> i32 = "blood_sqlite_col_text_copy";
+    priv fn col_blob_len(st: u64, col: u32) -> i32 = "blood_sqlite_col_blob_len";
+    priv fn col_blob_copy(st: u64, col: u32, mut out: [u8]) -> i32 = "blood_sqlite_col_blob_copy";
+    priv fn errmsg_copy(db: u64, mut out: [u8]) -> i32 = "blood_sqlite_errmsg_copy";
+    priv fn errstr_copy(code: i32, mut out: [u8]) -> i32 = "blood_sqlite_errstr_copy";
+    priv fn error_offset(db: u64) -> i32 = "blood_sqlite_error_offset";
+    priv fn extended_errcode(db: u64) -> i32 = "blood_sqlite_extended_errcode";
+    priv fn changes(db: u64) -> i64 = "blood_sqlite_changes";
+    priv fn last_insert_rowid(db: u64) -> i64 = "blood_sqlite_last_insert_rowid";
+}
+
+/// Whether `sql` holds a NUL byte; every C entry point here takes an explicit length, but SQL
+/// with an interior NUL is not one statement and paths are NUL-terminated.
+priv fn no_nul(s: str) -> bool { std.bytes.count_byte(s, 0u8) == 0u64 }
+
+priv fn exec_sql(db: u64, sql: str) -> () needs { SqliteSys } fails { SqliteError } {
+    if !no_nul(sql) { fail own_error(ErrorKind.Sql { primary: 21u32 }, "SQL contains a NUL byte") }
+    let base: u32 = 0u32;
+    let rc: i32 = SqliteSys.exec(db, sql, mut base);
+    if rc != SQLITE_OK { fail error_of_at(db, rc, base) }
+}
+
+priv fn prepare_sql(db: u64, sql: str) -> u64 needs { SqliteSys } fails { SqliteError } {
+    if !no_nul(sql) { fail own_error(ErrorKind.Sql { primary: 21u32 }, "SQL contains a NUL byte") }
+    let rc: i32 = SQLITE_OK;
+    let base: u32 = 0u32;
+    let st: u64 = SqliteSys.prepare(db, sql, mut rc, mut base);
+    if rc != SQLITE_OK {
+        if st != 0u64 { let _ = SqliteSys.finalize(st) }
+        fail error_of_at(db, rc, base)
+    }
+    if st == 0u64 { fail error_of(db, 21i32) }
+    st
+}
+
+/// Namespace-scope bridges so companion methods on `Db`/`Stmt` can call `priv` `SqliteSys` ops.
+@inline priv fn sys_close(db: u64) -> i32 needs { SqliteSys } { SqliteSys.close(db) }
+@inline priv fn sys_vacuum_into(db: u64, dest: std.ffi.CStr) -> i32 needs { SqliteSys } { SqliteSys.vacuum_into(db, dest) }
+@inline priv fn sys_changes(db: u64) -> i64 needs { SqliteSys } { SqliteSys.changes(db) }
+@inline priv fn sys_last_insert_rowid(db: u64) -> i64 needs { SqliteSys } { SqliteSys.last_insert_rowid(db) }
+@inline priv fn sys_bind_int64(st: u64, index: i32, value: i64) -> i32 needs { SqliteSys } { SqliteSys.bind_int64(st, index, value) }
+@inline priv fn sys_bind_double(st: u64, index: i32, value: f64) -> i32 needs { SqliteSys } { SqliteSys.bind_double(st, index, value) }
+@inline priv fn sys_bind_text(st: u64, index: i32, bytes: [u8]) -> i32 needs { SqliteSys } { SqliteSys.bind_text(st, index, bytes) }
+@inline priv fn sys_bind_blob(st: u64, index: i32, bytes: [u8]) -> i32 needs { SqliteSys } { SqliteSys.bind_blob(st, index, bytes) }
+@inline priv fn sys_bind_null(st: u64, index: i32) -> i32 needs { SqliteSys } { SqliteSys.bind_null(st, index) }
+@inline priv fn sys_step(st: u64) -> i32 needs { SqliteSys } { SqliteSys.step(st) }
+@inline priv fn sys_reset(st: u64) -> i32 needs { SqliteSys } { SqliteSys.reset(st) }
+@inline priv fn sys_finalize(st: u64) -> i32 needs { SqliteSys } { SqliteSys.finalize(st) }
+@inline priv fn sys_column_count(st: u64) -> i32 needs { SqliteSys } { SqliteSys.column_count(st) }
+@inline priv fn sys_col_is_null(st: u64, col: u32) -> i32 needs { SqliteSys } { SqliteSys.col_is_null(st, col) }
+@inline priv fn sys_col_int64(st: u64, col: u32, mut out: i64) -> i32 needs { SqliteSys } { SqliteSys.col_int64(st, col, mut out) }
+@inline priv fn sys_col_double(st: u64, col: u32, mut out: f64) -> i32 needs { SqliteSys } { SqliteSys.col_double(st, col, mut out) }

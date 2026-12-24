@@ -107,14 +107,14 @@ priv fn microsoft_browser(listener: std.os.Fd, mut attempt: provider.MsAttempt, 
 fn microsoft_connect(mut db: sqlite.Db, mut logins: Vec<SignIn>, move entry: MicrosoftSignIn, profile_dir: str, demo: bool,
                      rx: std.sync.Channel<Work>, tx: std.sync.Sink<MailEvent>, host: u64,
                      svc_replies: std.sync.Sink<depot.Reply>) -> str
-    needs { NativeKeychain, provider.MailWire, sqlite.SqliteSys, std.sys.Net, std.sys.Poll, std.sys.Time, std.sys.Random, std.sys.Clock, MailWake } {
+    needs { NativeKeychain, provider.MailWire, sqlite.SqliteSys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, MailWake } {
     let address = entry.address.clone()
     if demo || host == 0 || entry.ticket == 0 || !letter.mailbox_valid(address) || !login_part(address, 320) {
         return microsoft_error("MsRedeem")
     }
     if !provider.ms_client_id_ok(entry.app) { return microsoft_error("MsApp") }
-    let path = post.path_state(mut db) catch { _ => return microsoft_error("Storage") }
-    if path.path == "Offline" { return microsoft_error("Offline") }
+    let path = post.path_state(db)
+    if path.offline() { return microsoft_error("Offline") }
     if path.limited() { return microsoft_error("Limited") }
     let server: str = provider.MS_IMAP_HOST.clone()
     let user = std.text.ascii_lower_str(address)
@@ -145,7 +145,7 @@ fn microsoft_connect(mut db: sqlite.Db, mut logins: Vec<SignIn>, move entry: Mic
         break
     }
     if slot >= LOGIN_LIMIT { return microsoft_error("Full") }
-    let listener = std.sys.Net.listen(0x7f000001, 0, 8) catch { _ => return microsoft_error("Loopback") }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 }) catch { _ => return microsoft_error("Loopback") }
     let port = std.sys.Net.local_port(listener) catch { _ => 0u16 }
     let tenant = if entry.tenant != "" { entry.tenant.clone() } else { "common" }
     let attempt = provider.ms_begin_scoped(entry.app, tenant, port, address, true, profile_dir != "") catch {

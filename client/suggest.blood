@@ -43,7 +43,6 @@ pub enum SuggestAction { Feed, Other, Important, Keep, Leave }
 pub enum SuggestSplit { Important, Feed, Other }
 
 /// One suggestion as the service lists it (the wire's `Recommendation`).
-@derive(Clone)
 pub struct SuggestRec {
     /// The service's own name for it: its kind, its account and its sender.
     id: str = ""
@@ -77,7 +76,6 @@ pub struct SuggestRec {
 }
 
 /// What the service says it has learned about one sender (the wire's `SenderInsight`).
-@derive(Clone)
 pub struct SuggestInsight {
     domain: str = ""
     /// Its score in millionths, and whether other senders of the domain were weighed into it.
@@ -93,14 +91,12 @@ pub enum SuggestLearned { Unasked, Asking, Here, Failed }
 
 /// A suggestion a change is on its way for: not listed until the service has kept the change
 /// or refused it, or its own list no longer has the suggestion.
-@derive(Clone)
 pub struct SuggestGone {
     id: str = ""
     account: str = ""
 }
 
 /// What a round of reads covers: the place it was begun for and that place's accounts.
-@derive(Clone)
 pub struct SuggestCover {
     /// `MailList.scope` as it was.
     scope: str = ""
@@ -112,7 +108,6 @@ pub struct SuggestCover {
 }
 
 /// One request of the menu, and what its answer means.
-@derive(Clone)
 pub enum SuggestAsk {
     /// Recommendations, for the round `round`. `account` is "" for every account's.
     Read { round: u64, account: str }
@@ -126,7 +121,6 @@ pub enum SuggestAsk {
 
 /// One step of the menu. A step names its suggestion by the service's id, never by a row's
 /// number: the list can be read again between a row's drawing and its press.
-@derive(Clone)
 pub enum SuggestStep {
     /// Open the menu on the suggestions for the place on screen, read anew.
     Open

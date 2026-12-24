@@ -112,7 +112,7 @@ fn photo_worker(rx: std.sync.Channel<PhotoJob>, tx: std.sync.Sink<PhotoReply>, h
         let job = try { rx.recv()? } catch { std.sync.ChannelClosed {} => break }
         let result = photo_read(path, host != 0, move job)
         if tx.send(move result) is .Err(_) { break }
-        if host != 0 { let _ = MailWake.post(host, ui.EV_TICK.to_u64(), 0, 0, 0) }
+        if host != 0 { let _ = MailWake.post(host, ui.engine.EV_TICK.to_u64(), 0, 0, 0) }
     }
 }
 
@@ -170,6 +170,6 @@ fn photo_looker(rx: std.sync.Channel<PhotoLook>, tx: std.sync.Sink<PhotoKnown>, 
         if parts && look.original && mail != "" { photo_parts(mail, look, mut sizes) ?? () }
         let PhotoLook { epoch, version, message, names, .. } = move look
         if tx.send(PhotoKnown { epoch, version, message, names, sizes, was }) is .Err(_) { break }
-        if host != 0 { let _ = MailWake.post(host, ui.EV_TICK.to_u64(), 0, 0, 0) }
+        if host != 0 { let _ = MailWake.post(host, ui.engine.EV_TICK.to_u64(), 0, 0, 0) }
     }
 }

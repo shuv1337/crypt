@@ -1,8 +1,9 @@
 Package {
     name: "depot"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio]
     ffi: .Some { value: Ffi {} }
     deps: [
-        Dep { name: "http", allow_ffi: true }
-        Dep { name: "ws", allow_ffi: true }
+        Dep { name: "http", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }

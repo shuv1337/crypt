@@ -28,18 +28,18 @@ pub fn fid_search() -> ui.Id { root_id().child("frame").child("band").child("sea
 /// The whole window. The chain `root` > `frame` > `body` > `tray` is the mount contract
 /// (tokens.blood `tray_id`); the notice and the sheets are later children of the root stack, so
 /// they stand over the frame.
-pub fn draw_root(s: Shell, mut v: ui.slab.View<Act>) {
+pub fn draw_root(s: Shell, mut v: ui.View<Act>) {
     let k = s.look()
     let m = metrics(s)
-    let root = v.stack("root", .Fill, .Fill)
-    v.style(ui.slab.Style { fill_color: .Some(k.canvas) })
+    let root = v.open_stack("root", ui.Box { w: .Fill, h: .Fill })
+    paper.v_style(mut v, ui.Style { bg: .Some(k.canvas) })
     draw_keys(s, mut v)
-    let frame = v.col("frame", .Fill, .Fill, 0.0)
+    let frame = v.open_col("frame", ui.Box { w: .Fill, h: .Fill, gap: 0.0 })
     pane_band(mut v, s, k, m)
-    let body = v.row("body", .Fill, .Fill, 0.0)
+    let body = v.open_row("body", ui.Box { w: .Fill, h: .Fill, gap: 0.0 })
     v.spacer("lead", .Fixed(m.tray.x), .Fill)
-    let tray = v.stack("tray", .Fixed(m.tray.w), .Fixed(m.tray.h))
-    v.style(tray_style(tone_tray(s, m, k)))
+    let tray = v.open_stack("tray", ui.Box { w: .Fixed(m.tray.w), h: .Fixed(m.tray.h) })
+    paper.v_style(mut v, tray_style(tone_tray(s, m, k)))
     pane_tray_body(s, k, m, mut v)
     tone_edge(s, m, k, mut v)
     v.end(move tray)
@@ -55,7 +55,7 @@ pub fn draw_root(s: Shell, mut v: ui.slab.View<Act>) {
 
 /// The content inside the `tray` node, shared across layouts so compose, Files, attachment
 /// preview, split view, reader, and list keep identical node IDs and behavior.
-pub fn pane_tray_body(s: Shell, k: Look, m: Metrics, mut v: ui.slab.View<Act>) {
+pub fn pane_tray_body(s: Shell, k: Look, m: Metrics, mut v: ui.View<Act>) {
     if s.draft.open {
         draw_compose(s, m, mut v)
         draw_people(s, m, k, mut v)
@@ -77,7 +77,7 @@ pub fn pane_tray_body(s: Shell, k: Look, m: Metrics, mut v: ui.slab.View<Act>) {
 
 /// Floating chrome, notices, and modal sheets declared at the end of `root`, shared across all
 /// layouts so no overlay is ever duplicated or dropped.
-pub fn pane_overlays(s: Shell, k: Look, m: Metrics, mut v: ui.slab.View<Act>) {
+pub fn pane_overlays(s: Shell, k: Look, m: Metrics, mut v: ui.View<Act>) {
     // What is left of the reading pane's old ground over what is new in its place (pane_tone.blood).
     tone_veil(s, m, mut v)
     draw_dock(s, k, m, mut v)
@@ -113,31 +113,31 @@ pub fn pane_animating(s: Shell) -> bool { pane_notice_animating(s) || tone_moves
 /// `hit` with no focus ring of its own. Tab is the mailbox's key (the next tab), so a control of
 /// the frame only ever has the keys because the pointer pressed it, and a ring left on it by the
 /// next key would mark nothing: the cursor's fill is the list's one mark.
-fn pane_hit(mut v: ui.slab.View<Act>, key: str, name: str, rest: ui.Color, hover: ui.Color, lit: ui.Id,
+fn pane_hit(mut v: ui.View<Act>, key: str, name: str, rest: ui.Color, hover: ui.Color, lit: ui.Id,
     radius: f32, move msg: Act) -> ui.Id {
     let id = hit(mut v, key, name, rest, hover, lit, radius, move msg)
-    v.style(ui.slab.Style {
-        fill_color: .Some(if id == lit { hover } else { rest }), ink_color: .Some(ui.Color.clear()), radius
+    paper.v_style(mut v, ui.Style {
+        bg: .Some(if id == lit { hover } else { rest }), color: .Some(ui.Color.clear()), radius
     })
     id
 }
 
 /// A key of the band: a glyph in a 30 pt square that lifts under the pointer and sinks under a
 /// press. Returns its id.
-fn pane_key(mut v: ui.slab.View<Act>, s: Shell, k: Look, key: str, glyph: str, pt: f32, name: str,
+fn pane_key(mut v: ui.View<Act>, s: Shell, k: Look, key: str, glyph: str, pt: f32, name: str,
     move msg: Act) -> ui.Id {
     pane_key_sized(mut v, s, k, key, glyph, pt, PANE_KEY, name, move msg)
 }
 
 /// The same key at another size (a row's own keys are a little smaller than the band's). The
 /// shell draws a symbol to its box, so the glyph has a box of its own size at the key's centre.
-fn pane_key_sized(mut v: ui.slab.View<Act>, s: Shell, k: Look, key: str, glyph: str, pt: f32, size: f32, name: str,
+fn pane_key_sized(mut v: ui.View<Act>, s: Shell, k: Look, key: str, glyph: str, pt: f32, size: f32, name: str,
     move msg: Act) -> ui.Id {
-    let box = v.stack(key, .Fixed(size), .Fixed(size))
+    let box = v.open_stack(key, ui.Box { w: .Fixed(size), h: .Fixed(size) })
     let held = v.last_id().child("go") == s.press
     let id = pane_hit(mut v, "go", name, ui.Color.clear(), if held { k.key_press } else { k.key_hover }, s.hover,
         R_KEY, move msg)
-    let art = v.aligned("art", .Fill, .Fill, 0.0, .Center)
+    let art = v.open_row("art", ui.Box { w: .Fill, h: .Fill, gap: 0.0, align: .Center })
     v.decorative()
     v.spacer("lead", .Fill, .Fixed(1.0))
     symbol(mut v, "glyph", glyph, pt + 3.0, pt, if id == s.hover { k.text } else { k.muted })
@@ -150,14 +150,14 @@ fn pane_key_sized(mut v: ui.slab.View<Act>, s: Shell, k: Look, key: str, glyph: 
 /// The labelled key declared last keeps its words on one centred line. The shell sets a label
 /// box taller than about two lines of its type from the top, as a paragraph, so the key's own
 /// padding leaves its label one line's height.
-fn pane_key_words(mut v: ui.slab.View<Act>, height: f32) {
+fn pane_key_words(mut v: ui.View<Act>, height: f32) {
     let y = ui.nonneg_f32((height - LH_CONTROL) / 2.0)
-    v.pad(insets(12.0, y, 12.0, y))
+    paper.v_pad(mut v, insets(12.0, y, 12.0, y))
 }
 
 /// Words centred across the open column.
-fn pane_words(mut v: ui.slab.View<Act>, key: str, text: str, pt: f32, face: u8, color: ui.Color) {
-    v.text_box(key, text, .Fill, .Hug, font_mid(pt, face))
+fn pane_words(mut v: ui.View<Act>, key: str, text: str, pt: f32, face: u8, color: ui.Color) {
+    v.text_box(key, text, .Fill, .Hug, v.style(ui.Style { font: font_mid(pt, face) }))
     ink(mut v, color)
 }
 
@@ -183,7 +183,7 @@ fn pane_guess_w(text: str, pt: f32) -> f32 {
 // The band.
 
 /// The list keeps a centred track. Search and reading take the same band for their controls.
-fn pane_band(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics) {
+fn pane_band(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics) {
     // Files has the tray: the band is its own (shelf_view.blood).
     if shelf_showing(s) {
         shelf_band(mut v, s, k, m)
@@ -199,8 +199,8 @@ fn pane_band(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics) {
         band_mail(s, k, m, mut v)
         return
     }
-    let band = v.aligned("band", .Fill, .Fixed(BAND), 0.0, .Center)
-    v.pad(insets(m.tray.x + m.band_extra + DOT_X - PANE_KEY / 2.0, 0.0,
+    let band = v.open_row("band", ui.Box { w: .Fill, h: .Fixed(BAND), gap: 0.0, align: .Center })
+    paper.v_pad(mut v, insets(m.tray.x + m.band_extra + DOT_X - PANE_KEY / 2.0, 0.0,
         ui.nonneg_f32(m.width - (m.tray.x + m.tray.w - END_X + 8.0)), 0.0))
     if s.draft.open || reading {
         let _ = pane_key(mut v, s, k, "back", "chevron.left", 15.0, "Back", Act.Back)
@@ -244,9 +244,9 @@ fn pane_place_name(s: Shell) -> str {
 }
 
 /// Words in the tabs' room that are not a control: what is being written, or where Back goes.
-fn pane_where(mut v: ui.slab.View<Act>, k: Look, text: str, tone: ui.Color) {
-    let words = v.aligned("where", .Fill, .Fixed(PANE_KEY), 0.0, .Center)
-    v.clip()
+fn pane_where(mut v: ui.View<Act>, k: Look, text: str, tone: ui.Color) {
+    let words = v.open_row("where", ui.Box { w: .Fill, h: .Fixed(PANE_KEY), gap: 0.0, align: .Center })
+    paper.v_clip(mut v)
     line(mut v, "name", text, .Fill, PANE_TAB_LH, font(PT_TAB, ui.FACE_SEMIBOLD), tone)
     v.end(move words)
 }
@@ -254,22 +254,22 @@ fn pane_where(mut v: ui.slab.View<Act>, k: Look, text: str, tone: ui.Color) {
 /// Search's field, in the tabs' room: a well cut into the canvas. The field is the whole well,
 /// so a press anywhere in it types and the keys' ring follows the well's own corners; the glass
 /// is drawn over it.
-fn pane_search(mut v: ui.slab.View<Act>, s: Shell, k: Look) {
-    let well = v.stack("search", .Fill, .Fixed(PANE_WELL))
-    v.style(well_style(k, k.well_canvas, R_WELL))
+fn pane_search(mut v: ui.View<Act>, s: Shell, k: Look) {
+    let well = v.open_stack("search", ui.Box { w: .Fill, h: .Fixed(PANE_WELL) })
+    paper.v_style(mut v, well_style(k, k.well_canvas, R_WELL))
     let hint = "Search mail"
     if spaces_scope(s.list.scope) && s.place_of(s.list.scope) is .Some(i) { hint = "Search ${s.dir.places[i].name}" }
-    v.field_in("q", hint, .Fill, .Fill, font(PT_CONTROL, ui.FACE_REGULAR), s.search.query, on_search_edit)
+    v.text_field("q", hint, s.search.query, ui.FieldSpec { w: .Fill, h: .Fill, font: .Some(font(PT_CONTROL, ui.FACE_REGULAR)) }, on_search_edit)
     let fid = v.last_id()
-    v.style(ui.slab.Style {
-        fill_color: .Some(ui.Color.clear())
-        ink_color: .Some(if s.search.query.value.len() == 0 { k.faint } else { k.text })
+    paper.v_style(mut v, ui.Style {
+        bg: .Some(ui.Color.clear())
+        color: .Some(if s.search.query.value.len() == 0 { k.faint } else { k.text })
         pad: insets(36.0, (PANE_WELL - LH_CONTROL) / 2.0, 12.0, (PANE_WELL - LH_CONTROL) / 2.0)
         radius: R_WELL, focus_for: fid
     })
-    let glass = v.aligned("glass", .Fill, .Fill, 0.0, .Center)
+    let glass = v.open_row("glass", ui.Box { w: .Fill, h: .Fill, gap: 0.0, align: .Center })
     v.decorative()
-    v.pad(insets(12.0, 0.0, 0.0, 0.0))
+    paper.v_pad(mut v, insets(12.0, 0.0, 0.0, 0.0))
     symbol(mut v, "glyph", "magnifyingglass", 16.0, 13.0, k.muted)
     v.end(move glass)
     v.end(move well)
@@ -298,7 +298,7 @@ fn pane_band_words(s: Shell) -> str {
 }
 
 /// Search results and reader controls share the trailing edge with Settings.
-fn pane_band_end(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics) {
+fn pane_band_end(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics) {
     if s.draft.open { return }
     v.spacer("air", .Fixed(12.0), .Fill)
     if s.reader.open && !s.picking() { pane_acts(mut v, s, k, m) }
@@ -307,7 +307,7 @@ fn pane_band_end(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics) {
         label(mut v, "count", said, font(PT_META, ui.FACE_REGULAR), k.faint)
         v.spacer("gap", .Fixed(10.0), .Fill)
     }
-    let keys = v.aligned("keys", .Hug, .Fill, 2.0, .Center)
+    let keys = v.open_row("keys", ui.Box { w: .Hug, h: .Fill, gap: 2.0, align: .Center })
     if s.search.open {
         let _ = pane_key(mut v, s, k, "search", "xmark", 12.0, "Close search", Act.SearchClose)
     }
@@ -317,7 +317,7 @@ fn pane_band_end(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics) {
 
 /// The open conversation's actions as keys, the same ones the letters do: done, delete, star,
 /// read or unread. They act on the conversation the keys would (reduce.blood `red_target`).
-fn pane_acts(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics) {
+fn pane_acts(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics) {
     let at = if m.split { s.cursor_row() } else { s.row_of(s.reader.key) }
     let starred = false
     let unread = false
@@ -327,7 +327,7 @@ fn pane_acts(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics) {
             unread = s.rows[i].unread
         }
     }
-    let acts = v.aligned("acts", .Hug, .Fill, 2.0, .Center)
+    let acts = v.open_row("acts", ui.Box { w: .Hug, h: .Fill, gap: 2.0, align: .Center })
     let _ = pane_key(mut v, s, k, "done", "checkmark", 14.0, "Mark done", Act.Done)
     // Remind me, where the band has the room: H does the same (later.blood).
     if m.tray.w >= 700.0 { let _ = pane_key(mut v, s, k, "later", "clock", 14.0, "Remind me", Act.LaterMenu) }
@@ -344,10 +344,10 @@ fn pane_acts(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics) {
 
 /// Split view: the list keeps a column and the conversation reads beside it. The hairline
 /// between them is the list column's last point, so both columns are exactly `metrics`'.
-fn pane_split(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics) {
-    let split = v.row("split", .Fill, .Fill, 0.0)
+fn pane_split(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics) {
+    let split = v.open_row("split", ui.Box { w: .Fill, h: .Fill, gap: 0.0 })
     pane_list(mut v, s, k, m)
-    let reading = v.col("reading", .Fill, .Fill, 0.0)
+    let reading = v.open_col("reading", ui.Box { w: .Fill, h: .Fill, gap: 0.0 })
     // The column has a ground of its own only while it isn't the tray's (pane_tone.blood), over the
     // tray's edge too: that eases with it.
     let rk = s.reader_look()
@@ -363,7 +363,7 @@ fn pane_split(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics) {
     if s.reader.open {
         draw_reader(s, m, mut v)
     } else {
-        v.pad(insets(24.0, 0.0, 24.0, m.tray.h * 0.12))
+        paper.v_pad(mut v, insets(24.0, 0.0, 24.0, m.tray.h * 0.12))
         v.spacer("over", .Fill, .Fill)
         pane_words(mut v, "none", "No conversation selected", PT_CONTROL, ui.FACE_REGULAR, k.faint)
         v.spacer("under", .Fill, .Fill)
@@ -374,19 +374,19 @@ fn pane_split(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics) {
 
 /// The list's pane: the rows' viewport (exactly `metrics(s).list`), and over it the one quiet
 /// line an empty place says or the line that floats at its foot.
-fn pane_list(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics) {
-    let wide: ui.slab.Len = if m.split { .Fixed(m.list.w) } else { .Fill }
-    let pane = v.stack("list", wide, .Fill)
+fn pane_list(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics) {
+    let wide: ui.Sizing = if m.split { .Fixed(m.list.w) } else { .Fill }
+    let pane = v.open_stack("list", ui.Box { w: wide, h: .Fill })
     if m.split {
         let ink = if split_hover(s, m) { k.faint } else { k.tray_edge }
         let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 1.0, m.tray.h), fill: ink, pin_x: .End })
     }
-    let port = v.col("port", .Fill, .Fill, 0.0)
-    v.pad(insets(0.0, ROW_INSET, 0.0, ROW_INSET))
-    v.clip()
+    let port = v.open_col("port", ui.Box { w: .Fill, h: .Fill, gap: 0.0 })
+    paper.v_pad(mut v, insets(0.0, ROW_INSET, 0.0, ROW_INSET))
+    paper.v_clip(mut v)
     let timed_out_stale = s.list.stale && s.dir.loaded && s.clock.now_ms >= s.list.asked_ms + 300
     let at = feed_at(s)
-    let rows = v.list("rows", .Fill, .Fill, at)
+    let rows = v.open_list("rows", ui.Box { w: .Fill, h: .Fill }, at)
     if !timed_out_stale { pane_rows(mut v, s, k, m, at) }
     v.end(move rows)
     v.end(move port)
@@ -417,7 +417,7 @@ fn pane_row_h(s: Shell, i: u64) -> f32 {
 /// under the pinned heading: a row it covers in part is cut at the heading's foot instead (its
 /// content is laid at its full height against the foot of a clipped box), and one it covers
 /// whole is declared empty.
-fn pane_rows(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics, at: ui.slab.ListAt) {
+fn pane_rows(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics, at: ui.ListAt) {
     let y: f32 = at.top
     let stop = if at.anchor < at.end { at.anchor } else { at.end }
     if stop > at.first {
@@ -434,13 +434,13 @@ fn pane_rows(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics, at: ui.sla
         let h = pane_row_h(s, i)
         let top = y
         y = y + h
-        let slot = v.col_ix(i, .Fill, .Fixed(h), 0.0)
+        let slot = v.open_col_ix(i, ui.Box { w: .Fill, h: .Fixed(h), gap: 0.0 })
         if i < s.rows.len() && top + h > edge + 0.01 && top < m.list.h {
             let under: f32 = if pinned { edge - top } else { 0.0 }
             if under > 0.01 {
-                v.pad(insets(0.0, under, 0.0, 0.0))
-                let cut = v.aligned("cut", .Fill, .Fill, 0.0, .End)
-                v.clip()
+                paper.v_pad(mut v, insets(0.0, under, 0.0, 0.0))
+                let cut = v.open_row("cut", ui.Box { w: .Fill, h: .Fill, gap: 0.0, align: .End })
+                paper.v_clip(mut v)
                 pane_row(mut v, s, k, m, i, h, who_w)
                 v.end(move cut)
             } else {
@@ -451,7 +451,7 @@ fn pane_rows(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics, at: ui.sla
     }
     if at.sticky is .Some(st) {
         // The tray's own tone, a point in from its hairline, under the day's words.
-        let pin = v.col("pinned", .Fill, .Fixed(HEADING_H), 0.0)
+        let pin = v.open_col("pinned", ui.Box { w: .Fill, h: .Fixed(HEADING_H), gap: 0.0 })
         let _ = v.paint_rect(ui.PaintRect {
             at: ui.Rect.new(1.0, 0.0, ui.nonneg_f32(m.list.w - 2.0), HEADING_H), fill: k.tray
         })
@@ -461,13 +461,13 @@ fn pane_rows(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics, at: ui.sla
 }
 
 /// Row `i`, `h` tall, in the open group: a day's heading or a conversation.
-fn pane_row(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics, i: u64, h: f32, who_w: f32) {
+fn pane_row(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics, i: u64, h: f32, who_w: f32) {
     // The grouped Feed draws its own rows: a sender's header, a conversation under one, the
     // row for older mail (feed_groups_view.blood).
     if feed_groups_row(mut v, s, k, m, i, h, who_w) { return }
     let r = s.rows[i]
     if r.kind == RowKind.Heading {
-        let day = v.col("day", .Fill, .Fixed(h), 0.0)
+        let day = v.open_col("day", ui.Box { w: .Fill, h: .Fixed(h), gap: 0.0 })
         pane_day(mut v, k, r.label)
         v.end(move day)
     } else if two_line_rows(m) {
@@ -479,14 +479,14 @@ fn pane_row(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics, i: u64, h: 
 
 /// A day's words on the lower 16 pt of the group just opened (a heading's 38), on the rows'
 /// text column: small, heavy and quiet.
-fn pane_day(mut v: ui.slab.View<Act>, k: Look, text: str) {
-    v.pad(insets(TEXT_X, HEADING_H - 16.0, END_X, 0.0))
+fn pane_day(mut v: ui.View<Act>, k: Look, text: str) {
+    paper.v_pad(mut v, insets(TEXT_X, HEADING_H - 16.0, END_X, 0.0))
     line(mut v, "words", text, .Fill, 16.0, font(PT_DAY, ui.FACE_SEMIBOLD), k.faint)
 }
 
 /// A row's press target, the whole of its fill: spoken once as who, the subject, when, then
 /// its state. Pointing keeps the date in place and reveals no extra controls.
-fn pane_row_hit(mut v: ui.slab.View<Act>, s: Shell, i: u64, r: Row, subject: str, fill: ui.Color) {
+fn pane_row_hit(mut v: ui.View<Act>, s: Shell, i: u64, r: Row, subject: str, fill: ui.Color) {
     let who = if r.who.len() > 0 { r.who } else { r.address }
     let said = std.text.with_capacity(96)
     said.push(who)
@@ -504,11 +504,11 @@ fn pane_row_hit(mut v: ui.slab.View<Act>, s: Shell, i: u64, r: Row, subject: str
 }
 
 /// Who a row is with, and how many messages it holds after the name when more than one.
-fn pane_who(mut v: ui.slab.View<Act>, k: Look, r: Row, w: ui.slab.Len) {
+fn pane_who(mut v: ui.View<Act>, k: Look, r: Row, w: ui.Sizing) {
     let name = if r.who.len() > 0 { r.who } else { r.address }
     let f = font(PT_ROW, if r.unread { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
     if r.messages > 1 {
-        let who = v.aligned("who", w, .Fill, 6.0, .Center)
+        let who = v.open_row("who", ui.Box { w: w, h: .Fill, gap: 6.0, align: .Center })
         line(mut v, "name", name, .Hug, PANE_ROW_LH, f, k.text)
         line(mut v, "count", "${r.messages}", .Hug, PANE_META_LH, font(PT_META, ui.FACE_REGULAR), k.faint)
         v.end(move who)
@@ -518,9 +518,9 @@ fn pane_who(mut v: ui.slab.View<Act>, k: Look, r: Row, w: ui.slab.Len) {
 }
 
 /// A row's marks, only the ones that are true: a file, a pin, a star, a draft.
-fn pane_marks(mut v: ui.slab.View<Act>, k: Look, r: Row) {
+fn pane_marks(mut v: ui.View<Act>, k: Look, r: Row) {
     if !(r.attachment || r.starred || r.draft || r.pinned || r.watched || r.task.revision > 0) { return }
-    let marks = v.aligned("marks", .Hug, .Fill, 6.0, .Center)
+    let marks = v.open_row("marks", ui.Box { w: .Hug, h: .Fill, gap: 6.0, align: .Center })
     if r.attachment { symbol(mut v, "file", "paperclip", 14.0, 12.0, k.muted) }
     if r.pinned { symbol(mut v, "pin", "pin.fill", 14.0, 11.0, k.muted) }
     if r.starred { symbol(mut v, "star", "star.fill", 14.0, 11.5, k.muted) }
@@ -545,18 +545,18 @@ fn pane_marks_w(r: Row) -> f32 {
 /// A conversation on one line: the unread dot, who it is with in a fifth of the list, the
 /// subject and the message's start a tone back, the marks that are true, the time in its own
 /// column. Text is centred in the row at every density.
-fn pane_thread(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics, i: u64, r: Row, h: f32, who_w: f32) {
+fn pane_thread(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics, i: u64, r: Row, h: f32, who_w: f32) {
     let fill = triage_fill(s, k, i, r)
     let subject = if r.subject.len() == 0 { "(No subject)" } else { r.subject }
     let room = m.list.w - TEXT_X - END_X - who_w - TIME_W - 2.0 * PANE_GAP - pane_marks_w(r)
     let roomy = r.preview.len() > 0 && pane_guess_w(subject, PT_ROW) + PANE_GAP + PANE_PREVIEW <= room
-    let box = v.stack("row", .Fill, .Fixed(h))
-    v.pad(insets(ROW_INSET, 0.0, ROW_INSET, 0.0))
+    let box = v.open_stack("row", ui.Box { w: .Fill, h: .Fixed(h) })
+    paper.v_pad(mut v, insets(ROW_INSET, 0.0, ROW_INSET, 0.0))
     triage_band_join(mut v, s, k, i, h)
     pane_row_hit(mut v, s, i, r, subject, fill)
-    let c = v.aligned("c", .Fill, .Fill, PANE_GAP, .Center)
+    let c = v.open_row("c", ui.Box { w: .Fill, h: .Fill, gap: PANE_GAP, align: .Center })
     v.decorative()
-    v.pad(insets(TEXT_X - ROW_INSET, 0.0, END_X - ROW_INSET, 0.0))
+    paper.v_pad(mut v, insets(TEXT_X - ROW_INSET, 0.0, END_X - ROW_INSET, 0.0))
     // A picked row's check stands in the dot's place (triage_view.blood); unread keeps its heavier type.
     if r.unread && !s.picked(r.key) {
         let _ = v.paint_rect(ui.PaintRect {
@@ -585,23 +585,23 @@ fn pane_thread(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics, i: u64, 
 /// A conversation in a narrow column, on two lines: who and when, then the subject. Its
 /// fill stands 2 pt in from the row's pitch, so the cursor's row and the one being read never
 /// run together; the one being read keeps the clearer step.
-fn pane_thread_two(mut v: ui.slab.View<Act>, s: Shell, k: Look, i: u64, r: Row, h: f32) {
+fn pane_thread_two(mut v: ui.View<Act>, s: Shell, k: Look, i: u64, r: Row, h: f32) {
     let fill = triage_fill(s, k, i, r)
     let subject = if r.subject.len() == 0 { "(No subject)" } else { r.subject }
     let over = ui.nonneg_f32((h - 4.0 - 2.0 * PANE_ROW_LH - 3.0) / 2.0)
-    let box = v.stack("row", .Fill, .Fixed(h))
-    v.pad(insets(ROW_INSET, 2.0, ROW_INSET, 2.0))
+    let box = v.open_stack("row", ui.Box { w: .Fill, h: .Fixed(h) })
+    paper.v_pad(mut v, insets(ROW_INSET, 2.0, ROW_INSET, 2.0))
     triage_band_join(mut v, s, k, i, h)
     pane_row_hit(mut v, s, i, r, subject, fill)
-    let c = v.col("c", .Fill, .Fill, 3.0)
+    let c = v.open_col("c", ui.Box { w: .Fill, h: .Fill, gap: 3.0 })
     v.decorative()
-    v.pad(insets(TEXT_X - ROW_INSET, over, END_X - ROW_INSET, 0.0))
+    paper.v_pad(mut v, insets(TEXT_X - ROW_INSET, over, END_X - ROW_INSET, 0.0))
     if r.unread && !s.picked(r.key) {
         let _ = v.paint_rect(ui.PaintRect {
             at: ui.Rect.new(DOT_X - ROW_INSET - 3.5, over + (PANE_ROW_LH - 7.0) / 2.0, 7.0, 7.0), fill: k.accent, radius: 3.5
         })
     }
-    let top = v.aligned("top", .Fill, .Fixed(PANE_ROW_LH), 8.0, .Center)
+    let top = v.open_row("top", ui.Box { w: .Fill, h: .Fixed(PANE_ROW_LH), gap: 8.0, align: .Center })
     pane_who(mut v, k, r, .Fill)
     pane_marks(mut v, k, r)
     line(mut v, "when", r.when, .Hug, PANE_META_LH, font(PT_META, ui.FACE_REGULAR), k.muted)
@@ -626,14 +626,14 @@ fn pane_inbox_zero(s: Shell) -> bool {
 
 /// What a list with no rows says: one quiet line on the pane's optical centre, a little above
 /// the middle, and nothing else. A load that failed says why, with the way to try again.
-fn pane_state(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics) {
-    let mid = v.col("state", .Fill, .Fill, 0.0)
-    v.pad(insets(24.0, 0.0, 24.0, m.list.h * 0.12))
+fn pane_state(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics) {
+    let mid = v.open_col("state", ui.Box { w: .Fill, h: .Fill, gap: 0.0 })
+    paper.v_pad(mut v, insets(24.0, 0.0, 24.0, m.list.h * 0.12))
     v.spacer("over", .Fill, .Fill)
     if s.list.fault.len() > 0 {
         pane_words(mut v, "words", s.list.fault, PT_CONTROL, ui.FACE_REGULAR, k.muted)
         v.spacer("air", .Fill, .Fixed(12.0))
-        let again = v.row("again", .Fill, .Hug, 0.0)
+        let again = v.open_row("again", ui.Box { w: .Fill, h: .Hug, gap: 0.0 })
         v.spacer("l", .Fill, .Fixed(1.0))
         let _ = key_button(mut v, "retry", "Try again", 30.0, s, Act.Refresh)
         pane_key_words(mut v, 30.0)
@@ -669,7 +669,7 @@ fn pane_state(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics) {
 /// Command-O is the host's key: it asks for a message file and adds that message, unread, to a
 /// mailbox kept on this Mac; nothing is fetched and nothing is sent. A host without the key
 /// (`set_import(false)`) is not offered it.
-fn pane_no_mail(mut v: ui.slab.View<Act>, s: Shell, k: Look) {
+fn pane_no_mail(mut v: ui.View<Act>, s: Shell, k: Look) {
     // Where adding an account is offered, the welcome stands in these lines' place (welcome_view.blood).
     if welcome_showing(s) {
         welcome_draw(mut v, s, k)
@@ -686,7 +686,7 @@ fn pane_no_mail(mut v: ui.slab.View<Act>, s: Shell, k: Look) {
         pane_words(mut v, "how", "Mail shows here once an account is added.", PT_CONTROL, ui.FACE_REGULAR, k.muted)
         return
     }
-    let how = v.aligned("how", .Fill, .Fixed(22.0), 6.0, .Center)
+    let how = v.open_row("how", ui.Box { w: .Fill, h: .Fixed(22.0), gap: 6.0, align: .Center })
     v.spacer("l", .Fill, .Fixed(1.0))
     label(mut v, "press", "Press", font(PT_CONTROL, ui.FACE_REGULAR), k.muted)
     keycap(mut v, "command", "⌘", k)
@@ -695,27 +695,27 @@ fn pane_no_mail(mut v: ui.slab.View<Act>, s: Shell, k: Look) {
     v.spacer("r", .Fill, .Fixed(1.0))
     v.end(move how)
     v.spacer("gap", .Fill, .Fixed(8.0))
-    pane_words(mut v, "what", "It is added, unread, to a mailbox kept on this Mac. Nothing is fetched or sent.",
+    pane_words(mut v, "what", "It is added, unread, to a mailbox kept on this device. Nothing is fetched or sent.",
         PT_META, ui.FACE_REGULAR, k.faint)
 }
 
 /// The line that floats at the list's foot while its rows stay: a later page on its way, or
 /// (`failed`) why the last load didn't come with the way to try again. It is a float, never a
 /// row, and it stands clear of the notice when one is up.
-fn pane_foot(mut v: ui.slab.View<Act>, s: Shell, k: Look, failed: bool) {
+fn pane_foot(mut v: ui.View<Act>, s: Shell, k: Look, failed: bool) {
     let m = metrics(s)
     let rise: f32 = if pane_notice_up(s) { 24.0 + notice_rect(s, m).h } else if dock_show(s, m) { DOCK_BOTTOM + DOCK_H + 8.0 } else { 12.0 }
     let tall: f32 = if failed { 40.0 } else { 30.0 }
     let trail: f32 = if failed { 6.0 } else { 14.0 }
-    let foot = v.col("foot", .Fill, .Fill, 0.0)
-    v.style(ui.slab.Style { overlay: true, blocks_input: false, fill_color: .Some(ui.Color.clear()) })
-    v.pad(insets(ROW_INSET, 0.0, ROW_INSET, rise))
+    let foot = v.open_col("foot", ui.Box { w: .Fill, h: .Fill, gap: 0.0 })
+    paper.v_style(mut v, ui.Style { overlay: true, blocks_input: false, bg: .Some(ui.Color.clear()) })
+    paper.v_pad(mut v, insets(ROW_INSET, 0.0, ROW_INSET, rise))
     v.spacer("over", .Fill, .Fill)
-    let mid = v.row("mid", .Fill, .Hug, 0.0)
+    let mid = v.open_row("mid", ui.Box { w: .Fill, h: .Hug, gap: 0.0 })
     v.spacer("l", .Fill, .Fixed(1.0))
-    let chip = v.aligned("chip", .Hug, .Fixed(tall), 10.0, .Center)
+    let chip = v.open_row("chip", ui.Box { w: .Hug, h: .Fixed(tall), gap: 10.0, align: .Center })
     let st = float_style(k)
-    v.style(ui.slab.Style { pad: insets(14.0, 0.0, trail, 0.0), ..st })
+    paper.v_style(mut v, ui.Style { pad: insets(14.0, 0.0, trail, 0.0), ..st })
     if failed {
         line(mut v, "words", s.list.fault, .Hug, PANE_WORDS_LH, font(PT_CONTROL, ui.FACE_REGULAR), k.text)
         let _ = key_button(mut v, "retry", "Try again", 28.0, s, Act.Refresh)
@@ -730,12 +730,12 @@ fn pane_foot(mut v: ui.slab.View<Act>, s: Shell, k: Look, failed: bool) {
 }
 
 /// Settings as a quiet row: its glyph and its word, lifted under the pointer in `lit`.
-fn pane_settings(mut v: ui.slab.View<Act>, s: Shell, k: Look, lit: ui.Color, radius: f32, inset: f32) {
-    let box = v.stack("settings", .Fill, .Fixed(32.0))
+fn pane_settings(mut v: ui.View<Act>, s: Shell, k: Look, lit: ui.Color, radius: f32, inset: f32) {
+    let box = v.open_stack("settings", ui.Box { w: .Fill, h: .Fixed(32.0) })
     let id = pane_hit(mut v, "open", "Settings", ui.Color.clear(), lit, s.hover, radius, Act.PrefsOpen)
-    let c = v.aligned("c", .Fill, .Fill, 8.0, .Center)
+    let c = v.open_row("c", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center })
     v.decorative()
-    v.pad(insets(inset, 0.0, inset, 0.0))
+    paper.v_pad(mut v, insets(inset, 0.0, inset, 0.0))
     let tone = if id == s.hover { k.text } else { k.muted }
     symbol(mut v, "glyph", "gearshape", 16.0, 14.0, tone)
     line(mut v, "words", "Settings", .Fill, PANE_WORDS_LH, font(PT_CONTROL, ui.FACE_REGULAR), tone)
@@ -782,7 +782,7 @@ pub fn notice_rect(s: Shell, m: Metrics) -> ui.Rect {
 /// than the list. A glyph whose colour is the only sign of how serious it is, one short
 /// sentence, at most one button, the way to put it away, and a bar along its foot that empties
 /// over the time it stays. The column that places it takes no input: only its own box does.
-fn pane_notice(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics) {
+fn pane_notice(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics) {
     let at = notice_rect(s, m)
     let w = at.w
     let x = at.x
@@ -791,17 +791,17 @@ fn pane_notice(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics) {
     let bad = s.notice.mood == Mood.Bad
     let tone = if warn { k.warn } else if bad { k.bad } else { k.muted }
     let glyph = if warn { "exclamationmark.triangle" } else if bad { "exclamationmark.circle" } else { "checkmark.circle" }
-    let pos = v.col("notice", .Fill, .Fill, 0.0)
-    v.style(ui.slab.Style { overlay: true, blocks_input: false, fill_color: .Some(ui.Color.clear()) })
-    v.pad(insets(x, y, ui.nonneg_f32(m.width - x - w), ui.nonneg_f32(m.height - y - at.h)))
-    let box = v.aligned("box", .Fill, .Fill, 8.0, .Center)
+    let pos = v.open_col("notice", ui.Box { w: .Fill, h: .Fill, gap: 0.0 })
+    paper.v_style(mut v, ui.Style { overlay: true, blocks_input: false, bg: .Some(ui.Color.clear()) })
+    paper.v_pad(mut v, insets(x, y, ui.nonneg_f32(m.width - x - w), ui.nonneg_f32(m.height - y - at.h)))
+    let box = v.open_row("box", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center })
     let st = float_style(k)
-    v.style(ui.slab.Style { pad: insets(14.0, 0.0, 8.0, 0.0), ..st })
+    paper.v_style(mut v, ui.Style { pad: insets(14.0, 0.0, 8.0, 0.0), ..st })
     let _ = v.paint_rect(ui.PaintRect {
         at: ui.Rect.new(0.0, 0.0, w * pane_life_left(s), 2.0), fill: tone, pin_y: .End
     })
     symbol(mut v, "mood", glyph, 16.0, 14.0, tone)
-    let words = v.col("words", .Fill, .Hug, 0.0)
+    let words = v.open_col("words", ui.Box { w: .Fill, h: .Hug, gap: 0.0 })
     let (_, counting) = te_notice_text(s)
     let face = if counting { ui.FACE_TABULAR_MONO } else { ui.FACE_REGULAR }
     let lines = notice_lines(s, w)
@@ -823,17 +823,17 @@ fn pane_notice(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics) {
 /// The folders: a sheet a gutter in from the window's left, top and foot, over the dimmed
 /// frame. The unified places first, then each account's own under its name; a press anywhere
 /// else puts the sheet away.
-fn pane_folders(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics) {
+fn pane_folders(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics) {
     let layer = sheet_layer(mut v, "folders", k)
     let _ = pane_hit(mut v, "close", "Close folders", ui.Color.clear(), ui.Color.clear(), s.hover, 0.0, Act.ToggleFolders)
-    let pos = v.col("pos", .Fill, .Fill, 0.0)
+    let pos = v.open_col("pos", ui.Box { w: .Fill, h: .Fill, gap: 0.0 })
     let top: f32 = if s.controls_end > 0.0 { BAND } else { GUTTER }
     let sheet_w = std.num.min<f32>(FOLDERS_W, ui.nonneg_f32(m.width - 2.0 * GUTTER))
-    v.pad(insets(GUTTER, top, ui.nonneg_f32(m.width - GUTTER - sheet_w), GUTTER))
-    let sheet = v.col("sheet", .Fill, .Fill, 0.0)
-    v.style(sheet_style(k))
-    let places = v.scroll("places", .Fill, .Fill, 0.0)
-    v.pad(insets(ROW_INSET, ROW_INSET, ROW_INSET, ROW_INSET))
+    paper.v_pad(mut v, insets(GUTTER, top, ui.nonneg_f32(m.width - GUTTER - sheet_w), GUTTER))
+    let sheet = v.open_col("sheet", ui.Box { w: .Fill, h: .Fill, gap: 0.0 })
+    paper.v_style(mut v, sheet_style(k))
+    let places = v.open_scroll("places", ui.Box { w: .Fill, h: .Fill, gap: 0.0 })
+    paper.v_pad(mut v, insets(ROW_INSET, ROW_INSET, ROW_INSET, ROW_INSET))
     if !s.dir.loaded {
         let words = if s.dir.fault.len() > 0 { s.dir.fault } else { "Loading folders…" }
         pane_folders_line(mut v, k, words)
@@ -858,8 +858,8 @@ fn pane_folders(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics) {
     }
     v.end(move places)
     rule(mut v, "hair", k.hair)
-    let foot = v.col("foot", .Fill, .Hug, 0.0)
-    v.pad(insets(ROW_INSET, ROW_INSET, ROW_INSET, ROW_INSET))
+    let foot = v.open_col("foot", ui.Box { w: .Fill, h: .Hug, gap: 0.0 })
+    paper.v_pad(mut v, insets(ROW_INSET, ROW_INSET, ROW_INSET, ROW_INSET))
     pane_settings(mut v, s, k, k.sheet_lift, R_SHEET_ROW, 12.0)
     v.end(move foot)
     v.end(move sheet)
@@ -868,19 +868,19 @@ fn pane_folders(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics) {
 }
 
 /// The one quiet line the folders say while there are none to list.
-fn pane_folders_line(mut v: ui.slab.View<Act>, k: Look, text: str) {
-    let cell = v.col("state", .Fill, .Hug, 0.0)
-    v.pad(insets(12.0, 8.0, 12.0, 8.0))
-    v.text_box("words", text, .Fill, .Hug, font(PT_CONTROL, ui.FACE_REGULAR))
+fn pane_folders_line(mut v: ui.View<Act>, k: Look, text: str) {
+    let cell = v.open_col("state", ui.Box { w: .Fill, h: .Hug, gap: 0.0 })
+    paper.v_pad(mut v, insets(12.0, 8.0, 12.0, 8.0))
+    v.text_box("words", text, .Fill, .Hug, v.style(ui.Style { font: font(PT_CONTROL, ui.FACE_REGULAR) }))
     ink(mut v, k.muted)
     v.end(move cell)
 }
 
 /// An account's name over its places: small, heavy and quiet, 18 pt of air over it. Keyed by
 /// the place it stands over, clear of the places' own indexes.
-fn pane_account_title(mut v: ui.slab.View<Act>, s: Shell, k: Look, i: u64, account: str) {
-    let cell = v.col_ix(ui.key("account").index(i).bits, .Fill, .Fixed(40.0), 0.0)
-    v.pad(insets(12.0, 18.0, 12.0, 0.0))
+fn pane_account_title(mut v: ui.View<Act>, s: Shell, k: Look, i: u64, account: str) {
+    let cell = v.open_col_ix(ui.key("account").index(i).bits, ui.Box { w: .Fill, h: .Fixed(40.0), gap: 0.0 })
+    paper.v_pad(mut v, insets(12.0, 18.0, 12.0, 0.0))
     line(mut v, "name", pane_account_name(s, account), .Fill, 16.0, font(PT_DAY, ui.FACE_SEMIBOLD), k.faint)
     v.end(move cell)
 }
@@ -898,17 +898,17 @@ fn pane_account_name(s: Shell, id: str) -> str {
 
 /// A place: its name, stepped in by its depth, and how many are unread at the row's end. The
 /// place on screen is the lifted one; the pointer lifts any other.
-fn pane_place(mut v: ui.slab.View<Act>, s: Shell, k: Look, i: u64, p: Place) {
+fn pane_place(mut v: ui.View<Act>, s: Shell, k: Look, i: u64, p: Place) {
     let here = p.id == s.list.scope
     let depth: u64 = if p.depth > 6 { 6 } else { p.depth }
     let name = if p.name.len() > 0 { p.name } else { p.id }
-    let cell = v.col_ix(i, .Fill, .Fixed(32.0), 0.0)
-    let box = v.stack("row", .Fill, .Fill)
+    let cell = v.open_col_ix(i, ui.Box { w: .Fill, h: .Fixed(32.0), gap: 0.0 })
+    let box = v.open_stack("row", ui.Box { w: .Fill, h: .Fill })
     let _ = pane_hit(mut v, "pick", name, if here { k.sheet_lift } else { ui.Color.clear() }, k.sheet_lift, s.hover,
         R_SHEET_ROW, Act.PlacePick { index: i })
-    let c = v.aligned("c", .Fill, .Fill, 8.0, .Center)
+    let c = v.open_row("c", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center })
     v.decorative()
-    v.pad(insets(12.0 + 12.0 * depth.to_f32(), 0.0, 12.0, 0.0))
+    paper.v_pad(mut v, insets(12.0 + 12.0 * depth.to_f32(), 0.0, 12.0, 0.0))
     line(mut v, "name", name, .Fill, PANE_WORDS_LH, font(PT_CONTROL, if here { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }),
         if here { k.text } else { k.muted })
     let caps = place_caps(p)

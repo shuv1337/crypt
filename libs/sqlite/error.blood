@@ -1,0 +1,101 @@
+/// SQLite result codes as Blood failures: one kind per condition a caller can act on,
+/// the raw extended code, the offending SQL offset when SQLite reports one, and the message.
+namespace sqlite;
+
+@derive(std.Eq, std.Show, Copy)
+pub enum ErrorKind {
+    Busy,
+    BusySnapshot,
+    Locked,
+    ConstraintUnique,
+    ConstraintForeignKey,
+    ReadOnly,
+    Interrupt,
+    Corrupt,
+    RangeOverflow,
+    MalformedUtf8,
+    ColumnType,
+    Sql { primary: u32 },
+}
+
+@derive(std.Eq, std.Show)
+pub struct SqliteError {
+    kind: ErrorKind,
+    extended: u32,
+    offset: Option<u32>,
+    message: str,
+}
+
+/// The error for a primary or extended result code from connection `db` (zero for a code with no
+/// connection, when `sqlite3_errstr` answers instead).
+priv fn error_of(db: u64, rc: i32) -> SqliteError needs { SqliteSys } {
+    error_of_at(db, rc, 0u32)
+}
+
+priv fn error_of_at(db: u64, rc: i32, base: u32) -> SqliteError needs { SqliteSys } {
+    let ext: i32 = if db != 0u64 { SqliteSys.extended_errcode(db) } else { rc };
+    let matches: bool = ext != 0i32 && (ext & 255i32) == (rc & 255i32);
+    let real: i32 = if matches { ext } else { rc };
+    let source: u64 = if matches { db } else { 0u64 };
+    SqliteError {
+        kind: kind_of(real),
+        extended: real.to_u32(),
+        offset: offset_of(source, base),
+        message: message_of(source, real),
+    }
+}
+
+/// Fails with SQLite's error for `db` when `rc` is not `SQLITE_OK`.
+@inline
+priv fn check_rc(db: u64, rc: i32) needs { SqliteSys } fails { SqliteError } {
+    if rc != SQLITE_OK { fail error_of(db, rc) }
+}
+
+/// An error this package raises itself, with no SQLite message to borrow.
+priv fn own_error(kind: ErrorKind, move message: str) -> SqliteError {
+    SqliteError { kind, extended: 0u32, offset: Option.None, message }
+}
+
+priv fn kind_of(code: i32) -> ErrorKind {
+    let primary: i32 = code & 255i32;
+    match primary {
+        5i32 => if code == 517i32 { ErrorKind.BusySnapshot } else { ErrorKind.Busy },
+        6i32 => ErrorKind.Locked,
+        8i32 => ErrorKind.ReadOnly,
+        9i32 => ErrorKind.Interrupt,
+        11i32 | 26i32 => ErrorKind.Corrupt,
+        19i32 => match code {
+            1555i32 | 2067i32 | 2579i32 => ErrorKind.ConstraintUnique,
+            787i32 => ErrorKind.ConstraintForeignKey,
+            _ => ErrorKind.Sql { primary: 19u32 },
+        },
+        25i32 => ErrorKind.RangeOverflow,
+        _ => ErrorKind.Sql { primary: primary.to_u32() },
+    }
+}
+
+priv fn offset_of(db: u64, base: u32) -> Option<u32> needs { SqliteSys } {
+    if db == 0u64 { return Option.None }
+    let at: i32 = SqliteSys.error_offset(db);
+    if at >= 0 {
+        let rel: u32 = at.to_u32();
+        let shifted: u32 = if rel <= std.u32.MAX - base { base + rel } else { std.u32.MAX };
+        Option.Some { value: shifted }
+    } else {
+        Option.None
+    }
+}
+
+priv fn message_of(db: u64, rc: i32) -> str needs { SqliteSys } {
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.zeroed(512u64);
+    let n: i32 = {
+        let dst: [u8] = bytes.slice_mut(0u64, 512u64);
+        if db != 0u64 { SqliteSys.errmsg_copy(db, mut dst) } else { SqliteSys.errstr_copy(rc, mut dst) }
+    };
+    if n <= 0 { return "sqlite error" }
+    try {
+        bytes.to_str_range(0u64, n.to_u64())?
+    } catch {
+        std.Malformed { .. } => "sqlite error",
+    }
+}

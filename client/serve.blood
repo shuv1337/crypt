@@ -2,7 +2,7 @@ namespace crypt
 
 priv fn service_command(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoSync, mut compat: ApiCompat,
                         profile_dir: str, demo: bool, mut run: ServiceCheck, ask: depot.Ask, intent: str) -> depot.Reply
-    needs { NativeKeychain, provider.MailWire, std.sys.Clock, sqlite.SqliteSys, std.sys.Time } fails { sqlite.SqliteError } {
+    needs { NativeKeychain, provider.MailWire, std.sys.Clock, sqlite.SqliteSys } fails { sqlite.SqliteError } {
     // A repeated cancellation may replay its receipt, but cannot stop a
     // newer read which happens to have the same socket-local request id.
     if ask.part is .Stop { key } {
@@ -44,7 +44,7 @@ priv fn service_command(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: A
 /// but before recording its reply must return Stale rather than run it again.
 fn service_result(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoSync, mut compat: ApiCompat,
                        profile_dir: str, demo: bool, mut run: ServiceCheck, mut probe: provider.GmailLink, ask: depot.Ask) -> depot.Reply
-    needs { NativeKeychain, provider.MailWire, std.sys.Clock, sqlite.SqliteSys, std.sys.Time } fails { sqlite.SqliteError } {
+    needs { NativeKeychain, provider.MailWire, std.sys.Clock, sqlite.SqliteSys } fails { sqlite.SqliteError } {
     if ask.resume != 0 { return check_resume(mut db, logins, mut run, mut probe, ask)? }
     if ask.command == "" { return depot.Reply { result: "" } }
     if ask.key == "" { return service_command(mut db, mut logins, mut sched, mut compat, profile_dir, demo, mut run, ask, "")? }
@@ -64,8 +64,12 @@ fn service_result(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoSyn
     // marker so a reconnecting client knows to read the current state.
     // A pending diagnostic completes its receipt after the last step.
     if reply.result != "" && reply.result.len() <= 1_048_576 {
-        post.exec(mut db, "UPDATE service_requests SET answer = ?2 WHERE intent = ?1",
-            [.Text(key), .Text(reply.result.clone())])?
+        try {
+            post.exec(mut db, "UPDATE service_requests SET answer = ?2 WHERE intent = ?1",
+                [.Text(key), .Text(reply.result.clone())])?
+        } catch {
+            err => if !bridge_is_busy(err.kind) { fail err }
+        }
     }
     reply
 }
@@ -90,7 +94,7 @@ priv fn draft_change(command: str, result: str) -> bool {
 priv fn server_owner(path: str, demo: bool, auto_online: bool, offline: bool, initial: Vec<SignIn>,
                      hooks_dir: str, commands: std.sync.Channel<depot.Ask>, replies: std.sync.Sink<depot.Reply>,
                      idle_ctl: std.sync.Sink<IdleCtl>, idle_ev: std.sync.Channel<IdleEvent>)
-    needs { NativeKeychain, provider.NativeMail, provider.MailWire, std.sys.Clock, sqlite.SqliteSys, std.sys.Time, std.sys.Fs } fails { sqlite.SqliteError } {
+    needs { NativeKeychain, provider.NativeMail, provider.MailWire, std.sys.Clock, sqlite.SqliteSys, std.sys.Fs } fails { sqlite.SqliteError } {
     defer commands.close()
     defer replies.close()
     let db = sqlite.Db.open(path, .ReadWrite { create: true })?
@@ -116,8 +120,8 @@ priv fn server_owner(path: str, demo: bool, auto_online: bool, offline: bool, in
     let sched = autosync_start(path, wall_ms())
     if offline || demo { sched.enabled = false }
     let idle_state = IdleState {}
-    let init_path = post.path_state(mut db)?
-    idle_reconcile(mut idle_state, idle_ctl, logins, sched.enabled && !demo && !offline && init_path.path != "Offline" && !init_path.limited())
+    let init_path = post.path_state(db)
+    idle_reconcile(mut idle_state, idle_ctl, logins, sched.enabled && !demo && !offline && !init_path.offline() && !init_path.limited())
     let age = InboxAge {}
     advance_mail(mut db, mut age, 1)?
     let first = post.run(mut db, "\"Directory\"", wall_ms())?
@@ -147,8 +151,8 @@ priv fn server_owner(path: str, demo: bool, auto_online: bool, offline: bool, in
         let reply = service_result(mut db, mut logins, mut sched, mut compat, profile_dir, demo, mut run, mut probe, command)?
         if !demo { kc_on_command_done(mut db, profile_dir, command.command, reply.result) }
         let _ = idle_drain(idle_ev, mut sched, wall_ms())
-        let end_path = post.path_state(mut db)?
-        idle_reconcile(mut idle_state, idle_ctl, logins, sched.enabled && !demo && !offline && end_path.path != "Offline" && !end_path.limited())
+        let end_path = post.path_state(db)
+        idle_reconcile(mut idle_state, idle_ctl, logins, sched.enabled && !demo && !offline && !end_path.offline() && !end_path.limited())
         due = autosync_next_wake(mut db, logins, sched, next_mail(mut db, mut age)?)?
         let latest = post.revision(mut db)?
         reply.changed = latest != revision || reply.changed || tick_changed
@@ -225,15 +229,37 @@ priv fn resolve_web_dir(explicit: str, no_web: bool) -> str needs { std.sys.Fs, 
     ""
 }
 
+priv const SVC_PORT_BASE: u16 = 29731
+priv const SVC_HOOKS_PORT_BASE: u16 = 29751
+priv const SVC_PORT_SPAN: u16 = 20
+
+/// Binds `127.0.0.1:port`. When `port == 0`, probes `base..base+20` (below both the Linux
+/// 32768–60999 and IANA/macOS/Windows 49152–65535 ephemeral ranges, and clear of OpenCode's
+/// 28894/49374 ports), skipping `skip` when nonzero, and falls back to ephemeral port 0.
+fn svc_listen_loopback(port: u16, base: u16, skip: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    if port != 0 { return std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: 32 })? }
+    for offset: u16 in 0..SVC_PORT_SPAN {
+        let cand: u16 = base + offset
+        if skip != 0 && cand == skip { continue }
+        let tried: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.listen(std.sys.SocketAddr.localhost(cand), std.sys.ListenOptions { backlog: 32 })?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        if move tried is .Some(fd) { return move fd }
+    }
+    std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 32 })?
+}
+
 priv fn bind_mail(profile_dir: str, grant: str, port: u16, hooks_port: u16, want_hooks_listener: bool,
                   ot_bin: str, ot_profile: str, mut web: depot.WebOptions, nudge: std.sync.Channel<u8>,
                   requests: std.sync.Sink<depot.Ask>, answers: std.sync.Channel<depot.Reply>) -> u8
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Stdio, std.sys.Fs, std.sys.Process }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Process }
     fails { std.sys.IoError } {
     let directory = try { answers.recv()? } catch { std.sync.ChannelClosed {} => return 1 }
     let accounts = field(field(field(json_value(directory.result), "ok"), "Directory"), "accounts")
     if !(accounts is .List { .. }) { return 1 }
-    let listener = std.sys.Net.listen(0x7f000001, port, 32)?
+    let listener = svc_listen_loopback(port, SVC_PORT_BASE, if want_hooks_listener { hooks_port } else { 0 })?
     defer { std.sys.Net.close(move listener) ?? () }
     let bound_port = std.sys.Net.local_port(listener)?
     let url = "http://127.0.0.1:${bound_port}"
@@ -242,7 +268,7 @@ priv fn bind_mail(profile_dir: str, grant: str, port: u16, hooks_port: u16, want
     let hooks_url = ""
     let bound_hooks_port: u16 = 0
     if want_hooks_listener {
-        let h_listener = std.sys.Net.listen(0x7f000001, hooks_port, 32)?
+        let h_listener = svc_listen_loopback(hooks_port, SVC_HOOKS_PORT_BASE, bound_port)?
         let got_port: Result<u16, std.sys.IoError> = try {
             .Ok(std.sys.Net.local_port(h_listener)?)
         } catch { e => .Err(e) }
@@ -265,7 +291,10 @@ priv fn bind_mail(profile_dir: str, grant: str, port: u16, hooks_port: u16, want
     let tunnel_url = ""
     let tunnel_route = ""
     if ot_bin.len() > 0 && bound_hooks_port != 0 {
-        let hcfg = hooks_load(profile_dir)
+        let hcfg = match hooks_load_checked(profile_dir) {
+            .Ok(c) => c
+            .Err(msg) => { std.sys.Stdio.eprintln(msg); return 1 }
+        }
         let .Some(rname) = opentunnel_ensure_route(profile_dir, mut hcfg) else {
             std.sys.Stdio.eprintln("Could not allocate or save OpenTunnel route name in ${profile_dir}/${HOOKS_FILE}.")
             return 1
@@ -338,7 +367,7 @@ priv fn bind_mail(profile_dir: str, grant: str, port: u16, hooks_port: u16, want
 /// through `<profile_dir>/service.json`. Exits cleanly when `answers` closes.
 pub fn bind_embedded_service(profile_dir: str, port: u16, web_dir: str, no_web: bool, allow_hosts: Vec<str>,
                              requests: std.sync.Sink<depot.Ask>, answers: std.sync.Channel<depot.Reply>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
     defer requests.close()
     defer answers.close()
     let resolved_web = resolve_web_dir(web_dir, no_web)
@@ -347,7 +376,7 @@ pub fn bind_embedded_service(profile_dir: str, port: u16, web_dir: str, no_web: 
     let accounts = field(field(field(json_value(directory.result), "ok"), "Directory"), "accounts")
     if !(accounts is .List { .. }) { return }
     svc_remove_left(profile_dir)
-    let bound: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.listen(0x7f000001, port, 32)?) } catch { e => .Err(e) }
+    let bound: Result<std.os.Fd, std.sys.IoError> = try { .Ok(svc_listen_loopback(port, SVC_PORT_BASE, 0)?) } catch { e => .Err(e) }
     let .Ok(listener) = bound else {
         std.sys.Stdio.eprintln("Crypt: could not bind embedded local service on 127.0.0.1:${port}.")
         return
@@ -364,8 +393,7 @@ pub fn bind_embedded_service(profile_dir: str, port: u16, web_dir: str, no_web: 
 pub fn run_server(path: str, demo: bool, logins: Vec<SignIn>, auto_online: bool, offline: bool, port: u16,
                   web_dir: str, no_web: bool, allow_hosts: Vec<str>,
                   hooks: bool, hooks_port: u16, tunnel: bool, tunnel_profile: str) -> u8
-    needs { NativeKeychain, provider.NativeMail, MailWake, std.sys.Env, std.sys.Fs, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll,
-            std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Stdio, std.sys.Process, std.sys.Sleep, std.sys.Signals } {
+    needs { NativeKeychain, provider.NativeMail, MailWake, std.sys.Env, std.sys.Fs, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.sys.Signals } {
     let resolved_web = resolve_web_dir(web_dir, no_web)
     if !no_web && web_dir.len() > 0 && resolved_web.len() == 0 {
         std.sys.Stdio.eprintln("Web UI directory is missing index.html: ${web_dir}")
@@ -386,7 +414,11 @@ pub fn run_server(path: str, demo: bool, logins: Vec<SignIn>, auto_online: bool,
     }
     let eff_hooks_port = hooks_port
     if tunnel && eff_hooks_port == 0 && profile_dir.len() > 0 {
-        eff_hooks_port = hooks_load(profile_dir).tunnel_port
+        let hcfg = match hooks_load_checked(profile_dir) {
+            .Ok(c) => c
+            .Err(msg) => { std.sys.Stdio.eprintln(msg); return 1 }
+        }
+        eff_hooks_port = hcfg.tunnel_port
     }
     let want_hooks_listener = tunnel || eff_hooks_port != 0
     let web = depot.WebOptions {
@@ -459,6 +491,7 @@ pub fn run_server(path: str, demo: bool, logins: Vec<SignIn>, auto_online: bool,
         nudge_ch.close()
         requests.close()
         answers.close()
+        provider.NativeMail.cancel_all()
         let _ = store.join()
         let _ = idler.join()
         let _ = sig_task.join()

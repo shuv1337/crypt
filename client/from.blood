@@ -1,6 +1,5 @@
 namespace crypt
 
-@derive(Clone)
 pub struct FromAddress {
     address: str
     name: str

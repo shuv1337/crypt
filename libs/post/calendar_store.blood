@@ -117,7 +117,7 @@ priv fn cs_file_id(inv: cal_Invitation, answer: cal_Partstat) -> str {
 }
 
 /// Which version was answered and what counted as a change of plans.
-@derive(Eq, Clone)
+@derive(Eq)
 priv struct cs_Marker {
     answer: cal_Partstat
     sequence: i64

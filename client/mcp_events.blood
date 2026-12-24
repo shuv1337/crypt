@@ -6,7 +6,6 @@ pub const MCP_EVENTS_URI: str = "inbox://events"
 const MCP_EVENTS_PAGE: u64 = 100
 
 /// Tracks whether the current MCP stdio session is subscribed to `inbox://events`.
-@derive(Clone)
 pub struct McpEventsSub {
     active: bool = false
     cursor: i64 = 0
@@ -26,33 +25,65 @@ pub fn mcp_resources_list() -> str {
     out.field_text("mimeType", "application/json")
     out.end_obj()
     out.end_list()
+    mcp_cache_fields(mut out, 300_000)
     out.end_obj()
     out.finish()
 }
 
-/// Reads the current `WatchEvents` high-water mark without returning rows.
-pub fn mcp_events_head(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>) -> Option<i64> {
-    let cmd = "{\"WatchEvents\":{\"after\":0,\"limit\":0,\"account\":null,\"types\":[]}}"
-    let .Some(raw) = exchange(tx, rx, .Command { json: cmd }) else { return .None }
+pub enum EventsErr {
+    Stopped
+    Failed { sentence: str }
+}
+
+/// Reads one raw `WatchEvents` page from the mail worker (unscoped).
+pub fn mcp_events_fetch(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+    after: i64, limit: u64, account: str, types: Vec<str>) -> Result<std.json.Value, EventsErr> {
+    let out = post.Out.new()
+    out.obj()
+    out.key("WatchEvents")
+    out.obj()
+    out.field_int("after", after)
+    out.field_uint("limit", limit)
+    if account.len() > 0 { out.field_text("account", account) } else { out.field_null("account") }
+    out.key("types")
+    out.list()
+    for t in types { out.text(t) }
+    out.end_list()
+    out.end_obj()
+    out.end_obj()
+    let .Some(raw) = exchange(tx, rx, .Command { json: out.finish() }) else {
+        return .Err(.Stopped)
+    }
     let we = field(field(json_value(raw), "ok"), "WatchEvents")
-    if !(we is .Object { .. }) { return .None }
-    .Some(wire_signed(we, "cursor"))
+    if !(we is .Object { .. }) { return .Err(.Failed { sentence: "Crypt couldn't read the event feed." }) }
+    .Ok(we)
+}
+
+/// Reads the current `WatchEvents` high-water mark without returning rows.
+pub fn mcp_events_head(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>) -> Result<i64, EventsErr> {
+    match mcp_events_fetch(tx, rx, 0, 0, "", []) {
+        .Ok(we) => .Ok(wire_signed(we, "cursor"))
+        .Err(err) => .Err(err)
+    }
+}
+
+pub fn mcp_events_rpc_err(err: EventsErr) -> (i64, str) {
+    match err {
+        .Stopped => (-31002, "Crypt stopped before answering.")
+        .Failed { .. } => (-32603, "Crypt couldn't read mail events.")
+    }
 }
 
 /// Formats one page of `events_list` (scoped by `policy`), returning JSON text.
 pub fn mcp_events_page(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, policy: AgentPolicy,
-    after: i64, limit: u64, account: str, types: Vec<str>) -> Result<str, str> {
-    let acc_json = if account.len() > 0 {
-        if !agent_scope_allows(policy, account) { return .Ok("{\"cursor\":${after},\"events\":[],\"has_more\":false}") }
-        std.json.encode(account)
-    } else { "null" }
-    let cmd = "{\"WatchEvents\":{\"after\":${after},\"limit\":${limit},\"account\":${acc_json},\"types\":${std.json.encode(types)}}}"
-    let .Some(raw) = exchange(tx, rx, .Command { json: cmd }) else { return .Err("Crypt stopped before answering.") }
-    let root = json_value(raw)
-    let ok = field(root, "ok")
-    if ok is .Null { return .Err("Crypt couldn't read the event feed.") }
-    let we = field(ok, "WatchEvents")
-    if !(we is .Object { .. }) { return .Err("Crypt couldn't read the event feed.") }
+    after: i64, limit: u64, account: str, types: Vec<str>) -> Result<str, EventsErr> {
+    if account.len() > 0 && !agent_scope_allows(policy, account) {
+        return .Ok("{\"cursor\":${after},\"events\":[],\"has_more\":false}")
+    }
+    let we = match mcp_events_fetch(tx, rx, after, limit, account, types) {
+        .Ok(v) => v
+        .Err(msg) => return .Err(msg)
+    }
     let cursor = wire_signed(we, "cursor")
     let has_more = wire_flag(we, "has_more")
     let events = field(we, "events")
@@ -103,11 +134,12 @@ pub fn mcp_resources_read(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEven
     params: std.json.Value) -> Result<str, (i64, str)> {
     let uri = wire_string(field(params, "uri"))
     if uri != MCP_EVENTS_URI { return .Err((-32002, "Resource not found")) }
-    let .Some(head) = mcp_events_head(tx, rx) else { return .Err((-32603, "Crypt couldn't read mail events.")) }
+    let head = match mcp_events_head(tx, rx) { .Ok(h) => h, .Err(e) => return .Err(mcp_events_rpc_err(e)) }
     let page_i64 = MCP_EVENTS_PAGE.to_i64()
     let after: i64 = if head > page_i64 { head - page_i64 } else { 0 }
-    let .Ok(data) = mcp_events_page(tx, rx, policy, after, MCP_EVENTS_PAGE, "", []) else {
-        return .Err((-32603, "Crypt couldn't read mail events."))
+    let data = match mcp_events_page(tx, rx, policy, after, MCP_EVENTS_PAGE, "", []) {
+        .Ok(d) => d
+        .Err(e) => return .Err(mcp_events_rpc_err(e))
     }
     let out = post.Out.new()
     out.obj()
@@ -119,6 +151,7 @@ pub fn mcp_resources_read(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEven
     out.field_text("text", data)
     out.end_obj()
     out.end_list()
+    mcp_cache_fields(mut out, 0)
     out.end_obj()
     .Ok(out.finish())
 }
@@ -130,9 +163,7 @@ pub fn mcp_resources_subscribe(tx: std.sync.Sink<Work>, rx: std.sync.Channel<Mai
     if uri != MCP_EVENTS_URI { return .Err((-32002, "Resource not found")) }
     if on {
         if !sub.active {
-            let .Some(head) = mcp_events_head(tx, rx) else {
-                return .Err((-32603, "Crypt couldn't read mail events."))
-            }
+            let head = match mcp_events_head(tx, rx) { .Ok(h) => h, .Err(e) => return .Err(mcp_events_rpc_err(e)) }
             sub.cursor = head
             sub.active = true
         }
@@ -145,15 +176,18 @@ pub fn mcp_resources_subscribe(tx: std.sync.Sink<Work>, rx: std.sync.Channel<Mai
 /// Polls for new `WatchEvents` past `sub.cursor`. Returns `Some(notification_json)` when new
 /// visible events arrived, advancing `sub.cursor`.
 pub fn mcp_events_poll(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
-    policy: AgentPolicy, mut sub: McpEventsSub) -> Option<str> {
-    if !sub.active { return .None }
-    let .Ok(data) = mcp_events_page(tx, rx, policy, sub.cursor, MCP_EVENTS_PAGE, "", []) else { return .None }
+    policy: AgentPolicy, mut sub: McpEventsSub) -> Result<Option<str>, EventsErr> {
+    if !sub.active { return .Ok(.None) }
+    let data = match mcp_events_page(tx, rx, policy, sub.cursor, MCP_EVENTS_PAGE, "", []) {
+        .Ok(d) => d
+        .Err(e) => return .Err(e)
+    }
     let root = json_value(data)
     let next = wire_signed(root, "cursor")
     let events = field(root, "events")
     if next > sub.cursor { sub.cursor = next }
-    if length(events) == 0 { return .None }
-    .Some("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/resources/updated\",\"params\":{\"uri\":\"${MCP_EVENTS_URI}\"}}")
+    if length(events) == 0 { return .Ok(.None) }
+    .Ok(.Some("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/resources/updated\",\"params\":{\"uri\":\"${MCP_EVENTS_URI}\"}}"))
 }
 
 /// Tool: `events_list`.
@@ -189,8 +223,9 @@ pub fn mcp_tool_events_list(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEv
         types = move list
     }
     match mcp_events_page(tx, rx, policy, after, limit, account, types) {
-        .Ok(json) => .Done { json }
-        .Err(sentence) => .Refused { sentence }
+        .Ok(json) => .Done { json: json.clone() }
+        .Err(.Stopped) => .Stopped
+        .Err(.Failed { sentence }) => .Refused { sentence: sentence.clone() }
     }
 }
 

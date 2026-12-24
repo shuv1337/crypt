@@ -36,7 +36,6 @@ pub struct ReaderPreview {
 }
 
 /// What the reader's look does. Escape is `Act.Back`.
-@derive(Clone)
 pub enum PreviewAct {
     /// Look at the file of the conversation being read that the service names by this
     /// message's id and this part's id.

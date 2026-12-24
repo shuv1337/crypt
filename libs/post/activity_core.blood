@@ -202,7 +202,7 @@ pub fn activity_write_outcome(o: activity_Outcome, op: i64, mut out: Out) {
 /// answers. None when no account has it. The accounts are walked and each asked by its own
 /// key (CROSS JOIN keeps that order), so a batch of ids never scans every conversation.
 pub fn activity_owner(mut db: sqlite.Db, thread: str) -> Option<str> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
-    find_text(mut db, "SELECT a.id FROM accounts a CROSS JOIN threads t WHERE t.account = a.id AND t.id = ?1 ORDER BY a.ordinal, a.id LIMIT 1", [.Text(thread.clone())])?
+    find_text(mut db, "SELECT a.id FROM accounts a CROSS JOIN threads t WHERE t.account = a.id AND t.id = ?1 AND t.messages > 0 ORDER BY a.ordinal, a.id LIMIT 1", [.Text(thread.clone())])?
 }
 
 /// The account's inbox; None when it has none (a return to the inbox then answers `NoInbox`).

@@ -67,6 +67,7 @@ pub extern service NativeDesktop {
     fn request_default_mail() -> u8 = "blood_crypt_request_default_mail"
     fn refresh_cursor() -> u64 = "blood_crypt_refresh_cursor"
     fn install_wake_monitor(host: u64) -> u64 = "blood_crypt_install_wake_monitor"
+    fn install_mouse_nav(host: u64) -> u64 = "blood_crypt_install_mouse_nav"
     fn window_frame_get(mut out4: [f64]) -> u64 = "blood_crypt_window_frame_get"
     fn window_frame_set(x: f64, y: f64, w: f64, h: f64) -> u64 = "blood_crypt_window_frame_set"
     fn install_crash_log(dir: [u8]) -> u64 = "blood_crypt_install_crash_log"
@@ -90,9 +91,9 @@ pub shareable extern service NativeKeychain {
     fn mark_downloaded(path: [u8]) -> u8 = "blood_crypt_mark_downloaded"
 }
 
-pub fn install_native(sh: ui.WindowShell, local: bool) -> bool needs { NativeDesktop } {
+pub fn install_native(sh: ui.Window, local: bool) -> bool needs { NativeDesktop } {
     if std.os.macos() {
-        let _ = NativeDesktop.menu(sh.host_handle(), ui.EV_KEY.to_u64(), if local { 1 } else { 0 }, MBAR_EVENT.to_u64())
+        let _ = NativeDesktop.menu(sh.host_handle(), ui.engine.EV_KEY.to_u64(), if local { 1 } else { 0 }, MBAR_EVENT.to_u64())
     }
     NativeDesktop.reduce_motion() == 1
 }
@@ -423,7 +424,7 @@ fn mbar_allows(s: Shell, id: u64) -> bool {
 /// The key a picked Edit command stands for (and Import Message…, the host's own Command-O),
 /// as the keyboard sends it: the pick then goes the key's own way, to the field, the editor or
 /// the binding that has that chord now. Kind 0 for a command that is no key's.
-fn mbar_key(id: u64, t_ns: u64) -> ui.HostEvent {
+fn mbar_key(id: u64, t_ns: u64) -> ui.engine.HostEvent {
     // The letter each chord names: o, z, x, c, v, a, f, g.
     let code: i32 = 0
     if id == MBAR_IMPORT { code = 111 }
@@ -434,10 +435,10 @@ fn mbar_key(id: u64, t_ns: u64) -> ui.HostEvent {
     if id == MBAR_SELECT_ALL { code = 97 }
     if id == MBAR_FIND { code = 102 }
     if id == MBAR_FIND_NEXT || id == MBAR_FIND_PREV { code = 103 }
-    if code == 0 { return ui.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns } }
+    if code == 0 { return ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns } }
     // Command, and Shift with it for Redo and Find Previous.
     let mods: u32 = if id == MBAR_REDO || id == MBAR_FIND_PREV { 3 } else { 1 }
-    ui.HostEvent { kind: ui.EV_KEY, mods, a: code, b: 0, t_ns }
+    ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods, a: code, b: 0, t_ns }
 }
 
 /// The act a picked command stands for, once `mbar_allows` has said it acts now. `.None` for

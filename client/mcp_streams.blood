@@ -1,0 +1,467 @@
+/// MCP Events (SEP-3415) over stdio: the `events/list` catalog and open `events/stream` requests.
+/// Each event is a doorbell carrying ids and times from `WatchEvents`, never a sender, subject, or body.
+namespace crypt
+
+pub const MCP_EVENTS_EXTENSION: str = "io.modelcontextprotocol/events"
+const MCP_SUBSCRIPTION_ID: str = "io.modelcontextprotocol/subscriptionId"
+
+/// A stream is never quiet for longer than this; clients drop it after three missed heartbeats.
+const MCP_HEARTBEAT_MS: u64 = 25_000
+const MCP_COALESCE_MS: u64 = 3_000
+const MCP_COALESCE_MAX_MS: u64 = 15_000
+const MCP_EVENT_ITEMS: u64 = 20
+/// Pages scanned per turn (10 * `post.ACTIVITY_PAGE_MAX` = 1,000 rows) before yielding to other requests.
+const MCP_SCAN_PAGES: u64 = 10
+const MCP_STREAMS_MAX: u64 = 64
+
+/// The four push event types advertised by `events/list`.
+@derive(Copy, Eq)
+priv enum McpEvent {
+    Received
+    Sent
+    SendFailed
+    Trouble
+}
+
+priv fn McpEvent.from_name(name: str) -> Option<McpEvent> {
+    match name {
+        "mail.message.received" => .Some(.Received)
+        "mail.message.sent" => .Some(.Sent)
+        "mail.send.failed" => .Some(.SendFailed)
+        "mail.sync.trouble" => .Some(.Trouble)
+        _ => .None
+    }
+}
+
+priv fn McpEvent.name(e: McpEvent) -> str {
+    match e {
+        .Received => "mail.message.received"
+        .Sent => "mail.message.sent"
+        .SendFailed => "mail.send.failed"
+        .Trouble => "mail.sync.trouble"
+    }
+}
+
+priv fn McpEvent.feed_kind(e: McpEvent) -> str {
+    match e {
+        .Received => post.ACTIVITY_NEW
+        .Sent => post.ACTIVITY_SENT
+        .SendFailed => post.ACTIVITY_SEND_FAILED
+        .Trouble => post.ACTIVITY_TROUBLE
+    }
+}
+
+priv fn McpEvent.description(e: McpEvent) -> str {
+    match e {
+        .Received => "New mail from other people. From an IMAP account, only what arrives in the inbox. Each event lists up to ${MCP_EVENT_ITEMS} messages by id; read them with read_conversation."
+        .Sent => "The account's server accepted a message sent from Crypt. operation is the send's id."
+        .SendFailed => "The account's server refused a message sent from Crypt. operation is the send's id; events_list says why."
+        .Trouble => "An account stopped syncing (failing) or syncs again (recovered)."
+    }
+}
+
+priv fn McpEvent.is_mail(e: McpEvent) -> bool { !(e is .Trouble) }
+priv fn McpEvent.has_operation(e: McpEvent) -> bool { e is .Sent | .SendFailed }
+
+/// One open `events/stream` request.
+pub struct McpStream {
+    /// The request's JSON-RPC id, already encoded as JSON.
+    id_json: str
+    event: McpEvent
+    account: str = ""
+    conversation: str = ""
+    coalesce_ms: u64 = MCP_COALESCE_MS
+    /// Drops rows older than this while an initial replay is in flight (`maxAgeMs`).
+    not_before: i64 = 0
+    cursor: i64 = 0
+    /// When the next scan for this stream is due. Later events do not push it back.
+    due: Option<u64> = .None
+    /// When the client last heard from this stream.
+    beat: u64 = 0
+}
+
+@derive(Copy, Eq)
+priv enum McpActive { Always, OnTruncated }
+
+priv fn mcp_schema_obj_open(mut out: post.Out, key: str) {
+    out.key(key)
+    out.obj()
+    out.field_text("type", "object")
+    out.key("properties")
+    out.obj()
+}
+
+priv fn mcp_schema_obj_close(mut out: post.Out, required: Vec<str>) {
+    out.end_obj()
+    if required.len() > 0 {
+        out.key("required")
+        out.list()
+        for name in required { out.text(name) }
+        out.end_list()
+    }
+    out.field_bool("additionalProperties", false)
+    out.end_obj()
+}
+
+priv fn mcp_event_type(mut out: post.Out, event: McpEvent) {
+    out.obj()
+    out.field_text("name", event.name())
+    out.field_text("description", event.description())
+    out.key("delivery")
+    out.list()
+    out.text("push")
+    out.end_list()
+
+    mcp_schema_obj_open(mut out, "inputSchema")
+    mcpc_pstr(mut out, "account", "", "Only this account id.")
+    if event.is_mail() { mcpc_pstr(mut out, "conversation_id", "", "Only this conversation.") }
+    mcpc_pint(mut out, "coalesce_ms", true, 0, true, MCP_COALESCE_MAX_MS.to_i64(),
+        "Wait this long to batch a burst into one event. Default ${MCP_COALESCE_MS}.")
+    mcp_schema_obj_close(mut out, [])
+
+    mcp_schema_obj_open(mut out, "payloadSchema")
+    out.key("v")
+    out.obj()
+    out.field_text("type", "integer")
+    out.end_obj()
+    out.key("items")
+    out.obj()
+    out.field_text("type", "array")
+    out.field_uint("maxItems", MCP_EVENT_ITEMS)
+
+    mcp_schema_obj_open(mut out, "items")
+    let required: Vec<str> = ["account", "at"]
+    mcpc_pstr(mut out, "account", "", "")
+    mcpc_pstr(mut out, "at", "", "")
+    if event.is_mail() {
+        for name in ["conversation_id", "message_id", "crypt_url"] {
+            mcpc_pstr_null(mut out, name, "")
+            required.push(name.clone())
+        }
+    } else {
+        mcpc_penum(mut out, "state", ["failing", "recovered"], "")
+        required.push("state")
+    }
+    if event.has_operation() {
+        out.key("operation")
+        out.obj()
+        out.key("type")
+        out.list()
+        out.text("integer")
+        out.text("null")
+        out.end_list()
+        out.end_obj()
+        required.push("operation")
+    }
+    mcp_schema_obj_close(mut out, required)
+
+    out.end_obj()
+    mcp_schema_obj_close(mut out, ["v", "items"])
+    out.end_obj()
+}
+
+/// JSON result of `events/list`.
+pub fn mcp_event_types() -> str {
+    let out = post.Out.new()
+    out.obj()
+    out.key("events")
+    out.list()
+    for event in [McpEvent.Received, McpEvent.Sent, McpEvent.SendFailed, McpEvent.Trouble] {
+        mcp_event_type(mut out, event)
+    }
+    out.end_list()
+    out.end_obj()
+    out.finish()
+}
+
+priv fn mcp_note_open(verb: str) -> post.Out {
+    let out = post.Out.new()
+    out.obj()
+    out.field_text("jsonrpc", "2.0")
+    out.field_text("method", "notifications/events/${verb}")
+    out.key("params")
+    out.obj()
+    out
+}
+
+priv fn mcp_note_close(move out: post.Out, id_json: str, cursor: i64) -> str {
+    out.field_text("cursor", "${cursor}")
+    out.key("_meta")
+    out.obj()
+    out.field_raw(MCP_SUBSCRIPTION_ID, id_json)
+    out.end_obj()
+    out.end_obj()
+    out.end_obj()
+    out.finish()
+}
+
+priv fn mcp_stream_active(id_json: str, cursor: i64, truncated: bool) -> str {
+    let out = mcp_note_open("active")
+    out.field_bool("truncated", truncated)
+    out.field_uint("heartbeatMs", MCP_HEARTBEAT_MS)
+    mcp_note_close(move out, id_json, cursor)
+}
+
+/// Formats one non-empty batch of raw `WatchEvents` rows as a `notifications/events/event` line
+/// carrying `cursor` as its resulting stream position.
+priv fn mcp_stream_event(s: McpStream, cursor: i64, events: Vec<std.json.Value>) -> str {
+    let last_ev = events[events.len() - 1]
+    let last_seq = wire_signed(last_ev, "seq")
+    let last_at = wire_signed(last_ev, "at_ms")
+    let out = mcp_note_open("event")
+    // A new feed numbers from 1 again; the timestamp keeps its ids apart from previously seen ones.
+    out.field_text("eventId", "${last_seq}-${last_at}")
+    out.field_text("name", s.event.name())
+    out.field_text("timestamp", mcpc_iso(last_at))
+    out.key("data")
+    out.obj()
+    out.field_uint("v", 1)
+    out.key("items")
+    out.list()
+    for ev in events {
+        let acc = wire_string(field(ev, "account"))
+        out.obj()
+        out.field_text("account", acc)
+        out.field_text("at", mcpc_iso(wire_signed(ev, "at_ms")))
+        if s.event.is_mail() {
+            let conv = wire_string(field(ev, "conversation_id"))
+            let msg = wire_string(field(ev, "message_id"))
+            if conv.len() > 0 { out.field_text("conversation_id", conv) } else { out.field_null("conversation_id") }
+            if msg.len() > 0 { out.field_text("message_id", msg) } else { out.field_null("message_id") }
+            if conv.len() > 0 {
+                out.field_opt_text("crypt_url", mail_link(Key { account: acc.clone(), id: conv.clone() }, msg))
+            } else {
+                out.field_null("crypt_url")
+            }
+            if s.event.has_operation() {
+                if field(ev, "operation") is .Number { .. } { out.field_int("operation", wire_signed(ev, "operation")) }
+                else { out.field_null("operation") }
+            }
+        } else {
+            let state = if wire_string(field(ev, "detail")) == post.ACTIVITY_RECOVERED { "recovered" } else { "failing" }
+            out.field_text("state", state)
+        }
+        out.end_obj()
+    }
+    out.end_list()
+    out.end_obj()
+    mcp_note_close(move out, s.id_json, cursor)
+}
+
+/// Scans up to `MCP_SCAN_PAGES` past `s.cursor`, appending batched notifications into `lines`.
+/// Leaves `s.due` set when more rows remain (or a read fails). Returns whether any row was older than `s.not_before`.
+priv fn mcp_stream_fetch(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+    cursor: i64, account: str, types: Vec<str>, mut stopped: bool) -> Option<std.json.Value> {
+    let r = mcp_events_fetch(tx, rx, cursor, post.ACTIVITY_PAGE_MAX, account, types)
+    if r is .Err(.Stopped) { stopped = true; return .None }
+    if r is .Ok(page) { return .Some(page.clone()) }
+    .None
+}
+
+priv fn mcp_stream_scan(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, policy: AgentPolicy,
+    mut s: McpStream, now_ms: u64, mut lines: Vec<str>) -> Result<bool, EventsErr> {
+    let truncated = false
+    let stopped = false
+    let items: Vec<std.json.Value> = []
+    let batch_cursor = s.cursor
+    let types: Vec<str> = [s.event.feed_kind()]
+    s.due = .Some(now_ms)
+    for _ in 0..MCP_SCAN_PAGES {
+        let .Some(page) = mcp_stream_fetch(tx, rx, s.cursor, s.account, types, mut stopped) else { break }
+        let events = field(page, "events")
+        for i in 0..length(events) {
+            let ev = wire_at(events, i)
+            if !(ev is .Object { .. }) { continue }
+            if !agent_scope_allows(policy, wire_string(field(ev, "account"))) { continue }
+            if s.conversation != "" && wire_string(field(ev, "conversation_id")) != s.conversation { continue }
+            if s.not_before > 0 && wire_signed(ev, "at_ms") < s.not_before {
+                truncated = true
+                continue
+            }
+            if items.len() == MCP_EVENT_ITEMS {
+                lines.push(mcp_stream_event(s, batch_cursor, items))
+                items.clear()
+            }
+            batch_cursor = wire_signed(ev, "seq")
+            items.push(ev)
+        }
+        s.cursor = wire_signed(page, "cursor")
+        if items.len() > 0 {
+            lines.push(mcp_stream_event(s, s.cursor, items))
+            items.clear()
+        }
+        if !wire_flag(page, "has_more") {
+            s.due = .None
+            s.not_before = 0
+            break
+        }
+    }
+    if stopped { .Err(.Stopped) } else { .Ok(truncated) }
+}
+
+/// Scans `s` and prepends `notifications/events/active` when required or when rows were dropped.
+priv fn mcp_stream_replay(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, policy: AgentPolicy,
+    mut s: McpStream, now_ms: u64, mode: McpActive, was_truncated: bool, mut lines: Vec<str>) -> Result<(), EventsErr> {
+    let before = s.cursor
+    let always = mode == McpActive.Always
+    let truncated = was_truncated
+    let reserve = always || truncated || s.not_before > 0
+    let slot = lines.len()
+    if reserve { lines.push("") }
+    let first_event = lines.len()
+    let did_trunc = match mcp_stream_scan(tx, rx, policy, mut s, now_ms, mut lines) {
+        .Ok(t) => t
+        .Err(e) => return .Err(e)
+    }
+    if did_trunc { truncated = true }
+    let emitted = lines.len() > first_event
+    if reserve {
+        if always || truncated {
+            lines[slot] = mcp_stream_active(s.id_json, if emitted { before } else { s.cursor }, truncated)
+        } else {
+            let _ = try lines.remove(slot)
+        }
+    }
+    if always || truncated || emitted { s.beat = now_ms }
+    .Ok(())
+}
+
+priv fn mcp_stream_index(streams: Vec<McpStream>, id_json: str) -> Option<u64> {
+    for i in 0..streams.len() {
+        if streams[i].id_json == id_json { return .Some(i) }
+    }
+    .None
+}
+
+/// Opens the stream requested by `id_json`, returning its grant and any replayed notifications, or a JSON-RPC error.
+pub fn mcp_stream_open(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, policy: AgentPolicy,
+    mut streams: Vec<McpStream>, id_json: str, params: std.json.Value, now_ms: u64) -> Result<Vec<str>, (i64, str)> {
+    if !mcpc_only(params, ["name", "arguments", "cursor", "maxAgeMs", "_meta"]) {
+        return .Err((-32602, "Invalid params"))
+    }
+    let .Str { value: name } = field(params, "name") else {
+        return .Err((-32602, "Missing event name."))
+    }
+    let .Some(event) = McpEvent.from_name(name) else {
+        return .Err((-32023, "Unknown event. Call events/list."))
+    }
+    let account = ""
+    let conversation = ""
+    let coalesce_ms: u64 = MCP_COALESCE_MS
+    let given = field(params, "arguments")
+    if !(given is .Null) {
+        if !(given is .Object { .. }) { return .Err((-32602, "arguments must be an object.")) }
+        let allowed: Vec<str> = ["account", "coalesce_ms"]
+        if event.is_mail() { allowed.push("conversation_id") }
+        if !mcpc_only(given, allowed) { return .Err((-32602, "Unknown argument for ${event.name()}.")) }
+        let .Some(acc) = mcpc_str(given, "account", 256) else { return .Err((-32602, "account must be a string.")) }
+        let .Some(conv) = mcpc_str(given, "conversation_id", 2048) else { return .Err((-32602, "conversation_id must be a string.")) }
+        account = move acc
+        conversation = move conv
+        if mcpc_has(given, "coalesce_ms") {
+            let .Some(n) = mcpc_u64(given, "coalesce_ms", 0, MCP_COALESCE_MAX_MS) else {
+                return .Err((-32602, "coalesce_ms must be an integer from 0 to ${MCP_COALESCE_MAX_MS}."))
+            }
+            coalesce_ms = n
+        }
+    }
+    let resume = field(params, "cursor")
+    if !(resume is .Null | .Str { .. }) { return .Err((-32602, "cursor must be a string.")) }
+    let max_age: Option<u64> = .None
+    if !(field(params, "maxAgeMs") is .Null) {
+        let .Some(age) = mcpc_u64(params, "maxAgeMs", 0, std.u64.MAX) else {
+            return .Err((-32602, "maxAgeMs must be a non-negative integer."))
+        }
+        max_age = .Some(age)
+    }
+    if account.len() > 0 && !agent_scope_allows(policy, account) { return .Err((-32024, "Account is outside client \"${policy.id}\" scope.")) }
+    let replacing = mcp_stream_index(streams, id_json) is .Some(_)
+    if !replacing && streams.len() >= MCP_STREAMS_MAX { return .Err((-32603, "Too many event streams are open.")) }
+    let head = match mcp_events_head(tx, rx) { .Ok(h) => h, .Err(e) => return .Err(mcp_events_rpc_err(e)) }
+    if replacing { mcp_stream_cancel(mut streams, id_json) }
+
+    // Without a cursor the stream starts now. One this feed never gave out cannot be replayed from.
+    let truncated = false
+    let cursor = head
+    let not_before: i64 = 0
+    if resume is .Str { value } {
+        let from = std.num.parse_i64(value) ?? -1
+        if from >= 0 && from <= head {
+            cursor = from
+            if from < head && max_age is .Some(age) && age < now_ms {
+                not_before = (now_ms - age).to_i64()
+            }
+        } else {
+            truncated = true
+        }
+    }
+    let s = McpStream { id_json: id_json.clone(), event, account, conversation, coalesce_ms, not_before, cursor, beat: now_ms }
+    let lines: Vec<str> = []
+    if s.cursor < head {
+        if mcp_stream_replay(tx, rx, policy, mut s, now_ms, .Always, truncated, mut lines) is .Err(.Stopped) {
+            return .Err((-31002, "Crypt stopped before answering."))
+        }
+    } else {
+        lines.push(mcp_stream_active(s.id_json, s.cursor, truncated))
+    }
+    streams.push(move s)
+    .Ok(lines)
+}
+
+/// Forgets the stream opened by `id_json`, if it is open.
+pub fn mcp_stream_cancel(mut streams: Vec<McpStream>, id_json: str) {
+    if mcp_stream_index(streams, id_json) is .Some(i) {
+        let _ = try streams.remove(i)
+    }
+}
+
+priv fn mcp_streams_beat_into(mut streams: Vec<McpStream>, now_ms: u64, mut lines: Vec<str>) {
+    for s in mut streams {
+        if now_ms >= s.beat && now_ms - s.beat < MCP_HEARTBEAT_MS { continue }
+        s.beat = now_ms
+        lines.push(mcp_note_close(mcp_note_open("heartbeat"), s.id_json, s.cursor))
+    }
+}
+
+/// The heartbeats that are due. A clock set back counts as due.
+pub fn mcp_streams_beat(mut streams: Vec<McpStream>, now_ms: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    mcp_streams_beat_into(mut streams, now_ms, mut lines)
+    lines
+}
+
+/// Reads the feed for every open stream, returning any ready events followed by due heartbeats.
+pub fn mcp_streams_poll(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, policy: AgentPolicy,
+    mut streams: Vec<McpStream>, now_ms: u64, mut lost: bool) -> Vec<str> {
+    let lines: Vec<str> = []
+    if streams.len() == 0 { return lines }
+    let head_res = mcp_events_head(tx, rx)
+    if head_res is .Err(.Stopped) { lost = true; return lines }
+    if head_res is .Ok(head) {
+        for s in mut streams {
+            if head == s.cursor { continue }
+            if head < s.cursor {
+                // Another mailbox took this one's place, so its feed starts over.
+                s.cursor = head
+                s.due = .None
+                s.not_before = 0
+                s.beat = now_ms
+                lines.push(mcp_stream_active(s.id_json, head, true))
+            } else if s.account.len() > 0 && !agent_scope_allows(policy, s.account) {
+                s.cursor = head
+                s.due = .None
+                s.not_before = 0
+            } else {
+                let due = s.due ?? (now_ms + s.coalesce_ms)
+                if now_ms < due && due - now_ms <= s.coalesce_ms {
+                    s.due = .Some(due)
+                } else if mcp_stream_replay(tx, rx, policy, mut s, now_ms, .OnTruncated, false, mut lines) is .Err(.Stopped) {
+                    lost = true
+                    return lines
+                }
+            }
+        }
+    }
+    mcp_streams_beat_into(mut streams, now_ms, mut lines)
+    lines
+}

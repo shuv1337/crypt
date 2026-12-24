@@ -27,7 +27,7 @@ pub fn render(html: str) -> Document {
 
 /// Declares `doc` under the open container as one column `width` points wide, in the reader's
 /// light or dark colours. Links are drawn as links but send nothing.
-pub fn draw<Msg>(mut v: ui.slab.View<Msg>, doc: Document, width: f32, dark: bool) {
+pub fn draw<Msg>(mut v: ui.View<Msg>, doc: Document, width: f32, dark: bool) {
     draw_document(mut v, doc, width, dark, |_link: u32| -> Option<Msg> { .None })
 }
 
@@ -35,13 +35,13 @@ pub fn draw<Msg>(mut v: ui.slab.View<Msg>, doc: Document, width: f32, dark: bool
 /// sends (`.None` leaves that link inert). Only links whose `kind.opens()` are ever asked for.
 /// Nothing is opened here: the host decides what its message does, and can read
 /// `doc.links[i].flags` first to warn before it opens anything.
-pub fn draw_links<Msg>(mut v: ui.slab.View<Msg>, doc: Document, width: f32, dark: bool, press: fn(u32) -> Option<Msg>) {
+pub fn draw_links<Msg>(mut v: ui.View<Msg>, doc: Document, width: f32, dark: bool, press: fn(u32) -> Option<Msg>) {
     draw_document(mut v, doc, width, dark, press)
 }
 
 /// `draw_links`, with italic text set in the italic faces the host registered and names in
 /// `faces` (see `Faces`). Without them, as in `draw` and `draw_links`, italic text is set upright.
-pub fn draw_with<Msg>(mut v: ui.slab.View<Msg>, doc: Document, width: f32, dark: bool, faces: Faces, press: fn(u32) -> Option<Msg>) {
+pub fn draw_with<Msg>(mut v: ui.View<Msg>, doc: Document, width: f32, dark: bool, faces: Faces, press: fn(u32) -> Option<Msg>) {
     draw_faces(mut v, doc, width, dark, faces, press)
 }
 

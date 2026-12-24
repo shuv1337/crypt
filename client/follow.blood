@@ -54,7 +54,6 @@ pub const FOLLOW_KEPT: str = "Couldn't change that. Try again."
 /// A conversation one of the menu's lists names: a follow-up as the service lists it
 /// (`FollowUps`) or a watched conversation (`WatchedThreads`), with what its row says once
 /// its summary is read (`Summaries`).
-@derive(Clone)
 pub struct FollowItem {
     key: Key = Key {}
     /// A follow-up's time: when it comes back if nobody has replied (UTC ms). 0 for a
@@ -76,7 +75,6 @@ pub enum FollowPage { When, Waiting, Item, Watched, WatchedItem }
 
 /// One step. A step names its conversation by key, never by a row's number: the list can be
 /// read again between a row's drawing and its press.
-@derive(Clone)
 pub enum FollowStep {
     /// "Remind me if no reply…": the menu as the times to choose from, for the conversation
     /// in sight. Opening it sets nothing.
@@ -101,7 +99,6 @@ pub enum FollowStep {
 }
 
 /// One request, and what its answer means.
-@derive(Clone)
 pub enum FollowAsk {
     /// FollowUp: bring the conversation back at `until_ms` unless someone else writes in it
     /// first. Asking again for the same conversation replaces its time.

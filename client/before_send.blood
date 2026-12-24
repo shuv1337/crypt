@@ -197,7 +197,7 @@ fn guard_own(mut db: sqlite.Db, plan: post.SentPlan) -> Vec<str>
 /// A verdict ends this try without anything leaving. The store decides what
 /// becomes of the draft: gone when it was sent, open again when it only may be.
 fn guard_settle(mut db: sqlite.Db, p: post.Parcel, found: SendGuard, mut result: Transfer) -> LastLook
-    needs { sqlite.SqliteSys, std.sys.Time } fails { sqlite.SqliteError, post.Fault } {
+    needs { sqlite.SqliteSys, std.sys.Clock } fails { sqlite.SqliteError, post.Fault } {
     let verdict: post.SentVerdict = match found {
         .Clear => return LastLook.Go
         .Sent { entry } => .Sent { entry: entry.clone() }
@@ -211,7 +211,7 @@ fn guard_settle(mut db: sqlite.Db, p: post.Parcel, found: SendGuard, mut result:
 /// A look that failed sent nothing: the try waits like any send that could
 /// not leave, for the reason the provider gave.
 fn guard_waits(mut db: sqlite.Db, p: post.Parcel, fault: provider.ProviderError, mut result: Transfer) -> LastLook
-    needs { sqlite.SqliteSys, std.sys.Time } fails { sqlite.SqliteError, post.Fault } {
+    needs { sqlite.SqliteSys, std.sys.Clock } fails { sqlite.SqliteError, post.Fault } {
     let _ = record_delivery(mut db, p, .NotSent(fault.clone()), [], mut result)?
     LastLook.Waits
 }
@@ -219,7 +219,7 @@ fn guard_waits(mut db: sqlite.Db, p: post.Parcel, fault: provider.ProviderError,
 /// SMTP sends for an IMAP account. Only a send whose draft has a copy on
 /// the account opens a connection for the look.
 fn before_send_imap(mut db: sqlite.Db, login: SignIn, p: post.Parcel, mut result: Transfer) -> LastLook
-    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Time, std.sys.Clock } fails { sqlite.SqliteError, post.Fault } {
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock } fails { sqlite.SqliteError, post.Fault } {
     let plan = post.sent_check_plan(mut db, p.id, p.attempt)?
     if !plan.guarded() { return LastLook.Go }
     let own = guard_own(mut db, plan)?
@@ -231,7 +231,7 @@ fn before_send_imap(mut db: sqlite.Db, login: SignIn, p: post.Parcel, mut result
 
 /// Gmail sends ask on the link that submits, before it submits anything.
 fn before_send_google(mut db: sqlite.Db, mut link: provider.GmailLink, login: SignIn, p: post.Parcel, mut result: Transfer) -> LastLook
-    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Time, std.sys.Clock } fails { sqlite.SqliteError, post.Fault } {
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock } fails { sqlite.SqliteError, post.Fault } {
     let plan = post.sent_check_plan(mut db, p.id, p.attempt)?
     if !plan.guarded() { return LastLook.Go }
     let own = guard_own(mut db, plan)?

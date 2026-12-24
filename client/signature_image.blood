@@ -21,7 +21,7 @@ fn signature_size(w: u64, h: u64) -> (u64, u64) {
     (width, height)
 }
 
-fn signature_image_panel(mut s: Shell, mut sh: ui.WindowShell) needs { NativeDesktop, std.sys.Fs, ui.WindowHost } {
+fn signature_image_panel(mut s: Shell, mut sh: ui.Window) needs { NativeDesktop, std.sys.Fs, ui.WindowHost } {
     if !s.signature.choose { signature_preview(mut s, mut sh, ""); return }
     s.signature.choose = false
     match desktop_one_file() {
@@ -32,7 +32,7 @@ fn signature_image_panel(mut s: Shell, mut sh: ui.WindowShell) needs { NativeDes
     }
 }
 
-fn signature_preview_clear(mut s: Shell, mut sh: ui.WindowShell) needs { ui.WindowHost } {
+fn signature_preview_clear(mut s: Shell, mut sh: ui.Window) needs { ui.WindowHost } {
     if !s.signature.preview.is_none() { sh.release_image(s.signature.preview) }
     s.signature.preview = ui.ImageId.none()
     s.signature.width = 0.0
@@ -40,7 +40,7 @@ fn signature_preview_clear(mut s: Shell, mut sh: ui.WindowShell) needs { ui.Wind
     s.signature.plate = false
 }
 
-fn signature_preview(mut s: Shell, mut sh: ui.WindowShell, path: str) needs { NativeDesktop, std.sys.Fs, ui.WindowHost } {
+fn signature_preview(mut s: Shell, mut sh: ui.Window, path: str) needs { NativeDesktop, std.sys.Fs, ui.WindowHost } {
     s.signature.refresh = false
     let image = s.signature.image.clone()
     if path != "" {
@@ -94,23 +94,23 @@ fn signature_preview(mut s: Shell, mut sh: ui.WindowShell, path: str) needs { Na
     s.signature.warning = ""
 }
 
-fn signature_image_row(s: Shell, mut v: ui.slab.View<Act>) {
+fn signature_image_row(s: Shell, mut v: ui.View<Act>) {
     let k = s.look()
     let panel = s.signature
-    let row = v.aligned("image", .Fill, .Fixed(68.0), 8.0, .Center)
+    let row = v.open_row("image", ui.Box { w: .Fill, h: .Fixed(68.0), gap: 8.0, align: .Center })
     if panel.image == "" {
         let _ = key_button(mut v, "choose", "Add image…", 30.0, s, .SignatureImage { remove: false })
         line(mut v, "hint", "PNG or JPEG up to 128 KB", .Fill, LH_CONTROL, font(PT_META, ui.FACE_REGULAR), k.muted)
     } else {
         if !panel.preview.is_none() {
             let pad: f32 = if panel.plate && k.dark { SLV_PLATE_PAD } else { 0.0 }
-            let box = v.col("preview_box", .Fixed(panel.width + 2.0 * pad), .Fixed(panel.height + 2.0 * pad), 0.0)
+            let box = v.open_col("preview_box", ui.Box { w: .Fixed(panel.width + 2.0 * pad), h: .Fixed(panel.height + 2.0 * pad), gap: 0.0 })
             if pad > 0.0 {
-                v.style(ui.slab.Style {
-                    fill_color: .Some(rgb(0xececec)), radius: SLV_PLATE_R, pad: ui.slab.Insets.all(pad)
+                paper.v_style(mut v, ui.Style {
+                    bg: .Some(rgb(0xececec)), radius: SLV_PLATE_R, pad: ui.Insets.all(pad)
                 })
             }
-            v.image("preview", ui.slab.Size { w: panel.width, h: panel.height }, panel.preview)
+            v.image("preview", ui.Size { w: panel.width, h: panel.height }, panel.preview)
             v.describe(0, "Signature image")
             v.end(move box)
         }

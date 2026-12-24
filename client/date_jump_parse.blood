@@ -16,7 +16,6 @@ namespace crypt
 /// "March 2019", "2019"). `at_ms` is local noon of its last day: the moment the service is
 /// asked to start from (noon, so an hour of daylight time either way is still that day).
 /// `before_ms` is the local midnight that ends it: mail of the span, or older, is before it.
-@derive(Clone)
 pub struct DateSpan {
     label: str = ""
     at_ms: i64 = 0
@@ -24,7 +23,6 @@ pub struct DateSpan {
 }
 
 /// What typed words are as a date.
-@derive(Clone)
 pub enum DateRead {
     /// A date: the span to go to.
     Span { span: DateSpan }

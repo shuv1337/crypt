@@ -1,0 +1,63 @@
+namespace letter
+
+test "scrub_bcc removes outer, folded, and nested Bcc headers verbatim" {
+    let raw = b"From: a@example.invalid\r\nTo: b@example.invalid\r\nBcc: hidden@example.invalid,\r\n  also@example.invalid\r\nSubject: Hi\r\n\r\nBody\r\n"
+    let cleaned = scrub_bcc(raw)
+    let text = std.text.from_utf8_slice(cleaned.view_of())?
+    assert !text.contains("hidden@example.invalid") && !text.contains("also@example.invalid")
+    assert text == "From: a@example.invalid\r\nTo: b@example.invalid\r\nSubject: Hi\r\n\r\nBody\r\n"
+
+    let nested = b"From: a@example.invalid\r\nContent-Type: message/rfc822\r\n\r\nFrom: inner@example.invalid\r\nBcc: secret@example.invalid\r\n\r\nInner"
+    let ncleaned = scrub_bcc(nested)
+    let ntext = std.text.from_utf8_slice(ncleaned.view_of())?
+    assert !ntext.contains("secret@example.invalid") && ntext.contains("Inner")
+}
+
+test "encode strips Bcc while encode_with_bcc and recipients keep it, and decode round-trips" {
+    let m = Mail {
+        sender: "Alice", address: "alice@example.invalid", to: "bob@example.invalid",
+        bcc: "blind@example.invalid", subject: "Hello", date_ms: 1_700_000_000_000,
+        id: "msg-1@example.invalid", thread: "", text: "Body line", html: "", attachments: [],
+    }
+    let rcpts = recipients(m)
+    assert rcpts.len() == 2 && rcpts.contains("bob@example.invalid") && rcpts.contains("blind@example.invalid")
+
+    let .Some(wire) = encode(m) else { assert false; return }
+    let wire_s = std.text.from_utf8_slice(wire.view_of())?
+    assert !wire_s.contains("blind@example.invalid")
+
+    let .Some(kept) = encode_with_bcc(m) else { assert false; return }
+    let kept_s = std.text.from_utf8_slice(kept.view_of())?
+    assert kept_s.contains("blind@example.invalid")
+
+    let .Some(parsed) = decode(wire.view_of()) else { assert false; return }
+    assert parsed.address == "alice@example.invalid" && parsed.subject == "Hello" && parsed.text == "Body line"
+
+    // Header injection via CRLF in subject is rejected.
+    let bad = Mail {
+        sender: "Alice", address: "alice@example.invalid", to: "bob@example.invalid",
+        subject: "Bad\r\nBcc: evil@example.invalid", date_ms: 1_700_000_000_000,
+        id: "msg-2@example.invalid", thread: "", text: "Body", html: "", attachments: [],
+    }
+    assert encode(bad) is .None
+}
+
+test "address validation, mailto parsing, image sniffing, and tracking detection" {
+    assert mailbox_valid("alice+tag@example.invalid")
+    assert !mailbox_valid("bad") && !mailbox_valid("a@b\r\n") && !mailbox_valid("")
+
+    let .Some(mt) = mailto("mailto:alice+1@example.invalid?subject=Hi%20there&body=Body") else { assert false; return }
+    assert mt.to == "alice+1@example.invalid" && mt.subject == "Hi there" && mt.body == "Body"
+    assert mailto("https://example.invalid") is .None
+
+    let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    let png_buf: buf<u8> = std.buf.new<u8>()
+    let pn = std.enc.base64_decode(png_b64, std.enc.Base64.Standard, mut png_buf)?
+    let .Some(face) = pic_probe(std.buf.slice<u8>(png_buf, 0, pn)) else { assert false; return }
+    assert face.kind is .Png && face.w == 1 && face.h == 1
+    assert pic_probe(b"<svg xmlns='http://www.w3.org/2000/svg'/>") is .None
+    assert pic_probe(b"not an image") is .None
+
+    assert tracking_opens("https://example.invalid/open") is .Some(true) || tracking_opens("https://sendgrid.net/wf/open?upn=1") is .Some(true)
+    assert tracking_opens("data:image/png;base64,AA==") is .None
+}

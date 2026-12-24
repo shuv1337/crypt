@@ -1,0 +1,65 @@
+/// Compatibility helpers preserving Blood 0.0.4 post-node `v.style` / `v.pad` / `v.clip`
+/// semantics on Blood 0.0.21 `ui.View` (where `View.style` returns a `StyleId` and padding/clip
+/// live on `Decl`). Calls `v.memo_edit(node)` before mutating `Decl` so memoized subtrees and
+/// `edit_gen` stay coherent. Matches 0.0.4's `node = n - 1` indexing (only invoke immediately
+/// after declaring the target node, before `View.end` of its container or leaving a scope).
+namespace paper
+
+priv fn ui_clean_insets(pad: ui.Insets) -> ui.Insets {
+    if !pad.specified { return ui.Insets.unset() }
+    ui.Insets {
+        left: ui.nonneg_f32(pad.left),
+        top: ui.nonneg_f32(pad.top),
+        right: ui.nonneg_f32(pad.right),
+        bottom: ui.nonneg_f32(pad.bottom),
+    }
+}
+
+/// Applies `s` to the most recently declared node, keeping its prior effective `pad` (when
+/// `s.pad` is unset), `clip_children` (when already clipped), and `font` (when `s.font` is default).
+pub fn v_style<Msg>(mut v: ui.View<Msg>, s: ui.Style) {
+    let n = v.decl.id.len()
+    if n == 0 { return }
+    let node = n - 1
+    let prev = v.decl.style_of(node)
+    let eff_pad = if s.pad.specified { s.pad } else { v.decl.pad_of(node) }
+    let clean_pad = ui_clean_insets(eff_pad)
+    let font = if s.font == (ui.Font {}) { prev.font } else { s.font }
+    let clean = ui.Style {
+        pad: clean_pad,
+        font,
+        radius: ui.nonneg_f32(s.radius),
+        border_w: ui.nonneg_f32(s.border_w),
+        opacity: ui.clamp01(s.opacity),
+        hover_opacity: match s.hover_opacity { .Some(a) => .Some(ui.clamp01(a)), .None => .None },
+        pressed_opacity: match s.pressed_opacity { .Some(a) => .Some(ui.clamp01(a)), .None => .None },
+        opacity_window: s.opacity_window.normalize(),
+        clip_children: s.clip_children || prev.clip_children,
+        ..s
+    }
+    v.memo_edit(node)
+    if s.pad.specified { v.decl.pad[node] = clean_pad }
+    v.decl.style[node] = v.decl.intern_style(node.to_u32(), clean)
+}
+
+/// Sets per-node padding on the most recently declared node (keeping `Decl.pad` and `Style.pad` aligned).
+pub fn v_pad<Msg>(mut v: ui.View<Msg>, pad: ui.Insets) {
+    let n = v.decl.id.len()
+    if n == 0 { return }
+    let node = n - 1
+    let clean_pad = ui_clean_insets(pad)
+    let prev = v.decl.style_of(node)
+    v.memo_edit(node)
+    v.decl.pad[node] = clean_pad
+    v.decl.style[node] = v.decl.intern_style(node.to_u32(), ui.Style { pad: clean_pad, ..prev })
+}
+
+/// Enables `clip_children` on the most recently declared node.
+pub fn v_clip<Msg>(mut v: ui.View<Msg>) {
+    let n = v.decl.id.len()
+    if n == 0 { return }
+    let node = n - 1
+    let prev = v.decl.style_of(node)
+    v.memo_edit(node)
+    v.decl.style[node] = v.decl.intern_style(node.to_u32(), ui.Style { clip_children: true, ..prev })
+}

@@ -24,7 +24,7 @@ pub enum SentCopyState {
 }
 
 /// One candidate in Sent, with its provider identity and the header fields to compare.
-@derive(Eq, Show, Clone)
+@derive(Eq, Show)
 pub struct SentHead {
     /// `imap_key` of the Sent place, UIDVALIDITY and UID, or the Gmail message ID.
     key: str
@@ -35,7 +35,7 @@ pub struct SentHead {
 }
 
 /// The candidates from one bounded search of Sent.
-@derive(Eq, Show, Clone)
+@derive(Eq, Show)
 pub struct SentFound {
     /// Newest first, at most the limit asked.
     heads: Vec<SentHead> = []

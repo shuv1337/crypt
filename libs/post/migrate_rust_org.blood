@@ -699,7 +699,7 @@ fn mig_copy_organizer(
         while st.step()? {
             let a: str = st.text(0)?
             let c: str = st.text(1)?
-            if !thread_exists(mut dst, a, c)? { continue }
+            if !thread_row_exists(mut dst, a, c)? { continue }
             ins.bind_text(1, a)?
             ins.bind_text(2, c)?
             ins.bind_int(3, st.int(2)?)?
@@ -719,7 +719,7 @@ fn mig_copy_organizer(
         while st.step()? {
             let a: str = st.text(0)?
             let c: str = st.text(1)?
-            if !thread_exists(mut dst, a, c)? { continue }
+            if !thread_row_exists(mut dst, a, c)? { continue }
             let raw_label: str = mig_text0(st, 4)?
             let label: str = box_map.lookup(mig_box_key(a, raw_label)) ?? raw_label
             let raw_state: str = mig_text0(st, 5)?
@@ -764,7 +764,7 @@ fn mig_copy_organizer(
             let raw_state: str = mig_text0(st, 7)?
             let state: str = if raw_state == "returned" { "returned" } else { "waiting" }
             let ret: Option<i64> = mig_opt_int(st, 8)?
-            if conv is .Some(c) && thread_exists(mut dst, a, c)? {
+            if conv is .Some(c) && thread_row_exists(mut dst, a, c)? {
                 ins.bind_text(1, a)?
                 ins.bind_text(2, c)?
                 ins.bind_int(3, after_ms)?
@@ -797,7 +797,7 @@ fn mig_copy_organizer(
         while st.step()? {
             let a: str = st.text(0)?
             let c: str = st.text(1)?
-            if !thread_exists(mut dst, a, c)? { continue }
+            if !thread_row_exists(mut dst, a, c)? { continue }
             ins.bind_text(1, a)?
             ins.bind_text(2, c)?
             ins.bind_int(3, st.int(2)?)?
@@ -1073,7 +1073,7 @@ fn mig_copy_post_tables(
         while st.step()? {
             let a: str = st.text(1)?
             let c: str = st.text(2)?
-            if !thread_exists(mut dst, a, c)? { continue }
+            if !thread_row_exists(mut dst, a, c)? { continue }
             ins.bind_int(1, st.int(0)?)?
             ins.bind_text(2, a)?
             ins.bind_text(3, c)?
@@ -1097,7 +1097,7 @@ fn mig_copy_post_tables(
         while st.step()? {
             let a: str = st.text(0)?
             let c: str = st.text(1)?
-            if !thread_exists(mut dst, a, c)? { continue }
+            if !thread_row_exists(mut dst, a, c)? { continue }
             ins.bind_text(1, a)?
             ins.bind_text(2, c)?
             ins.bind_int(3, st.int(2)?)?
@@ -1183,7 +1183,7 @@ fn mig_copy_post_tables(
         while st.step()? {
             let a: str = st.text(0)?
             let c: str = st.text(1)?
-            if !thread_exists(mut dst, a, c)? { continue }
+            if !thread_row_exists(mut dst, a, c)? { continue }
             ins.bind_text(1, a)?
             ins.bind_text(2, c)?
             ins.bind_int(3, st.int(2)?)?

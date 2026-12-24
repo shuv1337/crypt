@@ -78,7 +78,7 @@ priv fn font_dir() -> str needs { std.sys.Process, std.sys.Fs } {
     ""
 }
 
-priv fn font_bind(mut sh: ui.WindowShell, slot: u8, dir: str, file: str, weight: u8, fallback: str) needs { ui.WindowHost, std.sys.Fs } {
+priv fn font_bind(mut sh: ui.Window, slot: u8, dir: str, file: str, weight: u8, fallback: str) needs { ui.WindowHost, std.sys.Fs } {
     if dir.len() > 0 && font_has(dir, file) {
         if sh.font(slot, "${dir}/${file}", weight) { return }
     }
@@ -87,7 +87,7 @@ priv fn font_bind(mut sh: ui.WindowShell, slot: u8, dir: str, file: str, weight:
 
 /// Registers the bundled official Inter v4.1 static faces on Linux and Windows.
 /// No-op on macOS, where the toolkit renders with SF Pro natively.
-pub fn fonts_install(mut sh: ui.WindowShell) needs { ui.WindowHost, std.sys.Process, std.sys.Fs } {
+pub fn fonts_install(mut sh: ui.Window) needs { ui.WindowHost, std.sys.Process, std.sys.Fs } {
     if std.os.macos() || !sh.is_open() { return }
     let dir = font_dir()
     let fallback = if std.os.windows() { "Segoe UI" } else { "sans-serif" }

@@ -21,7 +21,7 @@ pub enum FailureKind {
 /// allowlist), and `at` names where an unreadable answer went wrong ("IMAP EXAMINE: UIDVALIDITY",
 /// "messages.list messages[3].id: missing"). Neither ever holds a server's message, an address
 /// or an identifier.
-@derive(Eq, Show, Clone)
+@derive(Eq, Show)
 pub struct ProviderFailure {
     kind: FailureKind
     status: Option<u16> = .None
@@ -50,7 +50,7 @@ pub fn ProviderFailure.reply(stage: str, what: str) -> ProviderFailure {
 }
 
 /// Why a submission was refused. Nothing was sent.
-@derive(Eq, Show, Clone)
+@derive(Eq, Show)
 pub enum SendFailure {
     RecipientRefused
     MessageTooLarge
@@ -64,7 +64,7 @@ pub enum SendFailure {
 }
 
 /// The one failure type every engine in this package fails with.
-@derive(Eq, Show, Clone)
+@derive(Eq, Show)
 pub enum ProviderError {
     /// The provider refused a submission; nothing was sent.
     SendRejected { failure: SendFailure }
@@ -98,7 +98,7 @@ pub enum ProviderError {
 
 /// One observed fact about a provider's mailbox, keyed by provider-scoped keys. IMAP keys are
 /// "<mailbox key>:<UIDVALIDITY>:<UID>" (`imap_key`); Gmail keys are the API's message IDs.
-@derive(Eq, Show, Clone)
+@derive(Eq, Show)
 pub enum Change {
     /// The message exists at the provider. `thread` is the provider's conversation ID, "" when it
     /// names none. Read its raw bytes (`ImapRead`, `GmailCall.Raw`) when the caller lacks them.
@@ -115,7 +115,7 @@ pub enum Change {
 }
 
 /// How one page of a pull ended.
-@derive(Eq, Show, Clone)
+@derive(Eq, Show)
 pub enum PageEnd {
     /// More to read: pass `cursor` back for the next page.
     More { cursor: str }
@@ -123,14 +123,14 @@ pub enum PageEnd {
     Complete { checkpoint: str }
 }
 
-@derive(Eq, Show, Clone)
+@derive(Eq, Show)
 pub struct ChangePage {
     changes: Vec<Change>
     end: PageEnd
 }
 
 /// A desired change to already-known messages.
-@derive(Eq, Show, Clone)
+@derive(Eq, Show)
 pub enum Mutation {
     SetRead { on: bool }
     SetStar { on: bool }
@@ -164,7 +164,7 @@ pub enum Outcome {
     CopiedUnconfirmed
 }
 
-@derive(Eq, Show, Clone)
+@derive(Eq, Show)
 pub struct TargetResult {
     key: str
     outcome: Outcome
@@ -174,14 +174,14 @@ pub struct TargetResult {
 
 /// The SMTP envelope (or its Gmail equivalent), separate from the message's own header fields:
 /// the reverse-path and every forward-path as bare addresses ("user@example.com").
-@derive(Eq, Show, Clone)
+@derive(Eq, Show)
 pub struct Envelope {
     from: str
     to: Vec<str>
 }
 
 /// What became of a submission.
-@derive(Eq, Show, Clone)
+@derive(Eq, Show)
 pub enum Delivery {
     /// The provider took the message. `remote` and `thread` are its IDs for the message and its
     /// conversation when it gives them (Gmail), "" otherwise (SMTP).

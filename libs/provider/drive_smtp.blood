@@ -9,7 +9,7 @@ namespace provider
 const SMTPD_QUIT_MS: u64 = 2000
 
 /// What one SMTP submission attempt concluded, with per-recipient server replies when reached.
-@derive(Eq, Show, Clone)
+@derive(Eq, Show)
 pub struct SmtpSent {
     delivery: Delivery
     /// What the server said about each recipient, in envelope order; empty when the submission ended before RCPT.

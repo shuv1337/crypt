@@ -10,7 +10,7 @@ const CS_LINK_MAX: u64 = 2048
 const CS_BTN_H: f32 = 30.0
 
 /// Extracted sign-in action for one message.
-@derive(Clone, Eq)
+@derive(Eq)
 pub struct CodeInfo {
     found: bool = false
     code: str = ""
@@ -356,7 +356,7 @@ fn cs_clean_service(raw: str) -> str {
     let out = std.bytes.Bytes.with_capacity(40)
     for i in 0..e {
         let b = t.byte(i)
-        if out.len() >= 40 && !ui.utf8_is_cont(b) { break }
+        if out.len() >= 40 && ui.utf8_is_lead(b) { break }
         if b >= 32 && b != 127 { out.push_byte(b) }
     }
     std.text.trim(out.to_str() ?? "").clone()
@@ -471,14 +471,14 @@ pub fn code_current(s: Shell) -> CodeInfo {
 
 /// Quiet Rune-styled action strip under the reader subject when the active message holds a
 /// sign-in code or same-domain HTTPS sign-in link.
-pub fn draw_code_strip(s: Shell, k: Look, measure: f32, mut v: ui.slab.View<Act>) {
+pub fn draw_code_strip(s: Shell, k: Look, measure: f32, mut v: ui.View<Act>) {
     let info = code_current(s)
     if !info.found { return }
-    let wrap = v.col("code_strip", .Fill, .Hug, 0.0)
-    v.pad(insets(RD_BLEED, 14.0, RD_BLEED, 0.0))
-    let bar = v.aligned("bar", .Fill, .Hug, 8.0, .Center)
+    let wrap = v.open_col("code_strip", ui.Box { w: .Fill, h: .Hug, gap: 0.0 })
+    paper.v_pad(mut v, insets(RD_BLEED, 14.0, RD_BLEED, 0.0))
+    let bar = v.open_row("bar", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center })
     let floor = well_style(k, k.well_tray, R_WELL)
-    v.style(ui.slab.Style { pad: insets(12.0, 8.0, 12.0, 8.0), ..floor })
+    paper.v_style(mut v, ui.Style { pad: insets(12.0, 8.0, 12.0, 8.0), ..floor })
     symbol(mut v, "icon", if info.code.len() > 0 { "key" } else { "link" }, 14.0, 13.0, k.muted)
     let both = info.code.len() > 0 && info.link.len() > 0
     if info.service.len() > 0 && measure >= (if both { 540.0 } else { 380.0 }) {
@@ -501,11 +501,11 @@ pub fn draw_code_strip(s: Shell, k: Look, measure: f32, mut v: ui.slab.View<Act>
 
 /// Shortcuts for the sign-in strip, strictly outside compose so `⇧⌘C` / `⇧⌘O` never collide
 /// with the composer's Add Cc and Focus To.
-pub fn code_keys(s: Shell, mut b: KeyBinder, mut v: ui.slab.View<Act>) {
+pub fn code_keys(s: Shell, mut b: KeyBinder, mut v: ui.View<Act>) {
     if !s.reader.open || s.draft.open || s.covered() || s.typing || s.folders_open { return }
     let info = code_current(s)
     if !info.found { return }
-    let both = ui.slab.Mods { cmd: true, shift: true }
+    let both = ui.Mods { cmd: true, shift: true }
     if info.code.len() > 0 {
         fixed(mut b, mut v, .Char { ch: 'c' }, both, Act.Code { act: CodeAct.Copy })
         fixed(mut b, mut v, .Char { ch: 'C' }, both, Act.Code { act: CodeAct.Copy })
@@ -581,8 +581,7 @@ pub fn code_after_copy(mut s: Shell) {
     if s.list.total > 0 { s.list.total -= 1 }
     if unread { red_count(mut s, false) }
     feed_groups_refold(mut s, move fold, FgHow.Stay)
-    if s.undo.len() >= 50 { let _ = s.undo.remove(0) ?? UndoItem {} }
-    s.undo.push(UndoItem { ticket, key: key.clone(), verb: .Archive, removed, epoch: s.list.epoch })
+    push_undo(mut s, UndoItem { ticket, key: key.clone(), verb: .Archive, removed, epoch: s.list.epoch })
     request(mut s, .Mail { key, verb: .Archive, ticket })
     s.say("Copied and marked done", .Quiet, "Undo", .Undo, 5000)
     if read_on {

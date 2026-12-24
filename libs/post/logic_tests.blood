@@ -1,0 +1,79 @@
+namespace post
+
+const LOGIC_NOW: u64 = 1_800_000_000_000
+
+test "q_tokenize handles quotes and negation and q_parse_search_cursor rejects tampering" {
+    let toks = q_tokenize("from:alice \"hello world\" -spam")
+    assert toks.len() == 3
+    assert toks[0].raw == "from:alice" && !toks[0].quoted
+    assert toks[1].raw == "\"hello world\"" && toks[1].quoted
+    assert toks[2].raw == "-spam" && !toks[2].quoted
+
+    let empty = q_parse_search_cursor(.None, 5, LOGIC_NOW, "hi", "@inboxes")?
+    assert empty.offset == 0 && !empty.changed && empty.revision == 5
+
+    let valid = q_cursor_text(q_SearchCursor { offset: 20, changed: false, revision: 5, clock: LOGIC_NOW }, 20, "hi", "@inboxes")
+    let parsed = q_parse_search_cursor(.Some(valid.clone()), 5, LOGIC_NOW, "hi", "@inboxes")?
+    assert parsed.offset == 20 && !parsed.changed
+
+    let stale_rev = q_parse_search_cursor(.Some(valid.clone()), 6, LOGIC_NOW, "hi", "@inboxes")?
+    assert stale_rev.changed && stale_rev.offset == 20
+
+    let bad_query = try { let _ = q_parse_search_cursor(.Some(valid.clone()), 5, LOGIC_NOW, "other", "@inboxes")?; false } catch { Fault { kind: .Invalid, .. } => true, _ => ? }
+    assert bad_query
+    let bad_scope = try { let _ = q_parse_search_cursor(.Some(valid), 5, LOGIC_NOW, "hi", "@starred")?; false } catch { Fault { kind: .Invalid, .. } => true, _ => ? }
+    assert bad_scope
+    let bad_fmt = try { let _ = q_parse_search_cursor(.Some("search:1:0:1:deadbeef"), 1, 1, "hi", "@inboxes")?; false } catch { Fault { kind: .Invalid, .. } => true, _ => ? }
+    assert bad_fmt
+}
+
+test "wi_claim orders one intent per message, wi_recover resets sending, and wi_settle fences attempts" {
+    provide { sqlite.SqliteSys } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        init(mut db)?
+        let _ = account_put(mut db, Remote {
+            account: "g", kind: .Gmail, address: "u@example.invalid", owner: "u@example.invalid", name: "U",
+        }, LOGIC_NOW)?
+        transfer_options(mut db, "g", true, true)?
+        let _ = sy_places(mut db, "g", [Place { key: "INBOX", remote: "INBOX", role: .Inbox, name: "Inbox" }], true, LOGIC_NOW)?
+        let _ = sy_apply(mut db, SyncBatch {
+            account: "g", place: "",
+            items: [.Mail { mail: SyncMail {
+                key: "gm1", mid: "gm1@example.invalid", thread: "t1",
+                sender: "S", address: "s@example.invalid", to: "u@example.invalid",
+                subject: "Sub", date: LOGIC_NOW.to_i64(), text: "Hi", unread: true, places: ["INBOX"],
+            } }],
+            end: .Open,
+        }, LOGIC_NOW)?
+        let .Some(rid) = message_rid(mut db, "g", "gm1")? else { assert false; return }
+        let cid = get_int(mut db, "SELECT cid FROM copies WHERE rid = ?1", [.Int(rid)])?
+        exec(mut db, "INSERT INTO ops(id, kind, verb, at_ms) VALUES (1, 'mail', 'read', ?1), (2, 'mail', 'star', ?1)", [.UInt(LOGIC_NOW - 20_000)])?
+        wi_insert_intent(mut db, 1, rid, "g", cid, false, .None, "read", "", "", LOGIC_NOW - 20_000)?
+        wi_insert_intent(mut db, 2, rid, "g", cid, false, .None, "star", "", "", LOGIC_NOW - 19_000)?
+
+        let batch1 = wi_claim(mut db, "g", 10, LOGIC_NOW, LOGIC_NOW)?
+        assert batch1.len() == 1 && batch1[0].attempt == 1
+        assert wi_claim(mut db, "g", 10, LOGIC_NOW, LOGIC_NOW)?.len() == 0
+
+        let stale = try { let _ = wi_settle(mut db, batch1[0].id, 99, .Changed, Moved {}, LOGIC_NOW)?; false } catch { Fault { kind: .Stale, .. } => true, _ => ? }
+        assert stale
+
+        // wi_recover moves in-flight sending to uncertain (never blindly re-claimed) until settled.
+        assert wi_recover(mut db, LOGIC_NOW + 100)? == 1
+        assert wi_claim(mut db, "g", 10, LOGIC_NOW + 200, LOGIC_NOW + 200)?.len() == 0
+
+        let _ = wi_settle(mut db, batch1[0].id, 1, .Changed, Moved {}, LOGIC_NOW + 300)?
+        let batch3 = wi_claim(mut db, "g", 10, LOGIC_NOW + 400, LOGIC_NOW + 400)?
+        assert batch3.len() == 1 && batch3[0].id != batch1[0].id
+    }
+}
+
+test "org_lists, org_tracks, and org_rule_parse handle expected inputs" {
+    assert org_lists("Click here to unsubscribe from this list", "")
+    assert !org_lists("See you at lunch tomorrow", "<p>Hi</p>")
+    assert org_tracks("<img src=\"https://x.example/p.gif\" width=\"1\" height=\"1\">")
+    assert !org_tracks("<p>Plain text</p>")
+    assert org_rule_parse("{not json") is .None
+    assert org_rule_parse("[]") is .None
+}

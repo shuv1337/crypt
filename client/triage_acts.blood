@@ -38,8 +38,7 @@ pub fn triage_run(mut s: Shell, deed: Deed, scope: str, keys: Vec<Key>) {
     let leaving = deed_leaves(s, deed)
     let read_on = leaving && s.reader.open && key_in(keys, s.reader.key)
     let batch = batch_apply(mut s, deed, keys)
-    if s.undo.len() >= 50 { let _ = s.undo.remove(0) ?? UndoItem {} }
-    s.undo.push(UndoItem { ticket, batch: .Some(move batch) })
+    push_undo(mut s, UndoItem { ticket, batch: .Some(move batch) })
     request(mut s, .Bulk { deed: deed.clone(), scope: scope.clone(), keys: keys.clone(), ticket, snapshot })
     if leaving || snapshot is .Some(_) { let _ = picks_clear(mut s) }
     let words = deed_words(s, deed, keys.len())

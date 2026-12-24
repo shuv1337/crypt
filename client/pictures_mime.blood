@@ -37,7 +37,7 @@ pub fn pic_cid(src: str) -> str {
     let s: str = src.trim()
     if pic_src_has_scheme(s) {
         let decoded: str = ""
-        try { std.enc.percent_decode(s[4..s.len()], mut decoded)? } catch {
+        try { std.enc.push_percent_decode(mut decoded, s[4..s.len()])? } catch {
             std.Malformed { .. } => return ""
         }
         s = decoded

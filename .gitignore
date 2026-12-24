@@ -4,7 +4,6 @@
 out/
 target/
 pkg/
-libs/ws/
 web/node_modules/
 web/dist/
 site/node_modules/

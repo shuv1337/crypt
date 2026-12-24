@@ -62,7 +62,7 @@ fn wire_duplicate(a: ReqKind, b: ReqKind) -> bool {
     }
 }
 
-pub fn request(mut s: Shell, kind: ReqKind) {
+priv fn request_enqueue(mut s: Shell, kind: ReqKind, tries: u8, release: Option<post.DeliveryPick>) {
     let epoch = wire_epoch(s, kind)
     if s.photos.warm.len() > 0 {
         match kind {
@@ -81,9 +81,12 @@ pub fn request(mut s: Shell, kind: ReqKind) {
     for q in s.net.queue {
         if q.epoch == epoch && wire_duplicate(kind, q.kind) { return }
     }
-    // Count the first attempt, so a second Stale or Full is a visible failure.
-    s.net.queue.push(Req { kind: kind.clone(), epoch, tries: 1 })
+    s.net.queue.push(Req { release: release.clone(), kind: kind.clone(), epoch, tries })
 }
+pub fn request_with(mut s: Shell, kind: ReqKind, tries: u8) { request_enqueue(mut s, kind, tries, .None) }
+pub fn request_once(mut s: Shell, kind: ReqKind) { request_enqueue(mut s, kind, 2, .None) }
+pub fn request_release(mut s: Shell, kind: ReqKind, release: post.DeliveryPick) { request_enqueue(mut s, kind, 2, .Some(release.clone())) }
+pub fn request(mut s: Shell, kind: ReqKind) { request_enqueue(mut s, kind, 1, .None) }
 
 /// Navigation: the place, tab or search on screen changed. Its rows go at once and its first
 /// page is asked for; whatever was asked of the place before is retired.
@@ -460,7 +463,7 @@ pub fn wire_pop(mut s: Shell) -> Option<str> {
         if r.kind is .UploadDraft { account, id, revision } {
             if !s.draft.open || !s.draft.uploading || s.draft.account != account || s.draft.id != id ||
                 s.draft.revision != revision || s.draft.dirty || s.draft.filing || s.draft.saving || s.draft.sending {
-                if s.draft.id == id { s.draft.uploading = false }
+                if s.draft.id == id { s.draft.uploading = false; red_begin_next(mut s) }
                 continue
             }
         }
@@ -549,8 +552,9 @@ fn wire_places(mut d: Directory, places: std.json.Value, unified: bool) {
         let id = word(place, "id")
         if id == "" { continue }
         let count = field(place, "count")
+        let delimiter = match field(place, "delimiter") { .Str { value } => value.clone(), _ => "/" }
         d.places.push(Place {
-            id, name: word(place, "name"), account: word(place, "account"), role: word(place, "role"),
+            id, name: word(place, "name"), account: word(place, "account"), role: word(place, "role"), delimiter,
             depth: wire_num(place, "depth"), total: wire_num(count, "total"), unread: wire_num(count, "unread"), unified
         })
     }
@@ -654,24 +658,22 @@ fn wire_texts(list: std.json.Value) -> Vec<str> {
 
 /// What the queue still owes the service is already shown here. A page read before those
 /// changes ran must not bring a row back, or flip a mark, for the moment until they do.
-fn wire_owed(s: Shell, mut page: Vec<Row>) {
-    for q in s.net.queue {
-        if q.kind is .Mail { key, verb, .. } {
-            let i: u64 = 0
-            while i < page.len() {
-                if page[i].kind == RowKind.Thread && page[i].key.same(key) {
-                    if verb == Verb.Archive || verb == Verb.Trash {
-                        let _ = page.remove(i) ?? Row {}
-                        continue
-                    }
-                    if verb is .Star { on } { page[i].starred = on }
-                    if verb is .Read { on } { page[i].unread = !on }
-                }
-                i += 1
-            }
+priv fn wire_owed_mail(s: Shell, kind: ReqKind, mut page: Vec<Row>) {
+    let .Mail { key, verb, .. } = kind else { return }
+    let leaves = deed_leaves(s, mail_deed(verb))
+    let i: u64 = 0
+    while i < page.len() {
+        if page[i].kind == RowKind.Thread && page[i].key.same(key) {
+            if leaves { let _ = page.remove(i) ?? Row {}; continue }
+            if verb is .Star { on } { page[i].starred = on }
+            if verb is .Read { on } { page[i].unread = !on }
         }
+        i += 1
     }
-    // The same for the bulk actions still waiting (triage_rows.blood).
+}
+fn wire_owed(s: Shell, mut page: Vec<Row>) {
+    if s.net.flying is .Some(r) { wire_owed_mail(s, r.kind, mut page) }
+    for q in s.net.queue { wire_owed_mail(s, q.kind, mut page) }
     batch_owed(s, mut page)
     // And for the reminders still waiting (later.blood).
     later_owed(s, mut page)
@@ -696,39 +698,34 @@ fn wire_listed(page: Vec<Row>, key: Key) -> bool {
 /// A refresh answers only the list's first rows. The rows already read further down than it
 /// reaches stay under it (older than its last row, and not in it), so the list a person has
 /// paged through never shrinks under them; the next pages are walked again from its cursor.
-fn wire_keep_tail(s: Shell, mut page: Vec<Row>) {
-    let floor: i64 = 0
+fn wire_keep_tail(s: Shell, mut page: Vec<Row>) { wire_keep_tail_dir(s, mut page, false, true) }
+
+fn wire_keep_tail_dir(s: Shell, mut page: Vec<Row>, oldest: bool, grouped_pins: bool) {
+    let bound: i64 = 0
     let any = false
-    let all_floor: i64 = 0
+    let all_bound: i64 = 0
     let any_all = false
     let label = ""
     for r in page {
         if r.kind == RowKind.Heading { label = r.label.clone() }
         else {
-            if !any_all || r.date_ms < all_floor {
-                all_floor = r.date_ms
-                any_all = true
+            if !any_all || (if oldest { r.date_ms > all_bound } else { r.date_ms < all_bound }) {
+                all_bound = r.date_ms; any_all = true
             }
-            if r.kind == RowKind.Thread && r.pinned { continue }
-            if !any || r.date_ms < floor {
-                floor = r.date_ms
-                any = true
+            if grouped_pins && r.kind == RowKind.Thread && r.pinned { continue }
+            if !any || (if oldest { r.date_ms > bound } else { r.date_ms < bound }) {
+                bound = r.date_ms; any = true
             }
         }
     }
     if !any_all { return }
-    if !any { floor = all_floor }
+    if !any { bound = all_bound }
     let held = false
     let heading = Row {}
     for i in 0..s.rows.len() {
-        if s.rows[i].kind == RowKind.Heading {
-            heading = s.rows[i].clone()
-            held = true
-        } else if s.rows[i].date_ms < floor && !wire_listed(page, s.rows[i].key) {
-            if held && heading.label != label {
-                label = heading.label.clone()
-                page.push(heading.clone())
-            }
+        if s.rows[i].kind == RowKind.Heading { heading = s.rows[i].clone(); held = true }
+        else if (if oldest { s.rows[i].date_ms > bound } else { s.rows[i].date_ms < bound }) && !wire_listed(page, s.rows[i].key) {
+            if held && heading.label != label { label = heading.label.clone(); page.push(heading.clone()) }
             held = false
             page.push(s.rows[i].clone())
         }
@@ -1079,18 +1076,18 @@ fn wire_addresses(data: std.json.Value) -> str {
     join_addresses(names)
 }
 
-fn wire_status(server: std.json.Value) -> str {
-    let value = wire_string(server)
-    if value == "Pending" { return "Waiting to sync" }
-    if value == "Saving" { return "Saving…" }
-    if value == "DeletedElsewhere" { return "Deleted elsewhere" }
-    if value == "SentElsewhere" { return "Sent elsewhere" }
-    if !(field(server, "Saved") is .Null) { return "Saved on server" }
-    if !(field(server, "Off") is .Null) { return "Saved locally" }
-    if word(field(server, "Waiting"), "reason") == "checking" { return "Server save unconfirmed" }
-    if value == "Waiting" || !(field(server, "Waiting") is .Null) { return "Waiting to save" }
-    if value == "Conflict" || !(field(server, "Conflict") is .Null) { return "Changed elsewhere" }
-    "Saved"
+/// Clears all held-send tracking fields belonging to `op` together so they never drift.
+pub fn clear_held_send(mut s: Shell, op: i64, hide_notice: bool) {
+    if op == 0 { return }
+    if s.out.undo_id == op { s.out.undo_id = 0 }
+    if s.extra.hold_send_id == op { te_hold_clear(mut s) }
+    if s.extra.unsub_leaving_op == op { s.extra.unsub_leaving_op = 0 }
+    if s.net.held_send != op { return }
+    if s.net.leaving == op { s.net.leaving = 0 }
+    s.net.held_send = 0
+    s.net.held_draft = ""
+    s.net.held_signature = ""
+    if hide_notice && s.notice.does == NoticeDo.UndoSend { s.notice.on = false }
 }
 
 fn wire_draft_mode(value: str, fallback: Mode) -> Mode {
@@ -1122,7 +1119,7 @@ fn wire_adopt(mut s: Shell, d: std.json.Value) -> bool {
     s.draft.quote = word(d, "quote")
     s.draft.thread = word(d, "thread")
     s.draft.other_version = word(d, "other_version")
-    s.draft.status = if s.draft.dirty { "" } else { wire_status(field(d, "server")) }
+    s.draft.status = if s.draft.dirty { .Empty } else { wire_status(field(d, "server")) }
     s.draft.busy = false
     s.draft.opening = false
     s.draft.fault = ""
@@ -1200,7 +1197,7 @@ fn wire_saved(mut s: Shell, d: std.json.Value) {
     // An edit made while the save flew belongs to the *next* revision. Don't
     // send an older snapshot or close over the person's unsaved last words.
     if s.draft.dirty {
-        s.draft.status = ""
+        s.draft.status = .Empty
         if s.draft.send_after_save || s.draft.close_after_save { red_save(mut s) }
         return
     }
@@ -1487,6 +1484,7 @@ fn wire_answer(mut s: Shell, kind: ReqKind, tag: str, data: std.json.Value) -> b
         // The engine answers an undo with "Undone", or the inverse operation's own id. A mute
         // or a block made with the action went with it: their lists are read again.
         .UndoMail { op } => {
+            if tag != "Undone" && tag != "Action" { return false }
             quiet_changed(mut s, false)
             extra_undone(mut s, op)
         }
@@ -1515,7 +1513,7 @@ fn wire_answer(mut s: Shell, kind: ReqKind, tag: str, data: std.json.Value) -> b
             if tag != "Configured" { return false }
             if s.draft.open && s.draft.id == id && s.draft.revision == revision && s.draft.other_version == other {
                 s.draft.other_version = ""
-                if !s.draft.dirty && !s.draft.saving { s.draft.status = "Waiting to sync" }
+                if !s.draft.dirty && !s.draft.saving { s.draft.status = .PendingSync }
             }
         }
         .GetDraft { id } => {
@@ -1544,8 +1542,7 @@ fn wire_answer(mut s: Shell, kind: ReqKind, tag: str, data: std.json.Value) -> b
         .CancelLeave { op } => {
             if tag != "Undone" { return false }
             if s.net.held_send == op {
-                s.net.held_send = 0
-                s.net.leaving = 0
+                clear_held_send(mut s, op, false)
                 s.say("Unsubscribe canceled", .Quiet, "", .Nothing, 3000)
             }
         }
@@ -1558,14 +1555,11 @@ fn wire_answer(mut s: Shell, kind: ReqKind, tag: str, data: std.json.Value) -> b
             if s.net.held_send == op {
                 if id == "" { id = s.net.held_draft.clone() }
                 held_sig = s.net.held_signature.clone()
-                s.net.held_send = 0
-                s.net.held_draft = ""
-                s.net.held_signature = ""
-                if s.notice.does == NoticeDo.UndoSend { s.notice.on = false }
+                clear_held_send(mut s, op, true)
             }
             if id == "" { return true }
             // Another message has the composer: this one waits in Drafts, a press away.
-            if s.draft.open || s.draft.busy || s.draft.saving || s.draft.sending {
+            if s.draft.open || s.draft.busy_any() {
                 s.draft.last_id = move id
                 s.say("Not sent. It's back in Drafts.", .Quiet, "Reopen", .Reopen, 6000)
                 return true
@@ -1622,16 +1616,16 @@ fn wire_answer(mut s: Shell, kind: ReqKind, tag: str, data: std.json.Value) -> b
         .SignInApps { ask } => return sia_answer(mut s, ask, tag, data)
         .Extra { ask } => return extra_answer(mut s, ask, tag, data)
     }
-    og_saved(mut s)
     true
 }
 
 fn wire_ok(mut s: Shell, kind: ReqKind, ok: std.json.Value) -> bool {
-    if ok is .Str { value } { return wire_answer(mut s, kind, value, std.json.Value.Null) }
-    if ok is .Object { keys, values } && keys.len() == 1 && values.len() == 1 {
-        return wire_answer(mut s, kind, keys.get(0), values.get(0))
-    }
-    false
+    let accepted = if ok is .Str { value } { wire_answer(mut s, kind, value, std.json.Value.Null) }
+        else if ok is .Object { keys, values } && keys.len() == 1 && values.len() == 1 {
+            wire_answer(mut s, kind, keys.get(0), values.get(0))
+        } else { false }
+    if accepted { og_saved(mut s) }
+    accepted
 }
 
 pub fn fault_words(err: std.json.Value) -> str {
@@ -1649,7 +1643,7 @@ pub fn fault_words(err: std.json.Value) -> str {
     if name == "ServerRefused" || !(provider is .Null) { return "The server refused that." }
     if name == "ReadOnly" { return "This account is read-only." }
     if name == "Stale" { return "The mailbox changed. Try again." }
-    if name == "Storage" { return "Mail couldn't be saved on this Mac." }
+    if name == "Storage" { return "Mail couldn't be saved on this device." }
     if name == "Full" || name == "Busy" { return "Crypt is busy. Try again in a moment." }
     if name == "Closed" { return "Crypt's service stopped." }
     if !(field(err, "RateLimited") is .Null) { return "The server asked Crypt to slow down." }
@@ -1693,7 +1687,7 @@ fn wire_draft_fault(mut s: Shell, words: str, unsaved: bool) {
     s.draft.fault = words.clone()
     if unsaved {
         s.draft.dirty = true
-        s.draft.status = "Not saved"
+        s.draft.status = .NotSaved
         s.draft.edited_ms = s.clock.now_ms
         if s.draft.refused < 255 { s.draft.refused += 1 }
     }
@@ -1931,7 +1925,7 @@ fn wire_failed(mut s: Shell, r: Req, err: std.json.Value) {
             tell = true
         }
         .CancelLeave { op } => {
-            if name == "Stale" && s.net.held_send == op { s.net.held_send = 0 }
+            if name == "Stale" { clear_held_send(mut s, op, false) }
             tell = true
         }
         .UndoMail { .. } => { tell = true }
@@ -1944,11 +1938,7 @@ fn wire_failed(mut s: Shell, r: Req, err: std.json.Value) {
         }
         .UndoSend { op } => {
             // Too late to take back: Z goes on to what was done before it.
-            if name == "Stale" && s.net.held_send == op {
-                s.net.held_send = 0
-                s.net.held_draft = ""
-                s.net.held_signature = ""
-            }
+            if name == "Stale" { clear_held_send(mut s, op, false) }
             tell = true
         }
         .PickSearch { .. } | .Bulk { .. } | .MakeLabel { .. } | .UndoPin { .. } | .UndoLabel { .. } => {
@@ -2170,26 +2160,20 @@ fn wire_outgoing(mut s: Shell, change: std.json.Value) {
     // An invitation's answer on its way is followed by its own block (meeting.blood).
     if meet_outgoing(mut s, change) { return }
     og_changed(mut s, change)
-    if s.net.held_send == 0 || s.net.held_send != wire_signed(change, "id") { return }
+    let id = wire_signed(change, "id")
+    if s.net.held_send == 0 || s.net.held_send != id { return }
     let state = word(change, "state")
     if state == "accepted" {
         if wire_local_only(s, word(change, "account")) { return }
-        s.net.held_send = 0
-        s.net.held_draft = ""
-        s.net.held_signature = ""
+        clear_held_send(mut s, id, false)
         s.say("Sent", .Quiet, "", .Nothing, 3500)
     } else if state == "rejected" {
         // It is a draft again: the one Reopen goes back to, unless another is being written.
-        s.net.held_send = 0
         if !s.draft.open && s.net.held_draft != "" { s.draft.last_id = s.net.held_draft.clone() }
-        s.net.held_draft = ""
-        s.net.held_signature = ""
+        clear_held_send(mut s, id, false)
         s.say("Couldn't send that message.", .Bad, "Reopen", .Reopen, 8000)
     } else if state == "canceled" {
-        s.net.held_send = 0
-        s.net.held_draft = ""
-        s.net.held_signature = ""
-        if s.notice.does == NoticeDo.UndoSend { s.notice.on = false }
+        clear_held_send(mut s, id, true)
     }
 }
 

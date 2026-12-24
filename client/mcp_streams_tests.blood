@@ -1,0 +1,406 @@
+namespace crypt
+
+priv fn test_streams_poll(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, policy: AgentPolicy, mut streams: Vec<McpStream>, now_ms: u64) -> Vec<str> {
+    let lost = false
+    mcp_streams_poll(tx, rx, policy, mut streams, now_ms, mut lost)
+}
+
+const STREAM_TEST_MS: u64 = 1_800_000_000_000
+
+/// Answers feed commands from a fresh in-memory store; a line starting with `sql ` executes SQL directly.
+priv fn stream_test_mailbox(rx: std.sync.Channel<Work>, tx: std.sync.Sink<MailEvent>) needs { sqlite.SqliteSys } {
+    try {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        db.exec("INSERT INTO accounts (id, name, kind, owner, address, hue, ordinal, created_ms)
+            VALUES ('a','A','imap','','a@example.invalid',0,0,0), ('b','B','imap','','b@example.invalid',0,1,0)")?
+        loop {
+            let work = try { rx.recv()? } catch { std.sync.ChannelClosed {} => break }
+            let .Command { json } = work else { break }
+            let result = if json.starts_with("sql ") {
+                db.exec(json[4..json.len()].clone())?
+                "{\"ok\":true}"
+            } else {
+                post.run(mut db, json, STREAM_TEST_MS)?
+            }
+            if tx.send(.Answer { result }) is .Err(_) { break }
+        }
+    } catch {
+        sqlite.SqliteError { .. } => {
+            let _ = tx.send(.Stopped { fault: "SqliteError" })
+            assert false
+        }
+    }
+    tx.close()
+    rx.close()
+}
+
+priv fn stream_test_seed_events(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, now: u64, prefix: str, count: u64) {
+    let i: u64 = 1
+    while i <= count {
+        let end = std.num.min<u64>(i + 199, count)
+        let sql = std.bytes.Bytes.new()
+        sql.push_str("INSERT INTO watch_events (account, kind, at_ms, message, thread) VALUES ")
+        let j = i
+        while j <= end {
+            if j > i { sql.push_str(",") }
+            sql.push_str("('a','message.new',${now},'${prefix}${j}','${prefix}')")
+            j += 1
+        }
+        stream_test_sql(tx, rx, std.text.from_utf8_lossy(sql.view_of()))
+        i = end + 1
+    }
+}
+
+priv fn stream_test_sql(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, sql: str) {
+    let .Some(reply) = exchange(tx, rx, .Command { json: "sql ${sql}" }) else { assert false; return }
+    assert reply == "{\"ok\":true}"
+}
+
+/// Inserts one `watch_events` row `age_ms` before `STREAM_TEST_MS`.
+priv fn stream_test_note(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+    account: str, kind: str, id: str, age_ms: u64, detail: str) {
+    stream_test_sql(tx, rx, "INSERT INTO watch_events (account, kind, at_ms, message, thread, operation, detail)
+        VALUES ('${account}', '${kind}', ${STREAM_TEST_MS - age_ms}, '${account}:m:${id}', '${account}:t:${id}', 7, '${detail}')")
+}
+
+priv fn stream_test_params(name: str, args: str, rest: str) -> std.json.Value {
+    json_value("{\"name\":\"${name}\",\"arguments\":${args}${rest}}")
+}
+
+priv fn stream_test_open(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+    mut streams: Vec<McpStream>, id_json: str, params: std.json.Value) -> Vec<str> {
+    match mcp_stream_open(tx, rx, AgentPolicy {}, mut streams, id_json, params, STREAM_TEST_MS) {
+        .Ok(lines) => lines
+        .Err((_, message)) => {
+            assert message == ""
+            []
+        }
+    }
+}
+
+priv fn stream_test_refusal(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+    policy: AgentPolicy, params: std.json.Value) -> (i64, str) {
+    let streams: Vec<McpStream> = []
+    match mcp_stream_open(tx, rx, policy, mut streams, "1", params, STREAM_TEST_MS) {
+        .Ok(_) => (0, "")
+        .Err(err) => err
+    }
+}
+
+priv fn stream_test_items(line: str) -> std.json.Value {
+    field(field(field(json_value(line), "params"), "data"), "items")
+}
+
+priv fn stream_box_close(move commands: std.sync.Channel<Work>, move events: std.sync.Channel<MailEvent>,
+    move tx: std.sync.Sink<Work>, move replies: std.sync.Sink<MailEvent>) {
+    tx.release()
+    replies.release()
+    let _ = std.sync.Channel.into_vec(move commands)
+    let _ = std.sync.Channel.into_vec(move events)
+}
+
+test "event stream coalesces bursts and carries ids only" {
+    provide { std.sys.Host, sqlite.SqliteSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let commands = std.sync.Channel.new<Work>(2); let events = std.sync.Channel.new<MailEvent>(32); let tx = commands.sink(); let replies = events.sink()
+        scope(max_concurrency = 1) {
+            let mailbox = fork { stream_test_mailbox(commands, replies) }
+            let all = AgentPolicy {}
+            let now = STREAM_TEST_MS
+            stream_test_note(tx, events, "a", "message.new", "old", 1_000, "")
+
+            let streams: Vec<McpStream> = []
+            let granted = stream_test_open(tx, events, mut streams, "\"s\"", stream_test_params("mail.message.received", "{}", ""))
+            assert granted.len() == 1
+            assert granted[0] == "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/events/active\",\"params\":{\"truncated\":false,\"heartbeatMs\":25000,\"cursor\":\"1\",\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":\"s\"}}}"
+            assert test_streams_poll(tx, events, all, mut streams, now).len() == 0
+
+            stream_test_note(tx, events, "a", "message.new", "2", 0, "a private detail")
+            assert test_streams_poll(tx, events, all, mut streams, now + 500).len() == 0
+            stream_test_note(tx, events, "b", "message.new", "3", 0, "")
+            stream_test_note(tx, events, "b", "send.failed", "4", 0, "")
+            assert test_streams_poll(tx, events, all, mut streams, now + 3_499).len() == 0
+
+            let burst = test_streams_poll(tx, events, all, mut streams, now + 3_500)
+            assert burst.len() == 1
+            let params = field(json_value(burst[0]), "params")
+            assert wire_string(field(params, "name")) == "mail.message.received"
+            assert wire_string(field(params, "timestamp")) == "2027-01-15T08:00:00Z"
+            assert wire_string(field(params, "cursor")) == "4"
+            let items = stream_test_items(burst[0])
+            assert length(items) == 2
+            let first = std.json.encode(wire_at(items, 0))
+            assert first.starts_with("{\"account\":\"a\",\"at\":\"2027-01-15T08:00:00Z\",\"conversation_id\":\"a:t:2\",\"message_id\":\"a:m:2\",\"crypt_url\":\"")
+            assert mcpc_only(wire_at(items, 0), ["account", "at", "conversation_id", "message_id", "crypt_url"])
+            assert !burst[0].contains("private")
+            assert test_streams_poll(tx, events, all, mut streams, now + 10_000).len() == 0
+
+            tx.close()
+            let _ = mailbox.join()
+        }
+        stream_box_close(move commands, move events, move tx, move replies)
+    }
+}
+
+test "event stream heartbeats, handles clock rollback, and stops on cancel" {
+    provide { std.sys.Host, sqlite.SqliteSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let commands = std.sync.Channel.new<Work>(2); let events = std.sync.Channel.new<MailEvent>(32); let tx = commands.sink(); let replies = events.sink()
+        scope(max_concurrency = 1) {
+            let all = AgentPolicy {}
+            let now = STREAM_TEST_MS
+            let mailbox = fork { stream_test_mailbox(commands, replies) }
+            let streams: Vec<McpStream> = []
+            let _ = stream_test_open(tx, events, mut streams, "\"s\"", stream_test_params("mail.message.received", "{}", ""))
+
+            assert test_streams_poll(tx, events, all, mut streams, now + 24_999).len() == 0
+            let beats = test_streams_poll(tx, events, all, mut streams, now + 25_000)
+            assert beats.len() == 1 && beats[0].contains("notifications/events/heartbeat") && beats[0].contains("\"cursor\":\"0\"")
+            assert mcp_streams_beat(mut streams, now).len() == 1
+
+            mcp_stream_cancel(mut streams, "\"s\"")
+            assert streams.len() == 0
+            assert test_streams_poll(tx, events, all, mut streams, now + 90_000).len() == 0
+
+            tx.close()
+            let _ = mailbox.join()
+        }
+        stream_box_close(move commands, move events, move tx, move replies)
+    }
+}
+
+test "event stream replays from cursor and reports maxAgeMs or unknown-cursor gaps" {
+    provide { std.sys.Host, sqlite.SqliteSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let commands = std.sync.Channel.new<Work>(2); let events = std.sync.Channel.new<MailEvent>(32); let tx = commands.sink(); let replies = events.sink()
+        scope(max_concurrency = 1) {
+            let all = AgentPolicy {}
+            let now = STREAM_TEST_MS
+            let mailbox = fork { stream_test_mailbox(commands, replies) }
+            stream_test_note(tx, events, "a", "message.new", "old", 7_200_000, "")
+            stream_test_note(tx, events, "a", "message.new", "1", 1_000, "")
+            stream_test_note(tx, events, "a", "message.new", "2", 0, "")
+            stream_test_note(tx, events, "b", "message.new", "3", 0, "")
+
+            let streams: Vec<McpStream> = []
+            let replay = stream_test_open(tx, events, mut streams, "1",
+                stream_test_params("mail.message.received", "{\"account\":\"a\"}", ",\"cursor\":\"1\",\"maxAgeMs\":3600000"))
+            assert replay.len() == 2 && replay[0].contains("\"truncated\":false") && replay[0].contains("\"cursor\":\"1\"")
+            assert length(stream_test_items(replay[1])) == 2
+
+            let gap = stream_test_open(tx, events, mut streams, "2",
+                stream_test_params("mail.message.received", "{}", ",\"cursor\":\"0\",\"maxAgeMs\":3600000"))
+            assert gap.len() == 2 && gap[0].contains("\"truncated\":true") && length(stream_test_items(gap[1])) == 3
+
+            let foreign = stream_test_open(tx, events, mut streams, "3",
+                stream_test_params("mail.message.received", "{}", ",\"cursor\":\"99\""))
+            assert foreign.len() == 1 && foreign[0].contains("\"truncated\":true") && foreign[0].contains("\"cursor\":\"4\"")
+
+            // When all replayed rows are filtered out, active advances straight to head.
+            let empty = stream_test_open(tx, events, mut streams, "4",
+                stream_test_params("mail.message.received", "{\"conversation_id\":\"none\"}", ",\"cursor\":\"0\""))
+            assert empty.len() == 1 && empty[0].contains("\"cursor\":\"4\"") && empty[0].contains("\"truncated\":false")
+
+            // cursor: null with maxAgeMs: 0 starts live without dropping older-timestamped future arrivals; coalesce_ms: 0 sends immediately.
+            let eager: Vec<McpStream> = []
+            let _ = stream_test_open(tx, events, mut eager, "5",
+                stream_test_params("mail.message.received", "{\"account\":\"b\",\"coalesce_ms\":0}", ",\"cursor\":null,\"maxAgeMs\":0"))
+            stream_test_note(tx, events, "b", "message.sent", "sent", 0, "")
+            assert test_streams_poll(tx, events, all, mut eager, now).len() == 0
+            stream_test_note(tx, events, "b", "message.new", "eager", 5_000, "")
+            assert test_streams_poll(tx, events, all, mut eager, now).len() == 1
+
+            tx.close()
+            let _ = mailbox.join()
+        }
+        stream_box_close(move commands, move events, move tx, move replies)
+    }
+}
+
+test "event stream formats each event type and enforces account scope" {
+    provide { std.sys.Host, sqlite.SqliteSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let commands = std.sync.Channel.new<Work>(2); let events = std.sync.Channel.new<MailEvent>(32); let tx = commands.sink(); let replies = events.sink()
+        scope(max_concurrency = 1) {
+            let all = AgentPolicy {}
+            let now = STREAM_TEST_MS
+            let mailbox = fork { stream_test_mailbox(commands, replies) }
+            stream_test_note(tx, events, "a", "message.sent", "1", 0, "")
+            stream_test_note(tx, events, "b", "send.failed", "2", 0, "smtp 550 secret")
+            stream_test_note(tx, events, "b", "message.new", "3", 0, "")
+            stream_test_note(tx, events, "a", "account.trouble", "", 0, "syncFailed")
+            stream_test_note(tx, events, "a", "account.trouble", "", 0, "recovered")
+
+            let streams: Vec<McpStream> = []
+            let sent = stream_test_open(tx, events, mut streams, "1", stream_test_params("mail.message.sent", "{}", ",\"cursor\":\"0\""))
+            assert sent.len() == 2 && wire_signed(wire_at(stream_test_items(sent[1]), 0), "operation") == 7
+
+            let failed = stream_test_open(tx, events, mut streams, "2", stream_test_params("mail.send.failed", "{}", ",\"cursor\":\"0\""))
+            assert failed.len() == 2 && wire_signed(wire_at(stream_test_items(failed[1]), 0), "operation") == 7
+            assert !failed[1].contains("secret")
+
+            let one = stream_test_open(tx, events, mut streams, "3",
+                stream_test_params("mail.message.received", "{\"conversation_id\":\"b:t:3\"}", ",\"cursor\":\"0\""))
+            assert one.len() == 2 && length(stream_test_items(one[1])) == 1
+
+            let trouble = stream_test_open(tx, events, mut streams, "4", stream_test_params("mail.sync.trouble", "{}", ",\"cursor\":\"0\""))
+            assert std.json.encode(stream_test_items(trouble[1])) ==
+                "[{\"account\":\"a\",\"at\":\"2027-01-15T08:00:00Z\",\"state\":\"failing\"},{\"account\":\"a\",\"at\":\"2027-01-15T08:00:00Z\",\"state\":\"recovered\"}]"
+
+            let scoped = AgentPolicy { scope: .Only { ids: ["b"] } }
+            let own: Vec<McpStream> = []
+            match mcp_stream_open(tx, events, scoped, mut own, "1",
+                stream_test_params("mail.message.sent", "{}", ",\"cursor\":\"0\""), now) {
+                .Ok(seen) => { for line in seen { assert !line.contains("a:m:") } }
+                .Err((_, m)) => assert m == ""
+            }
+            assert stream_test_refusal(tx, events, scoped, stream_test_params("mail.message.received", "{\"account\":\"a\"}", "")).0 == -32024
+
+            // Events arriving while an account is out of scope are skipped even if access is later restored.
+            let watched: Vec<McpStream> = []
+            let _ = stream_test_open(tx, events, mut watched, "w", stream_test_params("mail.message.received", "{\"account\":\"b\",\"coalesce_ms\":0}", ""))
+            stream_test_note(tx, events, "b", "message.new", "hidden", 0, "")
+            assert test_streams_poll(tx, events, AgentPolicy { scope: .Only { ids: ["a"] } }, mut watched, now).len() == 0
+            assert test_streams_poll(tx, events, all, mut watched, now).len() == 0
+
+            tx.close()
+            let _ = mailbox.join()
+        }
+        stream_box_close(move commands, move events, move tx, move replies)
+    }
+}
+
+test "event stream pages by 20, caps each turn at 1000 rows, and resets on mailbox replacement" {
+    provide { std.sys.Host, sqlite.SqliteSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let commands = std.sync.Channel.new<Work>(2); let events = std.sync.Channel.new<MailEvent>(32); let tx = commands.sink(); let replies = events.sink()
+        scope(max_concurrency = 1) {
+            let all = AgentPolicy {}
+            let now = STREAM_TEST_MS
+            let mailbox = fork { stream_test_mailbox(commands, replies) }
+            stream_test_seed_events(tx, events, now, "p", 45)
+
+            let streams: Vec<McpStream> = []
+            let pages = stream_test_open(tx, events, mut streams, "1", stream_test_params("mail.message.received", "{}", ",\"cursor\":\"0\""))
+            assert pages.len() == 4 && length(stream_test_items(pages[1])) == 20 && length(stream_test_items(pages[3])) == 5
+            assert pages[1].contains("\"cursor\":\"20\"") && pages[2].contains("\"cursor\":\"40\"") && pages[3].contains("\"cursor\":\"45\"")
+
+            stream_test_seed_events(tx, events, now, "long", 1500)
+            let long: Vec<McpStream> = []
+            let first_part = stream_test_open(tx, events, mut long, "1", stream_test_params("mail.message.received", "{}", ",\"cursor\":\"45\""))
+            assert first_part.len() == 51 && first_part[50].contains("\"cursor\":\"1045\"")
+            let second_part = test_streams_poll(tx, events, all, mut long, now)
+            assert second_part.len() == 25 && second_part[24].contains("\"cursor\":\"1545\"")
+            assert test_streams_poll(tx, events, all, mut long, now).len() == 0
+
+            stream_test_sql(tx, events, "DELETE FROM watch_events; UPDATE sqlite_sequence SET seq = 0 WHERE name = 'watch_events'")
+            let restarted = test_streams_poll(tx, events, all, mut long, now)
+            assert restarted.len() == 1 && restarted[0].contains("\"truncated\":true") && restarted[0].contains("\"cursor\":\"0\"")
+
+            tx.close()
+            let _ = mailbox.join()
+        }
+        stream_box_close(move commands, move events, move tx, move replies)
+    }
+}
+
+test "event stream rejects bad params and enforces duplicate-id replacement and max count" {
+    provide { std.sys.Host, sqlite.SqliteSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let commands = std.sync.Channel.new<Work>(2); let events = std.sync.Channel.new<MailEvent>(32); let tx = commands.sink(); let replies = events.sink()
+        scope(max_concurrency = 1) {
+            let all = AgentPolicy {}
+            let mailbox = fork { stream_test_mailbox(commands, replies) }
+
+            assert stream_test_refusal(tx, events, all, json_value("{}")).0 == -32602
+            assert stream_test_refusal(tx, events, all, json_value("{\"name\":1}")).0 == -32602
+            assert stream_test_refusal(tx, events, all, stream_test_params("mail.message.opened", "{}", "")).0 == -32023
+            assert stream_test_refusal(tx, events, all, stream_test_params("mail.message.received", "{}", ",\"extra\":1")).0 == -32602
+            assert stream_test_refusal(tx, events, all, stream_test_params("mail.message.received", "{}", ",\"cursor\":5")).0 == -32602
+            assert stream_test_refusal(tx, events, all, stream_test_params("mail.message.received", "{}", ",\"maxAgeMs\":\"bad\"")).0 == -32602
+            assert stream_test_refusal(tx, events, all, stream_test_params("mail.sync.trouble", "{\"conversation_id\":\"a:t:1\"}", "")).0 == -32602
+            let (arr_code, arr_msg) = stream_test_refusal(tx, events, all, stream_test_params("mail.message.received", "[]", ""))
+            assert arr_code == -32602 && arr_msg == "arguments must be an object."
+            for args in ["{\"preview\":true}", "{\"coalesce_ms\":15001}", "{\"account\":1}"] {
+                assert stream_test_refusal(tx, events, all, stream_test_params("mail.message.received", args, "")).0 == -32602
+            }
+
+            let streams: Vec<McpStream> = []
+            for i in 0..MCP_STREAMS_MAX {
+                let _ = stream_test_open(tx, events, mut streams, "${i}", json_value("{\"name\":\"mail.message.received\"}"))
+            }
+            assert streams.len() == MCP_STREAMS_MAX
+            // Adding a new stream fails at the cap, while replacing an existing id still succeeds.
+            let over = mcp_stream_open(tx, events, all, mut streams, "999", json_value("{\"name\":\"mail.message.received\"}"), STREAM_TEST_MS)
+            assert match over { .Err((-32603, _)) => true, _ => false }
+            let _ = stream_test_open(tx, events, mut streams, "0", json_value("{\"name\":\"mail.sync.trouble\"}"))
+            assert streams.len() == MCP_STREAMS_MAX
+
+            tx.close()
+            let _ = mailbox.join()
+        }
+        stream_box_close(move commands, move events, move tx, move replies)
+    }
+}
+
+test "the event catalog offers four pushed events" {
+    let events = field(json_value(mcp_event_types()), "events")
+    let names: Vec<str> = []
+    for i in 0..length(events) {
+        let event = wire_at(events, i)
+        names.push(wire_string(field(event, "name")))
+        assert std.json.encode(field(event, "delivery")) == "[\"push\"]"
+        assert wire_string(field(field(event, "inputSchema"), "type")) == "object"
+        assert wire_string(field(field(event, "payloadSchema"), "type")) == "object"
+    }
+    assert std.json.encode(names) == "[\"mail.message.received\",\"mail.message.sent\",\"mail.send.failed\",\"mail.sync.trouble\"]"
+}
+
+test "mcp_result and mcp_dispatch separate 2026-07-28 and legacy revisions" {
+    provide { std.sys.Host, sqlite.SqliteSys, NativeKeychain, std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert mcp_result(.V2026, "1", "{}") == "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"resultType\":\"complete\"}}"
+        assert mcp_result(.V2026, "1", "{\"a\":1}") == "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"resultType\":\"complete\",\"a\":1}}"
+        assert mcp_result(.Legacy, "1", "{\"a\":1}") == "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"a\":1}}"
+        assert field(field(field(json_value(mcp_discover(false, true)), "capabilities"), "extensions"), MCP_EVENTS_EXTENSION) is .Object { .. }
+        assert field(field(field(json_value(mcp_discover(false, false)), "capabilities"), "extensions"), MCP_EVENTS_EXTENSION) is .Null
+
+        let commands = std.sync.Channel.new<Work>(2); let events = std.sync.Channel.new<MailEvent>(32); let tx = commands.sink(); let replies = events.sink()
+        scope(max_concurrency = 1) {
+            let mailbox = fork { stream_test_mailbox(commands, replies) }
+            let cfg = McpConfig {}
+            let w = McpWire { stage: McpStage.Ready }
+            let lost = false
+            let empty = json_value("{}")
+
+            let tmpl = mcp_dispatch(tx, events, cfg, .V2026, true, "1", "resources/templates/list", empty, mut w, mut lost)
+            assert match tmpl {
+                .Done { result } => result.contains("\"ttlMs\":300000") && result.contains("\"cacheScope\":\"private\"")
+                _ => false
+            }
+            let bad_tmpl = mcp_dispatch(tx, events, cfg, .V2026, true, "2", "resources/templates/list", json_value("{\"cursor\":\"x\"}"), mut w, mut lost)
+            assert match bad_tmpl { .Err { code: -32602, .. } => true, _ => false }
+            let bad_list = mcp_dispatch(tx, events, cfg, .V2026, true, "3", "events/list", json_value("{\"cursor\":\"x\"}"), mut w, mut lost)
+            assert match bad_list { .Err { code: -32602, .. } => true, _ => false }
+            let old_stream = mcp_dispatch(tx, events, cfg, .Legacy, true, "4", "events/stream", empty, mut w, mut lost)
+            assert match old_stream { .Err { code: -32601, .. } => true, _ => false }
+            let new_sub = mcp_dispatch(tx, events, cfg, .V2026, true, "5", "resources/subscribe", empty, mut w, mut lost)
+            assert match new_sub { .Err { code: -32601, .. } => true, _ => false }
+            let no_poll = mcp_dispatch(tx, events, cfg, .V2026, false, "6", "events/stream", json_value("{\"name\":\"mail.message.received\"}"), mut w, mut lost)
+            assert match no_poll { .Err { code: -32026, .. } => true, _ => false }
+
+            // notifications/cancelled removes an open stream without writing anything to stdout.
+            let opened = mcp_dispatch(tx, events, cfg, .V2026, true, "7", "events/stream", json_value("{\"name\":\"mail.message.received\"}"), mut w, mut lost)
+            assert match opened { .Lines { .. } => true, _ => false }
+            assert w.streams.len() == 1
+            let cancel_bytes = std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":7}}")
+            let cancel_vec: Vec<u8> = []
+            for i in 0..cancel_bytes.len() { cancel_vec.push(cancel_bytes.view_of()[i]) }
+            assert mcp_line(tx, events, cfg, true, mut w, mut lost, McpLine { text: move cancel_vec, over: false })
+            assert w.streams.len() == 0
+
+            // Refusal formatting wraps isError: true and keeps resultType: complete on 2026-07-28.
+            assert mcp_result(.V2026, "8", mcp_refusal_json("too big")).contains("\"resultType\":\"complete\"")
+            assert mcp_result(.V2026, "8", mcp_refusal_json("too big")).contains("\"isError\":true")
+
+            tx.close()
+            let _ = mailbox.join()
+        }
+        stream_box_close(move commands, move events, move tx, move replies)
+    }
+}

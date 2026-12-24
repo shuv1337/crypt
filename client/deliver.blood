@@ -53,7 +53,7 @@ fn later_attempt(fault: provider.ProviderError, now: u64) -> post.Delivered {
 }
 
 fn record_delivery(mut db: sqlite.Db, p: post.Parcel, answer: provider.Delivery, move bytes: Vec<u8>, mut result: Transfer) -> bool
-    needs { sqlite.SqliteSys, std.sys.Time } fails { sqlite.SqliteError, post.Fault } {
+    needs { sqlite.SqliteSys, std.sys.Clock } fails { sqlite.SqliteError, post.Fault } {
     let now = wall_ms()
     let outcome: post.Delivered = match answer {
         .Accepted { remote, thread } => .Accepted { remote: remote.clone(), thread: thread.clone(), source: move bytes }
@@ -91,13 +91,13 @@ fn submit_smtp(mail: letter.Mail, bytes: [u8], login: SignIn) -> provider.Delive
 }
 
 fn next_delivery(mut db: sqlite.Db, account: str, batch: Transfer) -> Option<post.Parcel>
-    needs { sqlite.SqliteSys, std.sys.Time } fails { sqlite.SqliteError, post.Fault } {
+    needs { sqlite.SqliteSys, std.sys.Clock } fails { sqlite.SqliteError, post.Fault } {
     if batch.pick is .Some(_) && (batch.delivered > 0 || batch.unresolved > 0) { return .None }
     post.delivery_take(mut db, account, wall_ms(), batch.pick)?
 }
 
 fn deliver_smtp(mut db: sqlite.Db, login: SignIn, mut result: Transfer)
-    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Time, std.sys.Clock } fails { sqlite.SqliteError, post.Fault } {
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock } fails { sqlite.SqliteError, post.Fault } {
     while next_delivery(mut db, login.account, result)? is .Some(p) {
         if !post.sender_allowed(mut db, p.account, p.address)? {
             let _ = record_delivery(mut db, p, .Rejected(.SenderNotAllowed), [], mut result)?
@@ -106,7 +106,7 @@ fn deliver_smtp(mut db: sqlite.Db, login: SignIn, mut result: Transfer)
         let mail = parcel_mail(p)
         let .Some(bytes) = letter.encode(mail) else {
             let _ = record_delivery(mut db, p, undeliverable(), [], mut result)?
-            break
+            continue
         }
         // The last thing before it leaves: its draft may have been sent elsewhere.
         let look = before_send_imap(mut db, login, p, mut result)?
@@ -119,7 +119,7 @@ fn deliver_smtp(mut db: sqlite.Db, login: SignIn, mut result: Transfer)
 
 /// Gmail's submission API takes the envelope, including Bcc, from the MIME.
 fn deliver_google(mut db: sqlite.Db, mut link: provider.GmailLink, login: SignIn, mut result: Transfer)
-    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Time, std.sys.Clock } fails { sqlite.SqliteError, post.Fault } {
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock } fails { sqlite.SqliteError, post.Fault } {
     while next_delivery(mut db, login.account, result)? is .Some(p) {
         if !post.sender_allowed(mut db, p.account, p.address)? {
             let _ = record_delivery(mut db, p, .Rejected(.SenderNotAllowed), [], mut result)?
@@ -128,7 +128,7 @@ fn deliver_google(mut db: sqlite.Db, mut link: provider.GmailLink, login: SignIn
         let mail = parcel_mail(p)
         let .Some(bytes) = letter.encode_with_bcc(mail) else {
             let _ = record_delivery(mut db, p, undeliverable(), [], mut result)?
-            break
+            continue
         }
         let look = before_send_google(mut db, mut link, login, p, mut result)?
         if look == LastLook.Refused { continue }

@@ -31,6 +31,11 @@ uint64_t blood_crypt_install_wake_monitor(uint64_t host) {
     return 0;
 }
 
+uint64_t blood_crypt_install_mouse_nav(uint64_t host) {
+    (void)host;
+    return 0;
+}
+
 uint64_t blood_crypt_window_frame_get(double *out4, uint64_t len) {
     (void)out4;
     (void)len;

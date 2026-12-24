@@ -127,45 +127,62 @@ pub struct Session {
     probed: bool = false
 }
 
+/// Sealed transport error surfaced by `relay` without leaking socket strings, paths, or hostnames.
+pub enum WsError {
+    BadUrl { url: str }
+    Dns { why: str }
+    Connect { why: str }
+    Tls { why: str }
+    Handshake { status: u16, why: str }
+    Protocol { why: str }
+    Closed { code: u16, reason: str }
+    FrameTooLarge { len: u64, max: u64 }
+    Timeout
+    Io { why: str }
+}
+
 /// One connection to the service. Linear: every path ends in `close` (a caller writes
 /// `defer relay.close(move link)` once it has one).
 pub linear struct Link {
-    client: ws.WsClient
+    client: http.WsConn
     session: Session
 }
 
 /// The link is over and nothing more will come: what every later call fails with. `Timeout`
 /// is kept for a wait that ran out on a link that is still up.
-pub fn lost() -> ws.WsError {
-    ws.WsError.Closed { code: 1006, reason: "" }
+pub fn lost() -> WsError {
+    WsError.Closed { code: 1006, reason: "" }
 }
 
-/// `err` with nothing in it but its kind and numbers. Whatever text the socket layer or the
-/// service put in an error (a close reason, an errno's words) stays out of every caller's hands.
-pub fn sealed(err: ws.WsError) -> ws.WsError {
+/// Map a live `http.WsConnError` into a sealed `relay.WsError` containing only kind and numbers.
+pub fn sealed(err: http.WsConnError) -> WsError {
     match err {
-        .BadUrl { .. } => ws.WsError.BadUrl { url: "<redacted>" }
-        .Dns { .. } => ws.WsError.Dns { why: "dns" }
-        .Connect { .. } => ws.WsError.Connect { why: "connect" }
-        .Tls { .. } => ws.WsError.Tls { why: "tls" }
-        .Handshake { status, .. } => ws.WsError.Handshake { status, why: "upgrade" }
-        .Protocol { .. } => ws.WsError.Protocol { why: "socket" }
-        .Closed { code, .. } => ws.WsError.Closed { code, reason: "" }
-        .FrameTooLarge { len, max } => ws.WsError.FrameTooLarge { len, max }
-        .Timeout => ws.WsError.Timeout
-        .Io { .. } => ws.WsError.Io { why: "io" }
-        .Unwired => ws.WsError.Unwired
+        .Protocol(pe) => match pe {
+            .BadUrl { .. } => WsError.BadUrl { url: "<redacted>" }
+            .BadUpgrade { status, .. } => WsError.Handshake { status, why: "upgrade" }
+            .TooLarge { len, max } => WsError.FrameTooLarge { len, max }
+            .HeaderTooLarge { len, max } => WsError.FrameTooLarge { len, max }
+            _ => WsError.Protocol { why: "socket" }
+        }
+        .Transport(fe) => match fe {
+            .BadUrl { .. } => WsError.BadUrl { url: "<redacted>" }
+            .NoAddress { .. } | .BadAddress { .. } | .UnsupportedAddress { .. } => WsError.Dns { why: "dns" }
+            .Tls { .. } => WsError.Tls { why: "tls" }
+            .Timeout {} => WsError.Timeout
+            .Cancelled {} => WsError.Closed { code: 1006, reason: "" }
+            .Network { .. } => WsError.Connect { why: "connect" }
+            _ => WsError.Io { why: "io" }
+        }
     }
 }
 
 /// What a read or write that failed on an open link is raised as: `sealed`, but a socket call
 /// that timed out is `lost()`. The link is over either way, and `Timeout` alone must mean it
 /// is not.
-pub fn broken(err: ws.WsError) -> ws.WsError {
-    if err is .Timeout { return lost() }
+pub fn broken(err: http.WsConnError) -> WsError {
+    if err is .Transport(.Timeout {}) { return lost() }
     sealed(err)
 }
-
 /// The monotonic instant `ms` after `now_ns`, never wrapping.
 pub fn deadline_after(now_ns: u64, ms: u64) -> u64 {
     let span: u64 = if ms > std.u64.MAX / 1000000 { std.u64.MAX } else { ms * 1000000 }

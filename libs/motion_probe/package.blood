@@ -3,10 +3,11 @@
 Package {
     name: "motion_probe"
     entry: "motion_probe.main"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio]
     ffi: .Some { value: Ffi {} }
     deps: [
-        Dep { name: "crypt", allow_ffi: true }
-        Dep { name: "provider", allow_ffi: true }
+        Dep { name: "crypt", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio] }
+        Dep { name: "provider", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "sqlite", allow_ffi: true }
         Dep { name: "ui", allow_ffi: true }
     ]

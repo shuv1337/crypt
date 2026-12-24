@@ -12,7 +12,6 @@ namespace crypt
 
 /// A saved reply: its name, as typed after ";", and what it says ({first name} and {name} are
 /// the person written to).
-@derive(Clone)
 pub struct Snippet {
     name: str = ""
     text: str = ""
@@ -198,11 +197,11 @@ pub fn snippets_typed(mut s: Shell) {
 /// A key while the message's editor has the keys, before the editor sees it (`host_input`):
 /// Tab, the arrows and Escape are the offer's while it shows. Return stays the editor's. True
 /// when the key was the offer's.
-pub fn snippets_key(mut s: Shell, mut w: ui.slab.Window<Act>, ev: ui.HostEvent) -> bool {
-    if ev.kind != ui.EV_KEY || ev.a <= 0 { return false }
-    let mods = ui.mac_mods(ev.mods)
+pub fn snippets_key(mut s: Shell, mut w: ui.Scene<Act>, ev: ui.engine.HostEvent) -> bool {
+    if ev.kind != ui.engine.EV_KEY || ev.a <= 0 { return false }
+    let mods = ui.engine.mac_mods(ev.mods)
     if mods.cmd || mods.opt || mods.ctrl || mods.shift { return false }
-    let key = ui.mac_key(ev.a)
+    let key = ui.engine.mac_key(ev.a)
     if !(key is .Tab || key is .Down || key is .Up || key is .Escape) { return false }
     let .Some(t) = snip_live(s) else { return false }
     let rows = snip_matches(s.prefs.snippets, t.typed).len()
@@ -211,7 +210,7 @@ pub fn snippets_key(mut s: Shell, mut w: ui.slab.Window<Act>, ev: ui.HostEvent) 
     if snip_offer_rect(s, metrics(s), t.start, rows) is .None { return false }
     let act: SnipAct = if key is .Tab { .Take } else if key is .Escape { .Hide } else { .Move { down: key is .Down } }
     advance(mut s, mut w, ev.t_ns)
-    ui.slab.dispatch(mut w, mut s, Act.Snippet { act })
+    ui.dispatch(mut w, mut s, Act.Snippet { act })
     w.invalidate()
     true
 }
@@ -272,33 +271,40 @@ pub fn snippets_offer_under(s: Shell, m: Metrics, x: f32, y: f32) -> bool {
     false
 }
 
+/// Whether the offer is on screen.
+pub fn snippets_showing(s: Shell) -> bool {
+    let .Some(t) = snip_live(s) else { return false }
+    let rows = snip_matches(s.prefs.snippets, t.typed).len()
+    rows > 0 && !(snip_offer_rect(s, metrics(s), t.start, rows) is .None)
+}
+
 /// The offer: a float by the line being written, a row a match, each its name and how it
 /// starts, the highlighted one with the key that puts it in. Declared in the tray's stack
 /// after the page (pane.blood `draw_root`), so it stands over the message.
-pub fn snippets_offer_draw(s: Shell, m: Metrics, k: Look, mut v: ui.slab.View<Act>) {
+pub fn snippets_offer_draw(s: Shell, m: Metrics, k: Look, mut v: ui.View<Act>) {
     let .Some(t) = snip_live(s) else { return }
     let found = snip_matches(s.prefs.snippets, t.typed)
     if found.len() == 0 { return }
     let .Some(at) = snip_offer_rect(s, m, t.start, found.len()) else { return }
     let cursor = std.num.min<u64>(s.snip.at, found.len() - 1)
-    let layer = v.col("snip_offer", .Fill, .Hug, 0.0)
-    v.pad(insets(at.x - m.tray.x, at.y - m.tray.y, 0.0, 0.0))
-    let rows = v.col("rows", .Fixed(at.w), .Fixed(at.h), SNIP_ROW_GAP)
-    v.style(float_style(k))
-    v.pad(ui.slab.Insets.all(SNIP_OFFER_PAD))
+    let layer = v.open_col("snip_offer", ui.Box { w: .Fill, h: .Hug, gap: 0.0 })
+    paper.v_pad(mut v, insets(at.x - m.tray.x, at.y - m.tray.y, 0.0, 0.0))
+    let rows = v.open_col("rows", ui.Box { w: .Fixed(at.w), h: .Fixed(at.h), gap: SNIP_ROW_GAP })
+    paper.v_style(mut v, float_style(k))
+    paper.v_pad(mut v, ui.Insets.all(SNIP_OFFER_PAD))
     for n in 0..found.len() {
         let index = found[n]
         let title = snip_title(s.prefs.snippets[index])
         let first = snip_first_line(s.prefs.snippets[index].text)
         // Spoken once: the name, then how it starts.
         let said = if first == "" { title.clone() } else { "${title}, ${first_words(first, 200)}" }
-        let cell = v.col_ix(n, .Fill, .Fixed(SNIP_ROW_H), 0.0)
-        let box = v.stack("row", .Fill, .Fill)
+        let cell = v.open_col_ix(n, ui.Box { w: .Fill, h: .Fixed(SNIP_ROW_H), gap: 0.0 })
+        let box = v.open_stack("row", ui.Box { w: .Fill, h: .Fill })
         let _ = hit(mut v, "pick", said, if n == cursor { k.sheet_lift } else { ui.Color.clear() }, k.sheet_lift, s.hover,
             R_KEY, .Snippet { act: SnipAct.Insert { index } })
-        let words = v.aligned("words", .Fill, .Fill, 12.0, .Center)
+        let words = v.open_row("words", ui.Box { w: .Fill, h: .Fill, gap: 12.0, align: .Center })
         v.decorative()
-        v.pad(insets(SNIP_WORDS_X, 0.0, 8.0, 0.0))
+        paper.v_pad(mut v, insets(SNIP_WORDS_X, 0.0, 8.0, 0.0))
         line(mut v, "name", first_words(title, 48), .Hug, SNIP_LINE_H, font(PT_ROW, ui.FACE_REGULAR), k.text)
         line(mut v, "first", first_words(first, 160), .Fill, SNIP_LINE_H, font(PT_ROW, ui.FACE_REGULAR), k.faint)
         if n == cursor { keycap(mut v, "tab", "Tab", k) }
@@ -354,16 +360,16 @@ pub fn snippets_settings_h(s: Shell) -> f32 {
 
 /// Settings › Snippets: a row a snippet, its name and how it starts, that opens its card;
 /// then the row that makes a new one.
-pub fn snippets_settings(s: Shell, k: Look, mut v: ui.slab.View<Act>) {
+pub fn snippets_settings(s: Shell, k: Look, mut v: ui.View<Act>) {
     prf_heading(k, "snippets", "Snippets", mut v)
-    let rows = v.col("snippet_rows", .Fill, .Hug, 0.0)
+    let rows = v.open_col("snippet_rows", ui.Box { w: .Fill, h: .Hug, gap: 0.0 })
     for i in 0..s.prefs.snippets.len() {
         let title = snip_title(s.prefs.snippets[i])
-        let row = v.col_ix(i, .Fill, .Fixed(PRF_ACCOUNT_H), 0.0)
-        let box = v.stack("snippet", .Fill, .Fill)
+        let row = v.open_col_ix(i, ui.Box { w: .Fill, h: .Fixed(PRF_ACCOUNT_H), gap: 0.0 })
+        let box = v.open_stack("snippet", ui.Box { w: .Fill, h: .Fill })
         let edit = hit(mut v, "edit", "Edit snippet: $title", ui.Color.clear(), k.sheet_lift, s.hover, R_SHEET_ROW,
             .Snippet { act: SnipAct.Edit { index: i } })
-        let words = v.aligned("words", .Fill, .Fill, 10.0, .Center)
+        let words = v.open_row("words", ui.Box { w: .Fill, h: .Fill, gap: 10.0, align: .Center })
         v.decorative()
         line(mut v, "name", first_words(title, 48), .Hug, LH_CONTROL, font(PT_CONTROL, ui.FACE_MEDIUM), k.text)
         line(mut v, "first", first_words(snip_first_line(s.prefs.snippets[i].text), 160), .Fill, LH_CONTROL,
@@ -374,11 +380,11 @@ pub fn snippets_settings(s: Shell, k: Look, mut v: ui.slab.View<Act>) {
         v.end(move row)
     }
     if s.prefs.snippets.len() < SNIP_ROWS {
-        let row = v.col("new", .Fill, .Fixed(PRF_ACCOUNT_H), 0.0)
-        let box = v.stack("snippet", .Fill, .Fill)
+        let row = v.open_col("new", ui.Box { w: .Fill, h: .Fixed(PRF_ACCOUNT_H), gap: 0.0 })
+        let box = v.open_stack("snippet", ui.Box { w: .Fill, h: .Fill })
         let add = hit(mut v, "add", "New snippet", ui.Color.clear(), k.sheet_lift, s.hover, R_SHEET_ROW,
             .Snippet { act: SnipAct.New })
-        let words = v.aligned("words", .Fill, .Fill, 10.0, .Center)
+        let words = v.open_row("words", ui.Box { w: .Fill, h: .Fill, gap: 10.0, align: .Center })
         v.decorative()
         line(mut v, "name", "New snippet", .Fill, LH_CONTROL, font(PT_CONTROL, ui.FACE_REGULAR),
             if add == s.hover { k.text } else { k.muted })
@@ -501,7 +507,7 @@ fn snip_card_next(mut s: Shell, back: bool) {
 
 /// The card's keys (`draw_keys`), in the command menu's place. False when the menu is not the
 /// card.
-pub fn snippets_card_keys(s: Shell, mut v: ui.slab.View<Act>) -> bool {
+pub fn snippets_card_keys(s: Shell, mut v: ui.View<Act>) -> bool {
     if !snip_card(s) { return false }
     v.key(.Escape, bare(), .PaletteClose)
     // Return in the name goes on to what it says; the editor keeps its own Return.
@@ -527,25 +533,24 @@ fn snip_card_rect(s: Shell) -> ui.Rect {
 
 /// The card, in the command menu's sheet under its field (palette.blood `pal_rows`): what the
 /// snippet says, then Remove, what went wrong, and Done.
-pub fn snippets_card_draw(s: Shell, k: Look, mut v: ui.slab.View<Act>) {
+pub fn snippets_card_draw(s: Shell, k: Look, mut v: ui.View<Act>) {
     let at = snip_card_rect(s)
-    let card = v.col("snippet", .Fill, .Hug, 0.0)
-    v.pad(insets(SNIP_CARD_KEYS_X, SNIP_CARD_TOP, SNIP_CARD_KEYS_X, SNIP_CARD_FOOT))
-    let text = v.col("text", .Fill, .Fixed(at.h), 0.0)
-    v.pad(insets(SNIP_CARD_X - SNIP_CARD_KEYS_X, 0.0, 0.0, 0.0))
+    let card = v.open_col("snippet", ui.Box { w: .Fill, h: .Hug, gap: 0.0 })
+    paper.v_pad(mut v, insets(SNIP_CARD_KEYS_X, SNIP_CARD_TOP, SNIP_CARD_KEYS_X, SNIP_CARD_FOOT))
+    let text = v.open_col("text", ui.Box { w: .Fill, h: .Fixed(at.h), gap: 0.0 })
+    paper.v_pad(mut v, insets(SNIP_CARD_X - SNIP_CARD_KEYS_X, 0.0, 0.0, 0.0))
     scribe.draw(mut v, s.snip.editor, at.w, k.dark, s.snip.in_text)
     v.end(move text)
     v.spacer("gap", .Fill, .Fixed(SNIP_CARD_GAP))
-    let foot = v.aligned("foot", .Fill, .Fixed(SNIP_CARD_KEY_H), 8.0, .Center)
-    v.pad(insets(0.0, 0.0, SNIP_CARD_X - SNIP_CARD_KEYS_X, 0.0))
+    let foot = v.open_row("foot", ui.Box { w: .Fill, h: .Fixed(SNIP_CARD_KEY_H), gap: 8.0, align: .Center })
+    paper.v_pad(mut v, insets(0.0, 0.0, SNIP_CARD_X - SNIP_CARD_KEYS_X, 0.0))
     // Remove is quiet words that lift under the pointer, on the text's own edge; Done is a key.
-    v.button_box("remove", "Remove", .Hug, .Fixed(SNIP_CARD_KEY_H), font_mid(PT_CONTROL, ui.FACE_REGULAR),
-        .Snippet { act: SnipAct.Remove })
+    v.button_box("remove", "Remove", .Hug, .Fixed(SNIP_CARD_KEY_H), v.style(ui.Style { font: font_mid(PT_CONTROL, ui.FACE_REGULAR) }), .Snippet { act: SnipAct.Remove })
     let remove = v.last_id()
-    v.style(ui.slab.Style {
-        fill_color: .Some(if remove == s.hover { k.sheet_lift } else { ui.Color.clear() })
-        ink_color: .Some(if remove == s.hover { k.text } else { k.muted })
-        radius: R_KEY, pad: ui.slab.Insets.xy(SNIP_CARD_X - SNIP_CARD_KEYS_X, 0.0), focus_for: remove
+    paper.v_style(mut v, ui.Style {
+        bg: .Some(if remove == s.hover { k.sheet_lift } else { ui.Color.clear() })
+        color: .Some(if remove == s.hover { k.text } else { k.muted })
+        radius: R_KEY, pad: ui.Insets.xy(SNIP_CARD_X - SNIP_CARD_KEYS_X, 0.0), focus_for: remove
     })
     line(mut v, "warning", s.snip.warning, .Fill, LH_CONTROL, font(PT_META, ui.FACE_REGULAR), k.bad)
     let _ = key_button(mut v, "done", "Done", SNIP_CARD_KEY_H, s, .PaletteClose)
@@ -554,15 +559,15 @@ pub fn snippets_card_draw(s: Shell, k: Look, mut v: ui.slab.View<Act>) {
 }
 
 /// The card's editor lets the keys go; what an input method was composing is kept.
-fn snip_text_blur(mut s: Shell, mut sh: ui.WindowShell) needs { ui.WindowHost } {
+fn snip_text_blur(mut s: Shell, mut sh: ui.Window) needs { ui.WindowHost } {
     s.snip.in_text = false
     scribe.blur(mut s.snip.editor, mut sh)
 }
 
 /// The card's editor takes the keys from the window's own controls.
-fn snip_text_focus(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell) needs { ui.WindowHost } {
+fn snip_text_focus(mut s: Shell, mut w: ui.Scene<Act>, mut sh: ui.Window) needs { ui.WindowHost } {
     s.snip.want_text = false
-    w.input(mut s, ui.slab.Input.Focus { id: ui.Id.none() })
+    w.input(mut s, ui.Input.Focus { id: ui.Id.none() })
     s.snip.in_text = true
     scribe.focus(mut s.snip.editor, mut sh)
     w.invalidate()
@@ -570,7 +575,7 @@ fn snip_text_focus(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowSh
 
 /// Moves the keys `reduce` asked to move: to the card's editor, or to a control of the
 /// window's own (the name, a key), which takes them from the editor.
-fn snip_settle(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell) needs { ui.WindowHost } {
+fn snip_settle(mut s: Shell, mut w: ui.Scene<Act>, mut sh: ui.Window) needs { ui.WindowHost } {
     if s.blur_next || !s.focus_next.is_none() { settle_focus(mut s, mut w, mut sh, true) }
     if s.snip.want_text {
         snip_text_focus(mut s, mut w, mut sh)
@@ -583,7 +588,7 @@ fn snip_settle(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell)
 /// Before each frame (`prepare`): while the card is up its editor stands where the card draws
 /// it, in the message's own type, and the keys are where `reduce` asked. With the card away
 /// the editor lets them go.
-pub fn snippets_prepare(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell) needs { ui.WindowHost } {
+pub fn snippets_prepare(mut s: Shell, mut w: ui.Scene<Act>, mut sh: ui.Window) needs { ui.WindowHost } {
     // Another draft, or none, starts the offer's highlight and hidden trigger anew.
     snip_draft_reset(mut s)
     // The caret may have left a trigger with no word changed, or its message may be gone.
@@ -605,7 +610,7 @@ pub fn snippets_prepare(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.Win
 
 /// After every present (`after_present`): the card's editor tells the host's input method
 /// its place again, as the message's does.
-pub fn snippets_present(mut s: Shell, mut sh: ui.WindowShell) needs { ui.WindowHost } {
+pub fn snippets_present(mut s: Shell, mut sh: ui.Window) needs { ui.WindowHost } {
     if snip_card(s) && s.snip.in_text { scribe.relayout(mut s.snip.editor, mut sh) }
 }
 
@@ -613,18 +618,18 @@ pub fn snippets_present(mut s: Shell, mut sh: ui.WindowShell) needs { ui.WindowH
 /// is given a press in it (it takes the keys), the drag and release that follow, the wheel,
 /// and every key while it has the keys; what it leaves (Escape, Tab, the name's typing, a
 /// press anywhere else) is the window's. True when the event was the editor's.
-pub fn snippets_input(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell, ev: ui.HostEvent) -> bool needs { ui.WindowHost } {
-    if ev.kind == ui.EV_TICK {
+pub fn snippets_input(mut s: Shell, mut w: ui.Scene<Act>, mut sh: ui.Window, ev: ui.engine.HostEvent) -> bool needs { ui.WindowHost } {
+    if ev.kind == ui.engine.EV_TICK {
         // The caret's blink.
         if s.snip.in_text && scribe.tick(mut s.snip.editor, ev.t_ns) { w.invalidate() }
         return false
     }
-    if ev.kind == ui.EV_KEY || ev.kind == ui.EV_TEXT || ev.kind == ui.EV_COMMIT || ev.kind == ui.EV_PREEDIT {
+    if ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_TEXT || ev.kind == ui.engine.EV_COMMIT || ev.kind == ui.engine.EV_PREEDIT {
         // A key that arrives before the keys asked for have moved waits for them.
         snip_settle(mut s, mut w, mut sh)
         if !s.snip.in_text { return false }
     }
-    if ev.kind == ui.EV_DOWN {
+    if ev.kind == ui.engine.EV_DOWN {
         if !scribe.contains(s.snip.editor, ev) {
             if s.snip.in_text {
                 snip_text_blur(mut s, mut sh)
@@ -643,7 +648,7 @@ pub fn snippets_input(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.Windo
         return true
     }
     // The wheel is the card's: nothing behind it scrolls.
-    ev.kind == ui.EV_SCROLL
+    ev.kind == ui.engine.EV_SCROLL
 }
 
 /// Every `SnipAct` (`reduce`).

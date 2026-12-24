@@ -191,8 +191,8 @@ priv fn route(mut db: sqlite.Db, name: str, args: std.json.Value, now_ms: u64, m
     else if name == "Know" { know_route(mut db, args, now_ms, mut out)? }
     else if name == "CloseReader" || name == "CloseReaderFor" { out.text("NoChange") }
     else if name == "ListChanges" { changes_unkept(mut out) }
-    else if name == "SetForeground" || name == "NetworkChanged" || name == "DownloadAnyway" {
-        path_change(mut db, name, args, mut out)?
+    else if path_cmd(name) is .Some(pc) {
+        path_change(mut db, pc, args, mut out)?
     }
     else if name == "VisibleScope" || name == "RowsInView" || name == "CheckNow" { out.text("Configured") }
     else if org_route(mut db, name, args, now_ms, mut out)? { () }
@@ -257,9 +257,12 @@ pub fn run(mut db: sqlite.Db, command: str, now_ms: u64) -> str needs { sqlite.S
         err => {
             // SQLITE_CORRUPT_VTAB from a read-only full-text query. The
             // transaction has rolled back; only this read may be tried again.
-            if err.extended == 267 && (name == "Search" || name == "SearchMail" || name == "SearchMessages" || name == "Know")
-                && recover_search(mut db, now_ms, true)? {
-                return run_once(mut db, name, args, now_ms)?
+            if err.extended == 267 && (name == "Search" || name == "SearchMail" || name == "SearchMessages"
+                || name == "SearchSelection" || name == "InboxSplits" || name == "Know") {
+                let repaired = try { recover_search(mut db, now_ms, true)? } catch {
+                    rerr => if rerr.kind is sqlite.ErrorKind.ReadOnly { false } else { fail rerr }
+                }
+                if repaired { return run_once(mut db, name, args, now_ms)? }
             }
             fail err
         }
@@ -268,16 +271,14 @@ pub fn run(mut db: sqlite.Db, command: str, now_ms: u64) -> str needs { sqlite.S
 
 priv fn run_once(mut db: sqlite.Db, name: str, args: std.json.Value, now_ms: u64) -> str
     needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
-    let begun: Option<sqlite.SqliteError> = try {
-        db.exec(if writes(name) || activity_writes(name, args) { "BEGIN IMMEDIATE" } else { "BEGIN" })?
-        Option<sqlite.SqliteError>.None
-    } catch {
-        err => .Some(err),
+    let is_write = writes(name) || activity_writes(name, args)
+    try { tr_begin(mut db, is_write)? } catch {
+        Fault { kind, provider, reason, seconds } => return err_text(Fault { kind, provider, reason, seconds }),
+        err => fail err,
     }
-    if begun is .Some(err) {
-        if is_busy(err) { return err_text(Fault { kind: .Busy }) }
-        fail sqlite.SqliteError { kind: err.kind, extended: err.extended, offset: err.offset, message: err.message.clone() }
-    }
+    let saved_path = db.conn.path
+    let saved_override = db.conn.override_on
+    let saved_active = db.conn.active
     let out: Out = Out.new()
     out.obj()
     out.key("ok")
@@ -286,20 +287,28 @@ priv fn run_once(mut db: sqlite.Db, name: str, args: std.json.Value, now_ms: u64
     } catch {
         err => {
             rollback_quiet(mut db)
-            fail err
+            db.conn.path = saved_path; db.conn.override_on = saved_override; db.conn.active = saved_active
+            if is_busy(err) { return err_text(Fault { kind: .Busy }) }
+            fail sqlite.SqliteError { kind: err.kind, extended: err.extended, offset: err.offset, message: err.message.clone() }
         },
     }
     if refused is .Some(fault) {
         rollback_quiet(mut db)
+        db.conn.path = saved_path; db.conn.override_on = saved_override; db.conn.active = saved_active
         return err_text(fault)
     }
-    try {
-        db.exec("COMMIT")?
-    } catch {
+    try { tr_commit(mut db)? } catch {
+        Fault { kind, provider, reason, seconds } => {
+            db.conn.path = saved_path; db.conn.override_on = saved_override; db.conn.active = saved_active
+            return err_text(Fault { kind, provider, reason, seconds })
+        }
         err => {
-            rollback_quiet(mut db)
+            db.conn.path = saved_path; db.conn.override_on = saved_override; db.conn.active = saved_active
             fail err
-        },
+        }
+    }
+    if name == "Remove" {
+        if args is .Str { value } { recent_clear(mut db, value) }
     }
     out.end_obj()
     out.finish()

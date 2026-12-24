@@ -353,7 +353,7 @@ fn txt_char_at(s: str, at: u64) -> (u32, u64) {
     let c: u32 = if n == 2 { (b0 & 31).to_u32() } else if n == 3 { (b0 & 15).to_u32() } else { (b0 & 7).to_u32() }
     for k in 1..n {
         let bk = s.byte(at + k)
-        if !ui.utf8_is_cont(bk) { return (65533, 1) }
+        if ui.utf8_is_lead(bk) { return (65533, 1) }
         c = (c << 6) | (bk & 63).to_u32()
     }
     (c, n)
@@ -699,7 +699,7 @@ fn txt_scalar_step(s: str, at: u64) -> u64 {
     let n = s.len()
     if at >= n { return 0 }
     let step: u64 = 1
-    while at + step < n && ui.utf8_is_cont(s.byte(at + step)) {
+    while at + step < n && !ui.utf8_is_lead(s.byte(at + step)) {
         step += 1
     }
     step
@@ -714,7 +714,7 @@ fn txt_same_scalar(a: str, ai: u64, alen: u64, b: str, bi: u64, blen: u64) -> bo
 }
 
 fn txt_is_word_start(t: str, i: u64) -> bool {
-    if i >= t.len() || ui.utf8_is_cont(t.byte(i)) { return false }
+    if i >= t.len() || !ui.utf8_is_lead(t.byte(i)) { return false }
     let b = t.byte(i)
     if std.text.is_ascii_space(b) { return false }
     if i == 0 { return true }
@@ -848,7 +848,7 @@ pub fn first_words(text: str, max_bytes: u64) -> str {
         k += 1
     }
     let end = max_bytes
-    while end > 0 && ui.utf8_is_cont(text.byte(end)) { end -= 1 }
+    while end > 0 && !ui.utf8_is_lead(text.byte(end)) { end -= 1 }
     text[0..end].clone()
 }
 
@@ -860,7 +860,7 @@ pub fn middle_fit(name: str, wide: f32, room: f32) -> str {
     let n = name.len()
     let total: u64 = 0
     for i in 0..n {
-        if !ui.utf8_is_cont(name.byte(i)) { total += 1 }
+        if ui.utf8_is_lead(name.byte(i)) { total += 1 }
     }
     // As many characters as the room holds at the name's own average width, the "…" one of them.
     let keep = (total.to_f32() * room / wide).to_u64()
@@ -877,7 +877,7 @@ pub fn middle_fit(name: str, wide: f32, room: f32) -> str {
     seen = 0
     while hi > lo && seen < tail {
         hi -= 1
-        while hi > lo && ui.utf8_is_cont(name.byte(hi)) { hi -= 1 }
+        while hi > lo && !ui.utf8_is_lead(name.byte(hi)) { hi -= 1 }
         seen += 1
     }
     let out = std.text.with_capacity(lo + 3 + (n - hi))

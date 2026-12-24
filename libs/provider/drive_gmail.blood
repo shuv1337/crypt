@@ -95,7 +95,7 @@ fn gmaild_framing(err: http.FetchError) -> ProviderError {
 }
 
 fn gmaild_finish(conn: u64, mut reader: http.Reader, first: [u8], wire: WireLimits, by: u64) -> http.Reply needs { MailWire, std.sys.Clock } fails { ProviderError } {
-    reader.plain.push_bytes(first)
+    reader.push_bytes(first)
     loop {
         try { reader.process()? } catch { err => fail gmaild_framing(err) }
         if reader.whole() { break }
@@ -104,7 +104,7 @@ fn gmaild_finish(conn: u64, mut reader: http.Reader, first: [u8], wire: WireLimi
             if reader.open_ended() { break }
             fail .Offline
         }
-        reader.plain.push_bytes(chunk)
+        reader.push_bytes(chunk)
     }
     try { reader.reply()? } catch { err => fail gmaild_framing(err) }
 }

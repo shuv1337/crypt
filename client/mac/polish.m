@@ -22,11 +22,13 @@ enum {
     kPolishAppearanceEvent = 210,
     kPolishWakeEvent = 211,
     kPolishMailLinksEvent = 212,
+    kPolishMouseNavEvent = 213,
 };
 
 static _Atomic(uint64_t) gPolishHost;
 static _Atomic(uint64_t) gAppearanceHost;
 static _Atomic(uint64_t) gWakeHost;
+static _Atomic(uint64_t) gMouseNavHost;
 static _Atomic(uint64_t) gTopBandBits;
 static _Atomic(BOOL) gFirstClickInstalled;
 static _Atomic(BOOL) gCursorHookInstalled;
@@ -301,6 +303,36 @@ uint64_t blood_crypt_install_wake_monitor(uint64_t host) {
                         }];
         });
         return 1;
+    }
+}
+
+static id gMouseNavMonitor;
+
+// The mouse's side buttons (3 is Back, 4 is Forward). The UI has no event for them, so AppKit's
+// own dispatch is where they are seen. Every other press goes on as it came.
+uint64_t blood_crypt_install_mouse_nav(uint64_t host) {
+    @autoreleasepool {
+        if (!host || !NSApp || !NSThread.isMainThread) return 0;
+        atomic_store_explicit(&gMouseNavHost, host, memory_order_release);
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            gMouseNavMonitor = [NSEvent
+                addLocalMonitorForEventsMatchingMask:NSEventMaskOtherMouseDown
+                                             handler:^NSEvent *(NSEvent *event) {
+                const NSInteger button = event.buttonNumber;
+                if (button != 3 && button != 4) return event;
+                NSWindow *window = event.window;
+                if (!window.isKeyWindow || window.attachedSheet || NSApp.modalWindow) return event;
+                // Not in the middle of a drag or a text selection.
+                if ((NSEvent.pressedMouseButtons & 1) != 0) return event;
+                const uint64_t h = atomic_load_explicit(&gMouseNavHost, memory_order_acquire);
+                id<NSWindowDelegate> delegate = window.delegate;
+                if (!h || ![delegate respondsToSelector:@selector(shellHandle)] ||
+                    ((UiWinDelegate *)delegate).shellHandle != h) return event;
+                return blood_ui_post_event(h, kPolishMouseNavEvent, 0, (int64_t)button, 0) ? nil : event;
+            }];
+        });
+        return gMouseNavMonitor ? 1 : 0;
     }
 }
 

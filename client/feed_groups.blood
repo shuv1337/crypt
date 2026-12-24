@@ -35,7 +35,6 @@ pub const FG_NONE: u64 = 18446744073709551615u64
 pub enum FgHow { Stay, Reveal, Follow, Top }
 
 /// Every workflow of the feature (`Act.FeedGroups`).
-@derive(Clone)
 pub enum FeedGroupsAct {
     /// The option, turned on or off.
     Turn { on: bool }
@@ -46,7 +45,6 @@ pub enum FeedGroupsAct {
 }
 
 /// One sender with two or more conversations loaded.
-@derive(Clone)
 pub struct FgGroup {
     /// What its fold is kept by: the sender's address in lower case, else the name.
     id: str = ""
@@ -113,7 +111,6 @@ pub struct FeedGroups {
 /// A row of the grouped Feed by what it is, so it is found again once the rows changed: a
 /// conversation by its key, a sender's header by the sender, the row for older mail by its
 /// kind. `Heading` stands for no row.
-@derive(Clone)
 pub struct FgSpot {
     kind: RowKind = RowKind.Heading
     key: Key = Key {}

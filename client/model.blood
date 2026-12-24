@@ -5,7 +5,7 @@
 /// and `host_input` (shell.blood), which alone feeds the message's editor its events.
 namespace crypt
 
-/// Nodes the coordinator should open the window with (`ui.slab.Window.open<Act>(NODE_CAP, ..)`).
+/// Nodes the coordinator should open the window with (`ui.Scene.open<Act>(NODE_CAP, ..)`).
 pub const NODE_CAP: u64 = 4096
 /// Conversations asked for per list or search page (the service clamps to 1..100).
 pub const PAGE_ROWS: u64 = 50
@@ -25,7 +25,6 @@ pub const NODE_CEILING: u64 = 32768
 pub const URLS_MAX: u64 = 8
 
 /// A conversation's identity on the service: `{"account":"alpha","id":"alpha:g:t:…"}`.
-@derive(Clone)
 pub struct Key {
     account: str = ""
     id: str = ""
@@ -42,7 +41,6 @@ pub enum RowKind { Heading, Thread, Group, More }
 
 /// One row of the list as the service answered it. A `Heading` carries only `label`; a `Thread`
 /// is a conversation (`Row::Thread` and `Row::Member` of a View page, a search hit's `row`).
-@derive(Clone)
 pub struct Row {
     original: str = ""
     watched: bool = false
@@ -78,7 +76,6 @@ pub struct Row {
 }
 
 /// A split of the inbox as the View page lists it.
-@derive(Clone)
 pub struct Tab {
     id: str = ""
     name: str = ""
@@ -115,7 +112,6 @@ pub struct MailList {
     fault: str = ""
 }
 
-@derive(Clone)
 pub struct Account {
     google: bool = false
     skipped: u64 = 0
@@ -147,12 +143,12 @@ pub struct Account {
 }
 
 /// A place the folders list offers: a unified scope or one account's mailbox.
-@derive(Clone)
 pub struct Place {
     id: str = ""
     name: str = ""
     account: str = ""
     role: str = ""
+    delimiter: str = "/"
     depth: u64 = 0
     total: u64 = 0
     unread: u64 = 0
@@ -179,7 +175,6 @@ pub struct Directory {
 pub enum TextState { Here, NotFetched, Fetching, NoText, Failed }
 
 /// A file a message carries (`header.attachments[]`): metadata only, nothing is opened or run.
-@derive(Clone)
 pub struct FileMeta {
     id: str = ""
     name: str = ""
@@ -323,7 +318,6 @@ pub struct Reader {
 }
 
 /// One recipient as the person typed it into To, Cc or Bcc (text.blood `parse_recipients`).
-@derive(Clone)
 pub struct Recipient {
     /// The display name, unquoted and unescaped; "" when only an address was typed.
     name: str = ""
@@ -403,8 +397,7 @@ pub struct Draft {
     /// fresh draft nobody touched is deleted quietly when it is put away.
     fresh: bool = false
     touched: bool = false
-    /// "Saved", "Saving…", "Not saved" as the composer's foot says it.
-    status: str = ""
+    status: DraftStatus = .Empty
     fault: str = ""
     /// The draft last put away, for Reopen.
     last_id: str = ""
@@ -418,7 +411,6 @@ pub struct Draft {
 /// A message asked for while the composer's one draft could not make room yet (its last
 /// words were still being saved): it begins as soon as that answer is here. Also how a mail
 /// link’s fields reach a new message.
-@derive(Clone)
 pub struct ComposeAsk {
     mode: Mode = Mode.New
     account: str = ""
@@ -430,7 +422,6 @@ pub struct ComposeAsk {
 
 /// A draft in the Drafts list (`DraftRows`): this app's own (`local`), or the provider's,
 /// whose `id` is its message on the account.
-@derive(Clone)
 pub struct DraftRow {
     on_server: bool = false
     id: str = ""
@@ -506,7 +497,6 @@ pub struct Search {
 pub enum PaletteMode { Commands, PhotoSenders, MailboxChanges, ReadFolder, ImapFolders, ImapSender, NameAccount, FromDraft, FromDefault, SenderAliases, TaskList, TaskTitle, TaskDate, TaskActions, Drafts, Labels, Moves, LabelPick, LabelName, LabelSure, Outbox, OutboxItem, OutboxWhen, OutboxSure, OutboxRelease, CheckFrom, CheckTo, CheckSure, Messages, Saved, SavedName, Screening, Rules, Quiet, LaterWhen, LaterList, LaterActions, Agenda, Snippet, Unattached, Space, Ask, Brief, Shortcuts, ShortcutKey, Tabs, Suggest, Follow, LinksCopy, LinksOpen, SignInApps, SignInApp, SignInAppName, SignInAppSure, GoToDate, SearchTips, FollowDraft, ExtraConfirm, ExtraLabels }
 
 /// One row of the command menu: its words, its keys as keycaps ("E", "⇧ U", "⌘ K") and what it does.
-@derive(Clone)
 pub struct PaletteItem {
     title: str = ""
     detail: str = ""
@@ -568,7 +558,6 @@ pub struct Removed {
 }
 
 /// A follow-up chosen on a send, waiting for its conversation to appear in the list.
-@derive(Clone)
 pub struct PendingFollow {
     key: Key = Key {}
     /// The submission's operation id, to find the conversation once it is delivered.
@@ -599,7 +588,6 @@ pub struct UndoItem {
 
 /// What a queued request is, and what its answer means. The command's JSON is written when the
 /// request is popped, so it always names the newest revision.
-@derive(Clone)
 pub enum ReqKind {
     Photo { ask: PhotoAsk }
     FolderRead { account: str, folder: str, scope: str }
@@ -732,7 +720,6 @@ pub enum ReqKind {
     Extra { ask: ExtraAsk }
 }
 
-@derive(Clone)
 pub struct Req {
     /// A confirmed, local-only release. Never serialized onto the service link.
     release: Option<post.DeliveryPick> = .None
@@ -770,7 +757,7 @@ pub struct Net {
 /// The virtual list: row heights and the scroll anchor (`index`), the cursor, the viewport.
 /// feed.blood owns the behaviour; rows are never realized outside `feed_at`'s window.
 pub struct Feed {
-    index: ui.slab.VList = ui.slab.VList.from(1, 0, [], [], 0.0, 0.0)
+    index: ui.VList = ui.VList.from(1, 0, [], [], 0.0, 0.0)
     /// Rows the index covers: equal to `Shell.rows.len()` whenever the feed is in step.
     count: u64 = 0
     /// J or K reveals the cursor. A stationary inbox has no highlighted row.
@@ -850,9 +837,11 @@ pub struct Clock {
     minute: u64 = 0
 }
 
-/// The whole app. Implements `ui.slab.App<Act>` (shell.blood).
+/// The whole app. Implements `ui.App<Act>` (shell.blood).
 pub struct Shell {
     returning: Returning = Returning {}
+    /// The views mouse Back left, for mouse Forward (trail.blood).
+    trail: Trail = Trail {}
     sys: SystemDesk = SystemDesk {}
     /// The snippet being written and the message's snippet offer (snippets.blood).
     snip: SnipDesk = SnipDesk {}
@@ -1041,8 +1030,7 @@ pub struct LinkCard {
 }
 
 /// Every interactive workflow. Keys (keys.blood), buttons and the command menu send these, and
-/// a headless driver sends the same ones with `ui.slab.dispatch(mut w, mut s, Act.X)`.
-@derive(Clone)
+/// a headless driver sends the same ones with `ui.dispatch(mut w, mut s, Act.X)`.
 pub enum Act {
     Photos { step: PhotoStep }
     ShowChanges { account: str }
@@ -1389,6 +1377,10 @@ pub enum Act {
     Welcome { act: WelcomeAct }
     System { act: SystemAct }
 
+    // The mouse's side buttons (trail.blood).
+    TrailBack
+    TrailForward
+
     // Reader navigation, composer focus/follow-up and draft deletion (reader_keys.blood).
     ReaderKey { act: RkAct }
 
@@ -1443,6 +1435,9 @@ pub fn Shell.open_slot(s: Shell, slot: u64) -> Option<u64> {
 /// are about to take the fields). A draft just begun is the person's from the first key, and
 /// so is one whose revision is only being read again.
 pub fn Draft.locked(d: Draft) -> bool { d.sending || d.opening }
+
+/// Whether any draft lifecycle operation is currently in flight.
+pub fn Draft.busy_any(d: Draft) -> bool { d.filing || d.busy || d.saving || d.sending || d.uploading }
 
 /// Whether a request is out and its answer still owed. When the transport loses its connection
 /// the host answers it itself with `deliver(mut s, "{\"err\":\"Closed\"}")`, so the queue moves on.

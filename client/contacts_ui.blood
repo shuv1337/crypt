@@ -4,13 +4,12 @@
 /// `sheet_style` so visuals match Crypt's flat Detent × Strata design system verbatim.
 namespace crypt
 
-@derive(Copy, Eq, Clone)
+@derive(Copy, Eq)
 pub enum ContactField { Name, Phone, Email, Org }
 
-@derive(Copy, Eq, Clone)
+@derive(Copy, Eq)
 pub enum ContactPanelWant { None, ImportVcf, ExportVcf, SyncMacos }
 
-@derive(Clone)
 pub enum ContactAct {
     OpenNew
     Close
@@ -276,7 +275,7 @@ pub fn contacts_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut 
     }
 }
 
-pub fn draw_contact_card(s: Shell, mut v: ui.slab.View<Act>) {
+pub fn draw_contact_card(s: Shell, mut v: ui.View<Act>) {
     if !s.contact_card.open || s.palette.open { return }
     let k = s.look()
     let m = metrics(s)
@@ -287,45 +286,45 @@ pub fn draw_contact_card(s: Shell, mut v: ui.slab.View<Act>) {
     let names: f32 = if inner < 300.0 { 76.0 } else { 92.0 }
 
     let layer = sheet_layer(mut v, "contact", k)
-    v.button_box("close", "", .Fill, .Fill, ui.slab.Font.body(), Act.Contact { act: .Close })
-    v.style(ui.slab.Style { fill_color: .Some(ui.Color.clear()), ink_color: .Some(ui.Color.clear()) })
+    v.button_box("close", "", .Fill, .Fill, v.style(ui.Style { font: ui.Font.body() }), Act.Contact { act: .Close })
+    paper.v_style(mut v, ui.Style { bg: .Some(ui.Color.clear()), color: .Some(ui.Color.clear()) })
     v.describe(0, "Close")
-    let place = v.col("place", .Fill, .Fill, 0.0)
-    v.pad(insets(side, top, side, 0.0))
-    let sheet = v.col("sheet", .Fill, .Hug, 0.0)
-    v.style(sheet_style(k))
+    let place = v.open_col("place", ui.Box { w: .Fill, h: .Fill, gap: 0.0 })
+    paper.v_pad(mut v, insets(side, top, side, 0.0))
+    let sheet = v.open_col("sheet", ui.Box { w: .Fill, h: .Hug, gap: 0.0 })
+    paper.v_style(mut v, sheet_style(k))
     v.describe_dialog()
     v.describe(0, "Save contact")
-    let all = v.col("all", .Fill, .Hug, 0.0)
-    v.pad(ui.slab.Insets.all(SETUP_PAD))
+    let all = v.open_col("all", ui.Box { w: .Fill, h: .Hug, gap: 0.0 })
+    paper.v_pad(mut v, ui.Insets.all(SETUP_PAD))
 
-    let title = v.aligned("title", .Fill, .Fixed(SETUP_TITLE_H), 8.0, .Center)
+    let title = v.open_row("title", ui.Box { w: .Fill, h: .Fixed(SETUP_TITLE_H), gap: 8.0, align: .Center })
     line(mut v, "name", "Save contact", .Fill, LH_CONTROL, font(17.0, ui.FACE_SEMIBOLD), k.text)
     v.end(move title)
     v.spacer("under_title", .Fill, .Fixed(SETUP_OVER_FIELDS))
 
-    let fields = v.col("fields", .Fill, .Hug, SETUP_ROW_GAP)
+    let fields = v.open_col("fields", ui.Box { w: .Fill, h: .Hug, gap: SETUP_ROW_GAP })
     let r_name = setup_row(k, "name", "Name", names, mut v)
     let w_name = setup_well(k, "well", .Fill, mut v)
-    v.field_in("q", "Full name", .Fill, .Fill, font(PT_CONTROL, ui.FACE_REGULAR), s.contact_card.name, on_contact_name)
+    v.text_field("q", "Full name", s.contact_card.name, ui.FieldSpec { w: .Fill, h: .Fill, font: .Some(font(PT_CONTROL, ui.FACE_REGULAR)) }, on_contact_name)
     setup_well_end(k, s.contact_card.name, mut v, move w_name)
     v.end(move r_name)
 
     let r_phone = setup_row(k, "phone", "Phone", names, mut v)
     let w_phone = setup_well(k, "well", .Fill, mut v)
-    v.field_in("q", "+1 (555) 000-0000", .Fill, .Fill, font(PT_CONTROL, ui.FACE_REGULAR), s.contact_card.phone, on_contact_phone)
+    v.text_field("q", "+1 (555) 000-0000", s.contact_card.phone, ui.FieldSpec { w: .Fill, h: .Fill, font: .Some(font(PT_CONTROL, ui.FACE_REGULAR)) }, on_contact_phone)
     setup_well_end(k, s.contact_card.phone, mut v, move w_phone)
     v.end(move r_phone)
 
     let r_email = setup_row(k, "email", "Email", names, mut v)
     let w_email = setup_well(k, "well", .Fill, mut v)
-    v.field_in("q", "name@example.com", .Fill, .Fill, font(PT_CONTROL, ui.FACE_REGULAR), s.contact_card.email, on_contact_email)
+    v.text_field("q", "name@example.com", s.contact_card.email, ui.FieldSpec { w: .Fill, h: .Fill, font: .Some(font(PT_CONTROL, ui.FACE_REGULAR)) }, on_contact_email)
     setup_well_end(k, s.contact_card.email, mut v, move w_email)
     v.end(move r_email)
 
     let r_org = setup_row(k, "org", "Company", names, mut v)
     let w_org = setup_well(k, "well", .Fill, mut v)
-    v.field_in("q", "Optional", .Fill, .Fill, font(PT_CONTROL, ui.FACE_REGULAR), s.contact_card.org, on_contact_org)
+    v.text_field("q", "Optional", s.contact_card.org, ui.FieldSpec { w: .Fill, h: .Fill, font: .Some(font(PT_CONTROL, ui.FACE_REGULAR)) }, on_contact_org)
     setup_well_end(k, s.contact_card.org, mut v, move w_org)
     v.end(move r_org)
     v.end(move fields)
@@ -348,7 +347,7 @@ pub fn draw_contact_card(s: Shell, mut v: ui.slab.View<Act>) {
     }
 
     v.spacer("over_keys", .Fill, .Fixed(18.0))
-    let keys = v.aligned("keys", .Fill, .Fixed(LNK_KEY_H), 8.0, .Center)
+    let keys = v.open_row("keys", ui.Box { w: .Fill, h: .Fixed(LNK_KEY_H), gap: 8.0, align: .Center })
     let label = if s.contact_card.busy { "Saving…" } else { "Save contact" }
     let _ = primary_button_caps(mut v, "save", label, LNK_KEY_H, 14.0, "↩", s, Act.Contact { act: .Submit })
     v.spacer("gap", .Fill, .Fixed(1.0))

@@ -26,61 +26,61 @@ pub fn appearance_prefs_height(s: Shell) -> f32 {
 
 /// One theme of the well: a key's face while it is the one in force, else quiet words on the
 /// well's floor (the density's cell, prefs.blood `prf_cell`, with a message of its own).
-fn apv_cell(s: Shell, k: Look, t: Theme, mut v: ui.slab.View<Act>) {
+fn apv_cell(s: Shell, k: Look, t: Theme, mut v: ui.View<Act>) {
     let chosen = s.prefs.theme == t
     let weight = if chosen { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }
-    v.button_box(t.id(), t.name(), .Fill, .Fill, font_mid(PT_META, weight), Act.Appearance { act: .Theme { which: t } })
+    v.button_box(t.id(), t.name(), .Fill, .Fill, v.style(ui.Style { font: font_mid(PT_META, weight) }), Act.Appearance { act: .Theme { which: t } })
     let id = v.last_id()
     if chosen {
         let face = key_style(k, false, false, R_CELL)
-        v.style(ui.slab.Style { pad: insets(4.0, 5.0, 4.0, 5.0), focus_for: id, ..face })
+        paper.v_style(mut v, ui.Style { pad: insets(4.0, 5.0, 4.0, 5.0), focus_for: id, ..face })
     } else {
-        v.style(ui.slab.Style {
-            fill_color: .Some(ui.Color.clear()), ink_color: .Some(if id == s.hover { k.text } else { k.muted })
+        paper.v_style(mut v, ui.Style {
+            bg: .Some(ui.Color.clear()), color: .Some(if id == s.hover { k.text } else { k.muted })
             pad: insets(4.0, 5.0, 4.0, 5.0), radius: R_CELL, focus_for: id
         })
     }
-    v.describe(if chosen { ui.slab.SELECTABLE | ui.slab.SELECTED } else { ui.slab.SELECTABLE }, "")
+    v.describe(if chosen { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
 }
 
-fn apv_mode_cell(s: Shell, k: Look, m: AppearanceMode, mut v: ui.slab.View<Act>) {
+fn apv_mode_cell(s: Shell, k: Look, m: AppearanceMode, mut v: ui.View<Act>) {
     let chosen = s.prefs.appearance == m
     let weight = if chosen { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }
-    v.button_box(m.id(), m.name(), .Fill, .Fill, font_mid(PT_META, weight), Act.Appearance { act: .Mode { which: m } })
+    v.button_box(m.id(), m.name(), .Fill, .Fill, v.style(ui.Style { font: font_mid(PT_META, weight) }), Act.Appearance { act: .Mode { which: m } })
     let id = v.last_id()
     if chosen {
         let face = key_style(k, false, false, R_CELL)
-        v.style(ui.slab.Style { pad: insets(4.0, 5.0, 4.0, 5.0), focus_for: id, ..face })
+        paper.v_style(mut v, ui.Style { pad: insets(4.0, 5.0, 4.0, 5.0), focus_for: id, ..face })
     } else {
-        v.style(ui.slab.Style {
-            fill_color: .Some(ui.Color.clear()), ink_color: .Some(if id == s.hover { k.text } else { k.muted })
+        paper.v_style(mut v, ui.Style {
+            bg: .Some(ui.Color.clear()), color: .Some(if id == s.hover { k.text } else { k.muted })
             pad: insets(4.0, 5.0, 4.0, 5.0), radius: R_CELL, focus_for: id
         })
     }
-    v.describe(if chosen { ui.slab.SELECTABLE | ui.slab.SELECTED } else { ui.slab.SELECTABLE }, "")
+    v.describe(if chosen { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
 }
 
 /// The appearance mode: System, Light, or Dark in a well of three cells (same height as a row).
-pub fn appearance_mode_row(s: Shell, k: Look, mut v: ui.slab.View<Act>) {
-    let row = v.aligned("appearance-mode", .Fill, .Fixed(PRF_ROW_H), 12.0, .Center)
+pub fn appearance_mode_row(s: Shell, k: Look, mut v: ui.View<Act>) {
+    let row = v.open_row("appearance-mode", ui.Box { w: .Fill, h: .Fixed(PRF_ROW_H), gap: 12.0, align: .Center })
     label(mut v, "name", "Mode", font(PT_CONTROL, ui.FACE_REGULAR), k.text)
     v.spacer("gap", .Fill, .Fixed(1.0))
-    let cells = v.row("cells", .Fixed(PRF_CELLS_W), .Fixed(APV_WELL_H), 0.0)
+    let cells = v.open_row("cells", ui.Box { w: .Fixed(PRF_CELLS_W), h: .Fixed(APV_WELL_H), gap: 0.0 })
     let floor = well_style(k, k.well_sheet, R_WELL)
-    v.style(ui.slab.Style { pad: ui.slab.Insets.all(3.0), ..floor })
+    paper.v_style(mut v, ui.Style { pad: ui.Insets.all(3.0), ..floor })
     for m in APPEARANCE_MODES { apv_mode_cell(s, k, m, mut v) }
     v.end(move cells)
     v.end(move row)
 }
 
 /// The theme: a well of one cell a theme, the one in force a key, as Density's is.
-fn apv_theme(s: Shell, k: Look, mut v: ui.slab.View<Act>) {
-    let row = v.aligned("theme", .Fill, .Fixed(PRF_ROW_H), 12.0, .Center)
+fn apv_theme(s: Shell, k: Look, mut v: ui.View<Act>) {
+    let row = v.open_row("theme", ui.Box { w: .Fill, h: .Fixed(PRF_ROW_H), gap: 12.0, align: .Center })
     label(mut v, "name", "Theme", font(PT_CONTROL, ui.FACE_REGULAR), k.text)
     v.spacer("gap", .Fill, .Fixed(1.0))
-    let cells = v.row("cells", .Fixed(PRF_CELLS_W), .Fixed(APV_WELL_H), 0.0)
+    let cells = v.open_row("cells", ui.Box { w: .Fixed(PRF_CELLS_W), h: .Fixed(APV_WELL_H), gap: 0.0 })
     let floor = well_style(k, k.well_sheet, R_WELL)
-    v.style(ui.slab.Style { pad: ui.slab.Insets.all(3.0), ..floor })
+    paper.v_style(mut v, ui.Style { pad: ui.Insets.all(3.0), ..floor })
     for t in THEMES { apv_cell(s, k, t, mut v) }
     v.end(move cells)
     v.end(move row)
@@ -98,25 +98,25 @@ fn apv_theme(s: Shell, k: Look, mut v: ui.slab.View<Act>) {
 /// sets it 3.5 pt outside the ring, 1.5 pt wide, from 14 to 15.5 pt from the centre. The next
 /// swatch's ring begins 27.33 - 12 = 15.33 pt from this centre and its colour at 19.33, so
 /// the keys' ring meets a ringed neighbour edge to edge and crosses nothing.
-fn apv_swatch(s: Shell, k: Look, a: Accent, chosen: bool, mut v: ui.slab.View<Act>) {
-    let cell = v.stack(a.id(), .Fill, .Fill)
-    v.button_box("pick", "", .Fill, .Fill, ui.slab.Font.body(), Act.Appearance { act: .Accent { which: a } })
+fn apv_swatch(s: Shell, k: Look, a: Accent, chosen: bool, mut v: ui.View<Act>) {
+    let cell = v.open_stack(a.id(), ui.Box { w: .Fill, h: .Fill })
+    v.button_box("pick", "", .Fill, .Fill, v.style(ui.Style { font: ui.Font.body() }), Act.Appearance { act: .Accent { which: a } })
     let id = v.last_id()
-    v.style(ui.slab.Style { fill_color: .Some(ui.Color.clear()), ink_color: .Some(ui.Color.clear()) })
-    v.describe(if chosen { ui.slab.SELECTABLE | ui.slab.SELECTED } else { ui.slab.SELECTABLE }, a.name())
+    paper.v_style(mut v, ui.Style { bg: .Some(ui.Color.clear()), color: .Some(ui.Color.clear()) })
+    v.describe(if chosen { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, a.name())
 
-    let art = v.aligned("art", .Fill, .Fill, 0.0, .Center)
+    let art = v.open_row("art", ui.Box { w: .Fill, h: .Fill, gap: 0.0, align: .Center })
     v.decorative()
     v.spacer("lead", .Fill, .Fixed(1.0))
-    let ring = v.aligned("ring", .Fixed(APV_RING), .Fixed(APV_RING), 0.0, .Center)
-    v.style(ui.slab.Style {
+    let ring = v.open_row("ring", ui.Box { w: .Fixed(APV_RING), h: .Fixed(APV_RING), gap: 0.0, align: .Center })
+    paper.v_style(mut v, ui.Style {
         corners: .Circle, focus_for: id
-        fill_color: .Some(if !chosen && id == s.hover { k.sheet_lift } else { ui.Color.clear() })
-        border_w: if chosen { 2.0 } else { 0.0 }, border_color: .Some(if chosen { k.text } else { ui.Color.clear() })
+        bg: .Some(if !chosen && id == s.hover { k.sheet_lift } else { ui.Color.clear() })
+        border_w: if chosen { 2.0 } else { 0.0 }, border: .Some(if chosen { k.text } else { ui.Color.clear() })
     })
     v.spacer("lead", .Fill, .Fixed(1.0))
-    let dot = v.aligned("dot", .Fixed(APV_DOT), .Fixed(APV_DOT), 0.0, .Center)
-    v.style(ui.slab.Style { corners: .Circle, fill_color: .Some(accent_color(s.prefs.theme, a, k.dark)) })
+    let dot = v.open_row("dot", ui.Box { w: .Fixed(APV_DOT), h: .Fixed(APV_DOT), gap: 0.0, align: .Center })
+    paper.v_style(mut v, ui.Style { corners: .Circle, bg: .Some(accent_color(s.prefs.theme, a, k.dark)) })
     if chosen {
         v.spacer("lead", .Fill, .Fixed(1.0))
         symbol(mut v, "check", "checkmark", 10.0, 9.0, k.tray)
@@ -134,9 +134,9 @@ fn apv_swatch(s: Shell, k: Look, a: Accent, chosen: bool, mut v: ui.slab.View<Ac
 /// it, so the three controls stand in one column. The name is the accent's in force; while the
 /// pointer or the keys are on a swatch it is that one's, so a colour can be read before it is
 /// chosen. Where the sheet is narrow the strip stands alone.
-fn apv_accent(s: Shell, k: Look, inner: f32, mut v: ui.slab.View<Act>) {
+fn apv_accent(s: Shell, k: Look, inner: f32, mut v: ui.View<Act>) {
     let now = s.prefs.accent
-    let row = v.aligned("accent", .Fill, .Fixed(PRF_ROW_H), 12.0, .Center)
+    let row = v.open_row("accent", ui.Box { w: .Fill, h: .Fixed(PRF_ROW_H), gap: 12.0, align: .Center })
     // A swatch's press is `cells` > the accent's id > `pick` under this row (`apv_swatch`).
     let strip = v.last_id().child("cells")
     label(mut v, "name", "Accent", font(PT_CONTROL, ui.FACE_REGULAR), k.text)
@@ -151,7 +151,7 @@ fn apv_accent(s: Shell, k: Look, inner: f32, mut v: ui.slab.View<Act>) {
         }
         label(mut v, "which", named.name(), font(PT_META, ui.FACE_REGULAR), k.muted)
     }
-    let cells = v.row("cells", .Fixed(PRF_CELLS_W), .Fixed(APV_WELL_H), 0.0)
+    let cells = v.open_row("cells", ui.Box { w: .Fixed(PRF_CELLS_W), h: .Fixed(APV_WELL_H), gap: 0.0 })
     for a in ACCENTS { apv_swatch(s, k, a, a == now, mut v) }
     v.end(move cells)
     v.end(move row)
@@ -159,16 +159,16 @@ fn apv_accent(s: Shell, k: Look, inner: f32, mut v: ui.slab.View<Act>) {
 
 /// The theme's row then the accent's, after "Dark appearance" and before Density (prefs.blood
 /// `prf_content`).
-pub fn appearance_prefs(s: Shell, k: Look, inner: f32, mut v: ui.slab.View<Act>) {
+pub fn appearance_prefs(s: Shell, k: Look, inner: f32, mut v: ui.View<Act>) {
     apv_theme(s, k, mut v)
     apv_accent(s, k, inner, mut v)
 }
 
 /// "Reset appearance", after Density: the quiet link at the row's end, where this sheet puts
 /// its links. It is there only while something differs from how the appearance comes.
-pub fn appearance_reset_row(s: Shell, k: Look, mut v: ui.slab.View<Act>) {
+pub fn appearance_reset_row(s: Shell, k: Look, mut v: ui.View<Act>) {
     if appearance_default(s.prefs) { return }
-    let row = v.aligned("reset-appearance", .Fill, .Fixed(APV_RESET_H), 0.0, .Center)
+    let row = v.open_row("reset-appearance", ui.Box { w: .Fill, h: .Fixed(APV_RESET_H), gap: 0.0, align: .Center })
     v.spacer("lead", .Fill, .Fixed(1.0))
     setup_link(s, k, "go", "Reset appearance", "", Act.Appearance { act: .Reset }, mut v)
     v.end(move row)

@@ -43,7 +43,6 @@ pub struct Coach {
 
 /// `Act.Coach`: the command menu's row turns the tips on; the same row, or the bar's own key,
 /// turns them off.
-@derive(Clone)
 pub enum CoachAct { Start, Stop }
 
 /// What a lesson asks for: an `Act` that did what its key does, whichever key or control sent it.

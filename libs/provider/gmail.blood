@@ -36,7 +36,7 @@ pub fn gmail_entry_id(id: str) -> bool {
     if id.len() == 0 || id.len() > 512 { return false }
     for i in 0..id.len() {
         match id.byte(i) {
-            'a'..='z' | 'A'..='Z' | '0'..='9' | '-' | '_' => (),
+            _rp if (_rp >= 'a' && _rp <= 'z') || (_rp >= 'A' && _rp <= 'Z') || (_rp >= '0' && _rp <= '9') || _rp == '-' || _rp == '_' => (),
             _ => return false,
         }
     }
@@ -85,9 +85,9 @@ fn gmailc_edit_body(ids: Vec<str>, add: Vec<str>, remove: Vec<str>) -> str fails
     gmailc_ids(add)?
     gmailc_ids(remove)?
     let obj: std.json.ObjectBuilder = std.json.object()
-    if ids.len() > 0 { obj.add("ids", json_string_list(ids)) }
-    obj.add("addLabelIds", json_string_list(add))
-    obj.add("removeLabelIds", json_string_list(remove))
+    if ids.len() > 0 { obj.push("ids", json_string_list(ids)) }
+    obj.push("addLabelIds", json_string_list(add))
+    obj.push("removeLabelIds", json_string_list(remove))
     std.json.encode(obj.finish())
 }
 
@@ -179,8 +179,8 @@ pub fn gmail_request(api: str, call: GmailCall) -> http.FetchRequest fails { Pro
             url.push("messages/send")
             url_query(mut url, "fields", "id,threadId")
             let obj: std.json.ObjectBuilder = std.json.object()
-            obj.add("raw", std.json.Value.Str { value: b64url_encode(message) })
-            if thread != "" { obj.add("threadId", std.json.Value.Str { value: thread.clone() }) }
+            obj.push("raw", std.json.Value.Str { value: b64url_encode(message) })
+            if thread != "" { obj.push("threadId", std.json.Value.Str { value: thread.clone() }) }
             body = std.json.encode(obj.finish())
             65536
         },
@@ -278,7 +278,7 @@ fn gmailc_issue(reply: http.FetchReply, err: std.json.Value) -> ProviderFailure 
             400 | 422 => .InvalidRequest,
             401 | 403 => .Permission,
             404 => .NotFound,
-            500..=599 => .Unavailable,
+            _rp if (_rp >= 500 && _rp <= 599) => .Unavailable,
             _ => .Refused,
         }
     }
@@ -582,10 +582,9 @@ fn gmailc_history(call: GmailCall, reply: http.FetchReply) -> GmailHistory fails
         }
         if entry.added {
             changes.push(Change.Present { key: entry.key.clone(), thread: entry.thread.clone() })
-        }
-        if entry.labels is .Some(labels) {
+        } else if entry.labels is .Some(labels) {
             changes.push(gmailc_placements(entry.key, labels))
-        } else if !entry.added {
+        } else {
             changes.push(Change.Touched(entry.key.clone()))
         }
     }

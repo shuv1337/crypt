@@ -129,7 +129,7 @@ pub fn mcp_extra_defs(mut out: post.Out) {
     mcpc_close(mut out, [], "Mail", "organize", false, false)
 
     mcpc_open(mut out, "attach_file", "Attach local file",
-        "Copy an absolute local regular file (at most 25 MiB) onto a draft. Refuses symlinks outside user/temp directories, hidden/system folders, and the Crypt profile directory.")
+        "Copy an absolute local regular file (at most 24 MiB) onto a draft. Refuses symlinks outside user/temp directories, hidden/system folders, and the Crypt profile directory.")
     mcpc_pstr(mut out, "draft", "", "Draft id.")
     mcpc_pstr(mut out, "path", "", "Absolute path to a regular file inside a user or temporary directory.")
     mcpc_pstr(mut out, "name", "", "Optional attachment filename override (defaults to file basename).")
@@ -156,7 +156,7 @@ pub fn mcp_extra_defs(mut out: post.Out) {
     mcpc_pstr(mut out, "body", "", "Optional note placed above the forwarded message (max 200,000 bytes).")
     mcpc_pstr(mut out, "from", "", "Optional verified From address.")
     mcpc_pbool(mut out, "request_read_receipt", true, "Ask recipients for a read receipt.")
-    mcpc_close(mut out, ["conversation", "to"], "Mail", "send", false, true)
+    mcpc_close(mut out, ["conversation", "to"], "Mail", "send", true, true)
 
     // --- Manage tool (1) ---
     mcpc_open(mut out, "save_attachments", "Save attachments to disk",
@@ -174,7 +174,7 @@ pub fn mcp_extra_defs(mut out: post.Out) {
 /// Dispatches the 16 parity tools after `mcp_catalog_call` has checked tier and read-only policy.
 pub fn mcp_extra_call(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
     cfg: McpConfig, policy: AgentPolicy, name: str, args: std.json.Value) -> McpCall
-    needs { NativeKeychain, std.sys.Fs, std.sys.Time, std.sys.Env, std.sys.Random } {
+    needs { NativeKeychain, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random } {
     match name {
         "read_message" => mcpx_read_message(tx, rx, policy, args)
         "list_identities" => mcpx_list_identities(tx, rx, policy, args)
@@ -187,7 +187,7 @@ pub fn mcp_extra_call(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
         "watch_thread" => mcpx_watch_thread(tx, rx, cfg, policy, args)
         "write_draft" => mcpx_write_draft(tx, rx, cfg, policy, args)
         "discard_draft" => mcpx_discard_draft(tx, rx, cfg, policy, args)
-        "cancel_scheduled_send" => mcpx_cancel_scheduled_send(tx, rx, cfg, policy, args)
+        "cancel_scheduled_send" => wr_cancel_send(tx, rx, policy, args)
         "attach_file" => mcpx_attach_file(tx, rx, cfg, policy, args)
         "attach_bytes" => mcpx_attach_bytes(tx, rx, cfg, policy, args)
         "forward" => mcpx_forward(tx, rx, cfg, policy, args)
@@ -197,32 +197,6 @@ pub fn mcp_extra_call(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
 }
 
 // --- Shared helpers ---
-
-priv fn mcpx_cut_chars(text: str, max_chars: u64) -> (str, bool) {
-    let count: u64 = 0
-    for i in 0..text.len() {
-        let b = text.byte(i)
-        if b < 128 || b >= 192 {
-            if count == max_chars { return (text[0..i].clone(), true) }
-            count += 1
-        }
-    }
-    (text.clone(), false)
-}
-
-priv fn mcpx_write_person(mut out: post.Out, person: std.json.Value) {
-    out.obj()
-    out.field_text("name", wire_string(field(person, "name")))
-    if field(person, "address") is .Str { value } { out.field_text("address", value) }
-    else { out.field_null("address") }
-    out.end_obj()
-}
-
-priv fn mcpx_write_people(mut out: post.Out, list: std.json.Value) {
-    out.list()
-    for i in 0..length(list) { mcpx_write_person(mut out, wire_at(list, i)) }
-    out.end_list()
-}
 
 /// Passively locates one message in `key` by walking `ReaderTail` and `ReaderEarlier` backwards.
 /// Never calls `Open`, so read state is untouched.
@@ -449,8 +423,11 @@ priv fn mcpx_read_local_file_checked(resolved: str, limit: u64) -> Result<std.by
     .Ok(move buf)
 }
 
+/// Canonical export directory proven inside an allowed root (newly created directories use mode 0700).
+priv struct SafeExportDir { path: str }
+
 /// Validates or creates a destination directory for `save_attachments`.
-priv fn mcpx_validate_or_create_dir(raw: str, profile_dir: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+priv fn mcpx_validate_or_create_dir(raw: str, profile_dir: str) -> Result<SafeExportDir, str> needs { std.sys.Env, std.sys.Fs } {
     if raw.len() == 0 || !mcpx_is_abs(raw) || mcpx_has_parent_ref(raw) {
         return .Err("Use an absolute directory path without .. components.")
     }
@@ -461,9 +438,14 @@ priv fn mcpx_validate_or_create_dir(raw: str, profile_dir: str) -> Result<str, s
     let base = ""
     let found = false
     for _ in 0..256u64 {
-        let resolved = try { std.sys.Fs.resolve(probe)? } catch {
-            std.sys.IoError { .. } => ""
+        let present = try { let _ = std.sys.Fs.stat(probe)?; true } catch {
+            std.sys.IoError { kind, .. } => if kind is .NotFound { false } else { return .Err("Cannot inspect the destination directory.") }
         }
+        let resolved = if present {
+            try { std.sys.Fs.resolve(probe)? } catch {
+                std.sys.IoError { .. } => return .Err("Cannot inspect the destination directory.")
+            }
+        } else { "" }
         if resolved.len() > 0 {
             base = mcpx_trim_sep(resolved)
             found = true
@@ -488,36 +470,60 @@ priv fn mcpx_validate_or_create_dir(raw: str, profile_dir: str) -> Result<str, s
     if !(bst.kind is .Dir) {
         return .Err("The destination must be a directory, not a file or symlink.")
     }
-    let cur = base.clone()
     let sep = esc_sep()
+    let candidate = base.clone()
+    let ci = suffix.len()
+    while ci > 0 {
+        ci -= 1
+        candidate = "${candidate}${sep}${suffix[ci]}"
+    }
+    let _ = match mcpx_check_containment(candidate, profile_dir) { .Ok(()) => (), .Err(e) => return .Err(e) }
+    let cur = base.clone()
+    let created: Vec<str> = []
     let i = suffix.len()
     while i > 0 {
         i -= 1
         let next = "${cur}${sep}${suffix[i]}"
         // Each new component is created with create_dir_mode, which refuses an existing or symlinked entry.
-        let made = try {
+        try {
             std.sys.Fs.create_dir_mode(next, 448u32)?
-            true
         } catch {
-            std.sys.IoError { .. } => return .Err("Cannot create the chosen directory.")
+            std.sys.IoError { .. } => { mcpx_remove_created(created); return .Err("Cannot create the chosen directory.") }
         }
-        if !made { return .Err("Cannot create the chosen directory.") }
+        created.push(next.clone())
         cur = next
     }
     let resolved = try { std.sys.Fs.resolve(cur)? } catch {
-        std.sys.IoError { .. } => return .Err("Cannot resolve the destination directory.")
+        std.sys.IoError { .. } => { mcpx_remove_created(created); return .Err("Cannot resolve the destination directory.") }
     }
     let final_clean = mcpx_trim_sep(resolved)
-    let _ = match mcpx_check_containment(final_clean, profile_dir) { .Ok(()) => (), .Err(e) => return .Err(e) }
+    let _ = match mcpx_check_containment(final_clean, profile_dir) { .Ok(()) => (), .Err(e) => { mcpx_remove_created(created); return .Err(e) } }
     let st = try { std.sys.Fs.stat(final_clean)? } catch {
-        std.sys.IoError { .. } => return .Err("Cannot inspect the created directory.")
+        std.sys.IoError { .. } => { mcpx_remove_created(created); return .Err("Cannot inspect the created directory.") }
     }
-    if !(st.kind is .Dir) { return .Err("The destination must be a directory.") }
-    .Ok(final_clean)
+    if !(st.kind is .Dir) { mcpx_remove_created(created); return .Err("The destination must be a directory.") }
+    .Ok(SafeExportDir { path: final_clean })
+}
+
+priv fn mcpx_remove_created(created: Vec<str>) needs { std.sys.Fs } {
+    let i = created.len()
+    while i > 0 {
+        i -= 1
+        let p = created[i]
+        let ok = try {
+            let st = std.sys.Fs.stat(p)?
+            let res = mcpx_trim_sep(std.sys.Fs.resolve(p)?)
+            let entries = std.sys.Fs.list(p)?
+            (st.kind is .Dir) && res == p && entries.len() == 0
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if ok { let _ = try std.sys.Fs.remove_tree(p) }
+    }
 }
 
 /// Allocates a private (0700) temporary directory inside the OS temp root for `save_attachments`.
-priv fn mcpx_make_export_dir(profile_dir: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Random } {
+priv fn mcpx_make_export_dir(profile_dir: str) -> Result<SafeExportDir, str> needs { std.sys.Env, std.sys.Fs, std.sys.Random } {
     let base_raw = esc_base_temp()
     if base_raw.len() == 0 { return .Err("Could not determine temporary folder.") }
     let base = try { mcpx_trim_sep(std.sys.Fs.resolve(base_raw)?) } catch {
@@ -542,7 +548,7 @@ priv fn mcpx_make_export_dir(profile_dir: str) -> Result<str, str> needs { std.s
             std.sys.IoError { kind: .Exists, .. } => false
             std.sys.IoError { .. } => return .Err("Could not create the private export folder.")
         }
-        if ok { return .Ok(candidate) }
+        if ok { return .Ok(SafeExportDir { path: candidate }) }
     }
     .Err("Could not allocate a unique export folder.")
 }
@@ -728,46 +734,6 @@ priv fn mcpx_extract_plain_links(text: str, mut out: Vec<str>) -> bool {
     truncated
 }
 
-priv fn mcpx_save_draft_cmd(id: str, rev: i64, from_addr: str, to: Vec<str>, cc: Vec<str>, bcc: Vec<str>,
-    subject: str, body: str, receipt: bool) -> str {
-    let from_part = if from_addr.len() > 0 { ",\"from\":${std.json.encode(from_addr)}" } else { "" }
-    "{\"SaveDraft\":{\"id\":${std.json.encode(id)},\"revision\":${rev}${from_part},\"fields\":{\"to\":${std.json.encode(to)},\"cc\":${std.json.encode(cc)},\"bcc\":${std.json.encode(bcc)},\"request_read_receipt\":${receipt},\"subject\":${std.json.encode(subject)},\"body\":${std.json.encode(body)}}}}"
-}
-
-priv fn mcpx_queue_send(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
-    policy: AgentPolicy, draft_id: str, rev: i64) -> McpCall needs { std.sys.Time } {
-    if !policy.allow_send {
-        return .Refused { sentence: "Sending mail is not allowed for client \"${policy.id}\". Enable send permission in Crypt > Settings > Agents or run: inboxctl agents allow ${policy.id} send" }
-    }
-    let hold = agent_hold_ms(policy)
-    let now = wall_ms()
-    let cmd = if hold > AGENT_HOLD_DEFAULT_MS {
-        let send_at = now.to_i64() + hold.to_i64()
-        "{\"SendLater\":{\"id\":${std.json.encode(draft_id)},\"revision\":${rev},\"at_ms\":${send_at}}}"
-    } else {
-        "{\"SendDraft\":{\"id\":${std.json.encode(draft_id)},\"revision\":${rev}}}"
-    }
-    let ok = match mcpc_ask(tx, rx, cmd) { .Ok(v) => v, .Err(e) => return e }
-    let sub = field(ok, "Submission")
-    if !(sub is .Object { .. }) { return .Done { json: mcpc_scrub_json(ok) } }
-    let op = wire_signed(sub, "id")
-    let state = wire_string(field(sub, "state"))
-    let due_ms = wire_signed(sub, "due_ms")
-    let acc = wire_string(field(sub, "account"))
-    let out = post.Out.new()
-    out.obj()
-    out.field_int("undo_id", op)
-    out.field_int("operation", op)
-    out.field_text("state", state)
-    out.field_text("sends_at", mcpc_iso(due_ms))
-    out.field_int("send_at", due_ms)
-    out.field_uint("hold_ms", hold)
-    out.field_text("draft", draft_id)
-    out.field_text("account", acc)
-    out.end_obj()
-    .Done { json: out.finish() }
-}
-
 priv fn mcpx_server_word(server: std.json.Value) -> str {
     if server is .Str { value } { return std.text.ascii_lower_str(value.clone()) }
     if server is .Object { keys, .. } && keys.len() > 0 {
@@ -894,20 +860,20 @@ priv fn mcpx_read_message(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEven
     out.field_raw("list_unsubscribe", std.json.encode(field(headers, "list_unsubscribe")))
     out.field_raw("delivered_to", std.json.encode(field(headers, "delivered_to")))
     out.key("from")
-    mcpx_write_person(mut out, field(header, "from"))
+    mcpt_write_person(mut out, field(header, "from"))
     out.key("to")
-    mcpx_write_people(mut out, field(header, "to"))
+    mcpt_write_people(mut out, field(header, "to"))
     out.field_text("date", mcpc_iso(wire_signed(header, "date")))
     if wire_flag(headers, "read_receipt_requested") { out.field_bool("read_receipt_requested", true) }
     let cc = field(header, "cc")
     if length(cc) > 0 {
         out.key("cc")
-        mcpx_write_people(mut out, cc)
+        mcpt_write_people(mut out, cc)
     }
     if wire_flag(header, "unread") { out.field_bool("unread", true) }
     if wire_string(field(item, "text")) == "NoText" { out.field_bool("no_text", true) }
     if field(header, "text") is .Str { value } {
-        let (trimmed, was_cut) = mcpx_cut_chars(value, max_chars)
+        let (trimmed, was_cut) = mcpt_cut_chars(value, max_chars)
         out.field_text("text", trimmed)
         if was_cut || wire_flag(header, "clipped") || !(field(item, "text_cut") is .Null) {
             out.field_bool("cut", true)
@@ -933,7 +899,7 @@ priv fn mcpx_read_message(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEven
     }
     out.end_list()
     if html_opt is .Some(raw_html) {
-        let (h_trimmed, h_cut) = mcpx_cut_chars(raw_html, max_chars)
+        let (h_trimmed, h_cut) = mcpt_cut_chars(raw_html, max_chars)
         out.field_text("html", h_trimmed)
         out.field_bool("html_cut", h_cut)
     }
@@ -1122,7 +1088,7 @@ priv fn mcpx_browse_files(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEven
     let scope = if scope_in.len() > 0 { scope_in }
         else if account.len() > 0 { "${account}:all" }
         else { "@everywhere" }
-    if !scope.starts_with("@") && !agent_scope_allows(policy, scope) {
+    if !agent_scope_allows_mailbox(policy, scope) {
         return .Refused { sentence: "Scope is outside client scope." }
     }
     let after = if cursor.len() > 0 { std.json.encode(cursor) } else { "null" }
@@ -1139,7 +1105,7 @@ priv fn mcpx_browse_files(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEven
     for i in 0..length(rows) {
         let row = wire_at(rows, i)
         let k = wire_key(field(row, "key"))
-        if k.account.len() > 0 && !agent_scope_allows(policy, k.account) { continue }
+        if !agent_scope_allows(policy, k.account) { continue }
         if account.len() > 0 && scope_in.len() > 0 && k.account != account { continue }
         let msg_id = wire_string(field(row, "message"))
         let link = if k.account.len() > 0 && k.id.len() > 0 { mail_link(k, msg_id) } else { Option<str>.None }
@@ -1149,7 +1115,7 @@ priv fn mcpx_browse_files(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEven
     out.end_list()
     let next_val = field(page, "next")
     if next_val is .Str { value } { out.field_text("next", value) } else { out.field_null("next") }
-    if policy.scope_all && !(account.len() > 0 && scope_in.len() > 0) {
+    if policy.scope.is_all() && !(account.len() > 0 && scope_in.len() > 0) {
         out.field_int("total", wire_signed(page, "total"))
         out.field_bool("capped", wire_flag(page, "capped"))
     } else {
@@ -1243,7 +1209,6 @@ priv fn mcpx_read_attachment(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailE
 
 priv fn mcpx_watch_thread(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
     cfg: McpConfig, policy: AgentPolicy, args: std.json.Value) -> McpCall {
-    if cfg.read_only { return .Refused { sentence: "This MCP session was started with --read-only." } }
     if !mcpc_only(args, ["account", "conversation", "on"]) {
         return .Invalid { sentence: "Unknown argument for watch_thread." }
     }
@@ -1271,7 +1236,6 @@ priv fn mcpx_watch_thread(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEven
 
 priv fn mcpx_write_draft(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
     cfg: McpConfig, policy: AgentPolicy, args: std.json.Value) -> McpCall {
-    if cfg.read_only { return .Refused { sentence: "This MCP session was started with --read-only." } }
     if !mcpc_only(args, ["to", "cc", "bcc", "subject", "request_read_receipt", "body",
         "reply_to", "mode", "account", "from", "draft", "draft_id", "id", "revision"]) {
         return .Invalid { sentence: "Unknown argument for write_draft." }
@@ -1313,6 +1277,32 @@ priv fn mcpx_write_draft(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent
 
     if existing.len() > 0 && (reply_to.len() > 0 || mode_in.len() > 0) {
         return .Invalid { sentence: "reply_to and mode are only for a new draft, not when updating." }
+    }
+    let has_to = mcpc_has(args, "to")
+    let to_in: Vec<str> = []
+    if has_to {
+        let .Some(v) = mcpc_strs(args, "to", 100) else { return .Invalid { sentence: "to must be an array of strings." } }
+        to_in = move v
+    }
+    let has_cc = mcpc_has(args, "cc")
+    let cc_in: Vec<str> = []
+    if has_cc {
+        let .Some(v) = mcpc_strs(args, "cc", 100) else { return .Invalid { sentence: "cc must be an array of strings." } }
+        cc_in = move v
+    }
+    let has_bcc = mcpc_has(args, "bcc")
+    let bcc_in: Vec<str> = []
+    if has_bcc {
+        let .Some(v) = mcpc_strs(args, "bcc", 100) else { return .Invalid { sentence: "bcc must be an array of strings." } }
+        bcc_in = move v
+    }
+    let has_receipt = mcpc_has(args, "request_read_receipt")
+    let receipt_in = false
+    if has_receipt {
+        let .Some(b) = mcpc_bool(args, "request_read_receipt", false) else {
+            return .Invalid { sentence: "request_read_receipt must be a boolean." }
+        }
+        receipt_in = b
     }
     if existing.len() == 0 && has_rev {
         return .Invalid { sentence: "revision is only used with an existing draft." }
@@ -1369,28 +1359,14 @@ priv fn mcpx_write_draft(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent
     }
 
     let fields = field(base_draft, "fields")
-    let to = if mcpc_has(args, "to") {
-        let .Some(v) = mcpc_strs(args, "to", 100) else { return .Invalid { sentence: "to must be an array of strings." } }
-        v
-    } else { wire_texts(field(fields, "to")) }
-    let cc = if mcpc_has(args, "cc") {
-        let .Some(v) = mcpc_strs(args, "cc", 100) else { return .Invalid { sentence: "cc must be an array of strings." } }
-        v
-    } else { wire_texts(field(fields, "cc")) }
-    let bcc = if mcpc_has(args, "bcc") {
-        let .Some(v) = mcpc_strs(args, "bcc", 100) else { return .Invalid { sentence: "bcc must be an array of strings." } }
-        v
-    } else { wire_texts(field(fields, "bcc")) }
+    let to = if has_to { move to_in } else { wire_texts(field(fields, "to")) }
+    let cc = if has_cc { move cc_in } else { wire_texts(field(fields, "cc")) }
+    let bcc = if has_bcc { move bcc_in } else { wire_texts(field(fields, "bcc")) }
     let subject = if mcpc_has(args, "subject") { subject_in } else { wire_string(field(fields, "subject")) }
     let body = if mcpc_has(args, "body") { body_in } else { wire_string(field(fields, "body")) }
-    let receipt = if mcpc_has(args, "request_read_receipt") {
-        let .Some(b) = mcpc_bool(args, "request_read_receipt", false) else {
-            return .Invalid { sentence: "request_read_receipt must be a boolean." }
-        }
-        b
-    } else { wire_flag(fields, "request_read_receipt") }
+    let receipt = if has_receipt { receipt_in } else { wire_flag(fields, "request_read_receipt") }
 
-    let save_ok = match mcpc_ask(tx, rx, mcpx_save_draft_cmd(draft_id, rev, from_addr, to, cc, bcc, subject, body, receipt)) {
+    let save_ok = match mcpc_ask(tx, rx, wr_save_draft_cmd(draft_id, rev, from_addr, to, cc, bcc, subject, body, receipt)) {
         .Ok(v) => v
         .Err(e) => return e
     }
@@ -1418,7 +1394,6 @@ priv fn mcpx_write_draft(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent
 
 priv fn mcpx_discard_draft(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
     cfg: McpConfig, policy: AgentPolicy, args: std.json.Value) -> McpCall {
-    if cfg.read_only { return .Refused { sentence: "This MCP session was started with --read-only." } }
     if !mcpc_only(args, ["draft", "revision", "confirm"]) {
         return .Invalid { sentence: "Unknown argument for discard_draft." }
     }
@@ -1455,41 +1430,9 @@ priv fn mcpx_discard_draft(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEve
     .Done { json: "{\"discarded\":true,\"draft\":${std.json.encode(draft)},\"revision\":${rev}}" }
 }
 
-priv fn mcpx_cancel_scheduled_send(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
-    cfg: McpConfig, policy: AgentPolicy, args: std.json.Value) -> McpCall {
-    if cfg.read_only { return .Refused { sentence: "This MCP session was started with --read-only." } }
-    if !mcpc_only(args, ["operation", "op"]) {
-        return .Invalid { sentence: "Unknown argument for cancel_scheduled_send." }
-    }
-    let op: i64 = 0
-    if mcpc_has(args, "operation") {
-        let .Some(n) = mcpc_i64(args, "operation", 1) else {
-            return .Invalid { sentence: "operation must be a positive integer." }
-        }
-        op = n
-    } else if mcpc_has(args, "op") {
-        let .Some(n) = mcpc_i64(args, "op", 1) else {
-            return .Invalid { sentence: "op must be a positive integer." }
-        }
-        op = n
-    } else {
-        return .Invalid { sentence: "operation is required." }
-    }
-    let cur_ok = match mcpc_ask(tx, rx, "{\"Outgoing\":${op}}") { .Ok(v) => v, .Err(e) => return e }
-    let sub = field(cur_ok, "Submission")
-    if !(sub is .Object { .. }) { return .Refused { sentence: "No outgoing operation with that id." } }
-    if !agent_scope_allows(policy, wire_string(field(sub, "account"))) {
-        return .Refused { sentence: "Outgoing operation is outside client scope." }
-    }
-    // `UndoSend` withdraws both held and scheduled sends and restores the draft to open state.
-    let ok = match mcpc_ask(tx, rx, "{\"UndoSend\":${op}}") { .Ok(v) => v, .Err(e) => return e }
-    .Done { json: "{\"canceled\":true,\"operation\":${op},\"draft\":${mcpc_scrub_json(field(ok, "Draft"))}}" }
-}
-
 priv fn mcpx_attach_file(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
     cfg: McpConfig, policy: AgentPolicy, args: std.json.Value) -> McpCall
     needs { std.sys.Env, std.sys.Fs } {
-    if cfg.read_only { return .Refused { sentence: "This MCP session was started with --read-only." } }
     if !mcpc_only(args, ["draft", "path", "name", "mime", "revision"]) {
         return .Invalid { sentence: "Unknown argument for attach_file." }
     }
@@ -1540,7 +1483,6 @@ priv fn mcpx_attach_file(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent
 
 priv fn mcpx_attach_bytes(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
     cfg: McpConfig, policy: AgentPolicy, args: std.json.Value) -> McpCall {
-    if cfg.read_only { return .Refused { sentence: "This MCP session was started with --read-only." } }
     if !mcpc_only(args, ["draft", "bytes", "name", "mime", "revision", "id"]) {
         return .Invalid { sentence: "Unknown argument for attach_bytes." }
     }
@@ -1588,11 +1530,7 @@ priv fn mcpx_attach_bytes(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEven
 }
 
 priv fn mcpx_forward(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
-    cfg: McpConfig, policy: AgentPolicy, args: std.json.Value) -> McpCall needs { std.sys.Time } {
-    if cfg.read_only { return .Refused { sentence: "This MCP session was started with --read-only." } }
-    if !policy.allow_send {
-        return .Refused { sentence: "Sending mail is not allowed for client \"${policy.id}\". Enable send permission in Crypt > Settings > Agents or run: inboxctl agents allow ${policy.id} send" }
-    }
+    cfg: McpConfig, policy: AgentPolicy, args: std.json.Value) -> McpCall needs { std.sys.Clock } {
     if !mcpc_only(args, ["conversation", "to", "cc", "body", "from", "request_read_receipt"]) {
         return .Invalid { sentence: "Unknown argument for forward." }
     }
@@ -1645,12 +1583,12 @@ priv fn mcpx_forward(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
     let fields = field(d, "fields")
     let subj = wire_string(field(fields, "subject"))
     let bcc = wire_texts(field(fields, "bcc"))
-    let s_ok = match mcpc_ask(tx, rx, mcpx_save_draft_cmd(id, rev, from_addr, to, cc, bcc, subj, body, receipt)) {
+    let s_ok = match mcpc_ask(tx, rx, wr_save_draft_cmd(id, rev, from_addr, to, cc, bcc, subj, body, receipt)) {
         .Ok(v) => v
         .Err(e) => return e
     }
     let next_rev = wire_signed(field(s_ok, "Draft"), "revision")
-    mcpx_queue_send(tx, rx, policy, id, next_rev)
+    wr_queue_send(tx, rx, policy, id, next_rev)
 }
 
 priv enum McpxSaveOne {
@@ -1688,10 +1626,6 @@ priv fn mcpx_save_one(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
 priv fn mcpx_save_attachments(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
     cfg: McpConfig, policy: AgentPolicy, args: std.json.Value) -> McpCall
     needs { NativeKeychain, std.sys.Env, std.sys.Fs, std.sys.Random } {
-    if cfg.read_only { return .Refused { sentence: "This MCP session was started with --read-only." } }
-    if !policy.allow_manage {
-        return .Refused { sentence: "Saving attachments to disk requires manage permission for client \"${policy.id}\". Enable manage permission in Crypt > Settings > Agents or run: inboxctl agents allow ${policy.id} manage" }
-    }
     if !mcpc_only(args, ["account", "conversation", "message", "directory", "part", "include_inline", "overwrite"]) {
         return .Invalid { sentence: "Unknown argument for save_attachments." }
     }
@@ -1760,7 +1694,7 @@ priv fn mcpx_save_attachments(tx: std.sync.Sink<Work>, rx: std.sync.Channel<Mail
     for i in 0..pick_ids.len() {
         let fid = pick_ids[i].clone()
         let safe = mcpx_safe_name(pick_names[i].clone())
-        let to = "${dir}${sep}${i + 1}-${safe}"
+        let to = "${dir.path}${sep}${i + 1}-${safe}"
         match mcpx_save_one(tx, rx, key_json, msg_id, fid, to, overwrite) {
             .Stopped => return .Stopped
             .Saved { path: sp, bytes: sb } => {
@@ -1783,11 +1717,11 @@ priv fn mcpx_save_attachments(tx: std.sync.Sink<Work>, rx: std.sync.Channel<Mail
     saved_out.end_list()
     failed_out.end_list()
     if used_temp && saved_count == 0 {
-        let _ = try std.sys.Fs.remove_tree(dir)
+        let _ = try std.sys.Fs.remove_tree(dir.path)
     }
     let out = post.Out.new()
     out.obj()
-    if !used_temp || saved_count > 0 { out.field_text("directory", dir) }
+    if !used_temp || saved_count > 0 { out.field_text("directory", dir.path) }
     out.field_raw("saved", saved_out.finish())
     out.field_raw("failed", failed_out.finish())
     out.end_obj()

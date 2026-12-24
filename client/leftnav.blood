@@ -41,8 +41,7 @@ const NAV_LEAD: f32 = 14.0
 
 /// Sidebar actions (`Act.Nav`). The key, the command menu's row, Settings' switch
 /// and the sidebar's own controls send these, and a headless driver sends the same ones:
-/// `ui.slab.dispatch(mut w, mut s, Act.Nav { act: NavAct.Toggle })`.
-@derive(Clone)
+/// `ui.dispatch(mut w, mut s, Act.Nav { act: NavAct.Toggle })`.
 pub enum NavAct {
     /// Shown if it was hidden, hidden if it was shown.
     Toggle
@@ -69,7 +68,6 @@ pub struct LeftNav {
 
 /// One row that goes to a place (leftnav_model.blood), or one of the sidebar's own that is
 /// drawn the same way (Files, the agenda, "New space…", Settings).
-@derive(Clone)
 pub struct NavRow {
     /// The place's index in `s.dir.places`, which `Act.PlacePick` takes, and its id.
     place: u64 = 0
@@ -155,7 +153,7 @@ pub fn leftnav_going(mut s: Shell, index: u64) {
 }
 
 /// Every `NavAct` (`reduce`).
-pub fn leftnav_reduce(mut s: Shell, act: NavAct) -> ui.Cmd<Act> {
+pub fn leftnav_reduce(mut s: Shell, act: NavAct) -> Cmd<Act> {
     match act {
         .Toggle => {
             let on = !s.prefs.sidebar
@@ -171,13 +169,13 @@ pub fn leftnav_reduce(mut s: Shell, act: NavAct) -> ui.Cmd<Act> {
         .Fold { id } => leftnav_fold(mut s, id)
         .All => { s.prefs.sidebar_all = !s.prefs.sidebar_all }
         .Go { index } => {
-            if index >= s.dir.places.len() { return ui.Cmd<Act>.None }
+            if index >= s.dir.places.len() { return Cmd<Act>.None }
             return leftnav_leave(mut s, Act.PlacePick { index })
         }
         .Files => return leftnav_leave(mut s, Act.Shelf { act: ShelfAct.Open })
         .Agenda => return leftnav_leave(mut s, Act.Meet { act: MeetAct.Agenda })
     }
-    ui.Cmd<Act>.None
+    Cmd<Act>.None
 }
 
 /// The choice, kept with the settings. The tray is narrower or wider by the sidebar and its
@@ -208,10 +206,10 @@ fn leftnav_fold(mut s: Shell, id: str) {
 /// away (reduce.blood `red_close`), then `msg` is sent, so the place is gone to by the one way
 /// there is (sidebar.rs `navigate`). A message that can't be put away yet (it is on its way
 /// out, or has nowhere to be kept) stays, and so does the place.
-fn leftnav_leave(mut s: Shell, move msg: Act) -> ui.Cmd<Act> {
+fn leftnav_leave(mut s: Shell, move msg: Act) -> Cmd<Act> {
     if s.draft.open { red_close(mut s) }
-    if s.draft.open { return ui.Cmd<Act>.None }
-    ui.Cmd<Act>.One { effect: ui.Effect<Act>.Send { msg: move msg } }
+    if s.draft.open { return Cmd<Act>.None }
+    Cmd<Act>.One { effect: ui.Effect<Act>.Send { msg: move msg } }
 }
 
 // The settings.
@@ -244,14 +242,14 @@ pub fn leftnav_load(mut p: Prefs, v: std.json.Value) {
 
 /// `symbol` (tokens.blood) for the sidebar's glyphs: the Mac's own symbol by name, and
 /// elsewhere the strokes of `nav_mark`, in the same square and the same tint.
-fn nav_symbol(mut v: ui.slab.View<Act>, key: str, name: str, box_pt: f32, pt: f32, color: ui.Color) {
+fn nav_symbol(mut v: ui.View<Act>, key: str, name: str, box_pt: f32, pt: f32, color: ui.Color) {
     if std.os.macos() {
-        v.sf_symbol(key, name, box_pt, pt, ui.FACE_REGULAR, .Color { color })
+        v.icon(key, name, ui.Size { w: box_pt, h: box_pt }, ui.IconSpec { kind: .Symbol, weight: ui.FACE_REGULAR, pt_size: pt, tint: .Color { color } })
         return
     }
     let stroke = ui.canvas.StrokeStyle { width: std.num.max<f32>(1.15, pt * 0.092), ink: color }
     let mark = DeskMark { name: name.clone(), origin: (box_pt - pt) * 0.5, scale: pt / 20.0, stroke }
-    v.canvas(key, ui.slab.Size { w: box_pt, h: box_pt }, mark, nav_mark)
+    v.canvas_static(key, ui.Size { w: box_pt, h: box_pt }, |mut c| { c = nav_mark(mark, mut c) })
 }
 
 /// The marks the sidebar has and marks.blood does not, in the same 20-unit em: an inbox's
@@ -292,26 +290,26 @@ fn nav_mark(m: DeskMark, mut c: ui.canvas.Ctx) -> ui.canvas.Ctx {
 /// left for it. Its head is the band's height, so its keys stand on the band's own line, then
 /// the places in a column that scrolls, then the foot. The column itself takes no input: a
 /// press on its bare canvas is the window's, as on the band beside it.
-pub fn draw_leftnav(s: Shell, m: Metrics, k: Look, mut v: ui.slab.View<Act>) {
+pub fn draw_leftnav(s: Shell, m: Metrics, k: Look, mut v: ui.View<Act>) {
     let layout = s.prefs.layout
-    let dock = v.col("leftnav", .Fill, .Fill, 0.0)
+    let dock = v.open_col("leftnav", ui.Box { w: .Fill, h: .Fill, gap: 0.0 })
     if layout == UiKind.Classic {
-        v.pad(insets(0.0, BAND, ui.nonneg_f32(m.width - m.nav), 0.0))
+        paper.v_pad(mut v, insets(0.0, BAND, ui.nonneg_f32(m.width - m.nav), 0.0))
         rule(mut v, "top", k.hair)
     } else if layout == UiKind.Mail {
-        v.pad(insets(GUTTER, BAND, ui.nonneg_f32(m.width - GUTTER - m.nav), GUTTER))
+        paper.v_pad(mut v, insets(GUTTER, BAND, ui.nonneg_f32(m.width - GUTTER - m.nav), GUTTER))
     } else {
-        v.pad(insets(GUTTER, 0.0, ui.nonneg_f32(m.width - GUTTER - m.nav), GUTTER))
+        paper.v_pad(mut v, insets(GUTTER, 0.0, ui.nonneg_f32(m.width - GUTTER - m.nav), GUTTER))
         nav_head(mut v, s, k)
     }
     if layout == UiKind.Mail && !s.draft.open && nav_writes(s) {
         nav_mail_compose(mut v, s, k)
     }
-    let body = v.scroll("body", .Fill, .Fill, 1.0)
+    let body = v.open_scroll("body", ui.Box { w: .Fill, h: .Fill, gap: 1.0 })
     if layout == UiKind.Classic {
-        v.pad(insets(8.0, 8.0, 8.0, 12.0))
+        paper.v_pad(mut v, insets(8.0, 8.0, 8.0, 12.0))
     } else {
-        v.pad(insets(6.0, 2.0, 6.0, 12.0))
+        paper.v_pad(mut v, insets(6.0, 2.0, 6.0, 12.0))
     }
     if s.dir.loaded {
         nav_sections(mut v, s, k)
@@ -325,17 +323,17 @@ pub fn draw_leftnav(s: Shell, m: Metrics, k: Look, mut v: ui.slab.View<Act>) {
 }
 
 /// Prominent flat Compose button at the top of the docked sidebar in the Wide layout.
-fn nav_mail_compose(mut v: ui.slab.View<Act>, s: Shell, k: Look) {
-    let wrap = v.col("compose_wrap", .Fill, .Hug, 0.0)
-    v.pad(insets(8.0, 0.0, 8.0, 8.0))
-    let box = v.stack("compose", .Fill, .Fixed(36.0))
+fn nav_mail_compose(mut v: ui.View<Act>, s: Shell, k: Look) {
+    let wrap = v.open_col("compose_wrap", ui.Box { w: .Fill, h: .Hug, gap: 0.0 })
+    paper.v_pad(mut v, insets(8.0, 0.0, 8.0, 8.0))
+    let box = v.open_stack("compose", ui.Box { w: .Fill, h: .Fixed(36.0) })
     let id = pane_hit(mut v, "go", "New message", k.primary, k.primary, s.hover, R_WELL, Act.Compose)
     let edge = if id == s.hover { k.muted } else { k.key_edge }
-    v.style(ui.slab.Style {
-        fill_color: .Some(k.primary), border_w: 1.0, border_color: .Some(edge)
-        ink_color: .Some(ui.Color.clear()), radius: R_WELL
+    paper.v_style(mut v, ui.Style {
+        bg: .Some(k.primary), border_w: 1.0, border: .Some(edge)
+        color: .Some(ui.Color.clear()), radius: R_WELL
     })
-    let row = v.aligned("row", .Fill, .Fill, 8.0, .Center)
+    let row = v.open_row("row", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center })
     v.decorative()
     v.spacer("lead", .Fill, .Fixed(1.0))
     symbol(mut v, "glyph", "square.and.pencil", 16.0, 14.0, k.on_primary)
@@ -348,9 +346,9 @@ fn nav_mail_compose(mut v: ui.slab.View<Act>, s: Shell, k: Look) {
 
 /// The head: the key that hides the sidebar, where the band's first key would stand, and a
 /// new message's at its end while one can be written and none is.
-fn nav_head(mut v: ui.slab.View<Act>, s: Shell, k: Look) {
-    let head = v.aligned("head", .Fill, .Fixed(BAND), 0.0, .Center)
-    v.pad(insets(std.num.max<f32>(NAV_LEAD, s.controls_end - GUTTER), 0.0, 6.0, 0.0))
+fn nav_head(mut v: ui.View<Act>, s: Shell, k: Look) {
+    let head = v.open_row("head", ui.Box { w: .Fill, h: .Fixed(BAND), gap: 0.0, align: .Center })
+    paper.v_pad(mut v, insets(std.num.max<f32>(NAV_LEAD, s.controls_end - GUTTER), 0.0, 6.0, 0.0))
     nav_key(mut v, s, k, "hide", "sidebar.left", "Hide sidebar", Act.Nav { act: NavAct.Toggle })
     v.spacer("gap", .Fill, .Fixed(1.0))
     if !s.draft.open && nav_writes(s) {
@@ -368,12 +366,12 @@ fn nav_writes(s: Shell) -> bool {
 }
 
 /// A key of the head: the band's own (pane.blood `pane_key`), its glyph one of the sidebar's.
-fn nav_key(mut v: ui.slab.View<Act>, s: Shell, k: Look, key: str, glyph: str, name: str, move msg: Act) {
-    let box = v.stack(key, .Fixed(PANE_KEY), .Fixed(PANE_KEY))
+fn nav_key(mut v: ui.View<Act>, s: Shell, k: Look, key: str, glyph: str, name: str, move msg: Act) {
+    let box = v.open_stack(key, ui.Box { w: .Fixed(PANE_KEY), h: .Fixed(PANE_KEY) })
     let held = v.last_id().child("go") == s.press
     let id = pane_hit(mut v, "go", name, ui.Color.clear(), if held { k.key_press } else { k.key_hover }, s.hover,
         R_KEY, move msg)
-    let art = v.aligned("art", .Fill, .Fill, 0.0, .Center)
+    let art = v.open_row("art", ui.Box { w: .Fill, h: .Fill, gap: 0.0, align: .Center })
     v.decorative()
     v.spacer("lead", .Fill, .Fixed(1.0))
     nav_symbol(mut v, "glyph", glyph, 18.0, 15.0, if id == s.hover { k.text } else { k.muted })
@@ -384,19 +382,19 @@ fn nav_key(mut v: ui.slab.View<Act>, s: Shell, k: Look, key: str, glyph: str, na
 
 /// What the column lists once the directory is read: the shared places with the agenda and
 /// Files after them, the accounts where there are several, then the labels in sight.
-fn nav_sections(mut v: ui.slab.View<Act>, s: Shell, k: Look) {
+fn nav_sections(mut v: ui.View<Act>, s: Shell, k: Look) {
     let list = leftnav_list(s)
-    let places = v.col("places", .Fill, .Hug, 1.0)
+    let places = v.open_col("places", ui.Box { w: .Fill, h: .Hug, gap: 1.0 })
     for i in 0..list.places.len() { nav_place(mut v, s, k, list.places[i]) }
     nav_browse(mut v, s, k)
     v.end(move places)
     if s.dir.accounts.len() > 1 {
         nav_heading(mut v, k, "accounts-title", "Accounts")
-        let accounts = v.col("accounts", .Fill, .Hug, 1.0)
+        let accounts = v.open_col("accounts", ui.Box { w: .Fill, h: .Hug, gap: 1.0 })
         for i in 0..list.accounts.len() { nav_place(mut v, s, k, list.accounts[i]) }
         // Making a space is offered where the inboxes it would group are listed (spaces.blood).
         if spaces_offered(s) {
-            let cell = v.col("new-space", .Fill, .Fixed(NAV_ROW), 0.0)
+            let cell = v.open_col("new-space", ui.Box { w: .Fill, h: .Fixed(NAV_ROW), gap: 0.0 })
             let row = NavRow { label: "New space…", glyph: "plus" }
             nav_row(mut v, s, k, row, "", 0u8, Act.Space { act: SpaceAct.New })
             v.end(move cell)
@@ -405,7 +403,7 @@ fn nav_sections(mut v: ui.slab.View<Act>, s: Shell, k: Look) {
     }
     if list.labels.len() > 0 || list.folding {
         nav_heading(mut v, k, "labels-title", list.labels_title)
-        let labels = v.col("labels", .Fill, .Hug, 1.0)
+        let labels = v.open_col("labels", ui.Box { w: .Fill, h: .Hug, gap: 1.0 })
         // A frame declares so many rows and no more; the folders' sheet and the command menu
         // still reach every label there is.
         let n = list.labels.len()
@@ -418,9 +416,9 @@ fn nav_sections(mut v: ui.slab.View<Act>, s: Shell, k: Look) {
         if list.folding {
             let noun = if list.all_folders { "folders" } else { "labels" }
             let words = if s.prefs.sidebar_all { "Fewer ${noun}" } else { "More ${noun} (${list.hidden})" }
-            let cell = v.col("more", .Fill, .Fixed(NAV_ROW), 0.0)
+            let cell = v.open_col("more", ui.Box { w: .Fill, h: .Fixed(NAV_ROW), gap: 0.0 })
             let row = NavRow { label: words }
-            nav_row(mut v, s, k, row, "", if s.prefs.sidebar_all { ui.slab.EXPANDED } else { 0u8 },
+            nav_row(mut v, s, k, row, "", if s.prefs.sidebar_all { ui.EXPANDED } else { 0u8 },
                 Act.Nav { act: NavAct.All })
             v.end(move cell)
         }
@@ -430,8 +428,8 @@ fn nav_sections(mut v: ui.slab.View<Act>, s: Shell, k: Look) {
 
 /// A row of the model's: keyed by its place, and a press goes there as a press in the folders
 /// does (`Act.PlacePick`), past a message being written by way of `NavAct.Go`.
-fn nav_place(mut v: ui.slab.View<Act>, s: Shell, k: Look, r: NavRow) {
-    let cell = v.col_ix(r.place, .Fill, .Fixed(NAV_ROW), 0.0)
+fn nav_place(mut v: ui.View<Act>, s: Shell, k: Look, r: NavRow) {
+    let cell = v.open_col_ix(r.place, ui.Box { w: .Fill, h: .Fixed(NAV_ROW), gap: 0.0 })
     let go = if s.draft.open { Act.Nav { act: NavAct.Go { index: r.place } } } else { Act.PlacePick { index: r.place } }
     nav_row(mut v, s, k, r, "", nav_chosen(r.current), move go)
     v.end(move cell)
@@ -440,19 +438,19 @@ fn nav_place(mut v: ui.slab.View<Act>, s: Shell, k: Look, r: NavRow) {
 /// What a screen reader is told of a row that is one of several places: it can be the one on
 /// screen, and whether it is.
 fn nav_chosen(on: bool) -> u8 {
-    if on { ui.slab.SELECTABLE | ui.slab.SELECTED } else { ui.slab.SELECTABLE }
+    if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }
 }
 
 /// The agenda and Files, under the shared places, asked for as the command menu asks for them
 /// (meeting.blood, shelf.blood). Neither opens over a message being written, so beside one the
 /// message is put away first. Files is the lifted row while it is open.
-fn nav_browse(mut v: ui.slab.View<Act>, s: Shell, k: Look) {
-    let agenda = v.col("agenda", .Fill, .Fixed(NAV_ROW), 0.0)
+fn nav_browse(mut v: ui.View<Act>, s: Shell, k: Look) {
+    let agenda = v.open_col("agenda", ui.Box { w: .Fill, h: .Fixed(NAV_ROW), gap: 0.0 })
     let days = NavRow { label: "Agenda", glyph: "calendar" }
     nav_row(mut v, s, k, days, "", 0u8,
         if s.draft.open { Act.Nav { act: NavAct.Agenda } } else { Act.Meet { act: MeetAct.Agenda } })
     v.end(move agenda)
-    let files = v.col("files", .Fill, .Fixed(NAV_ROW), 0.0)
+    let files = v.open_col("files", ui.Box { w: .Fill, h: .Fixed(NAV_ROW), gap: 0.0 })
     let filed = NavRow { label: "Files", glyph: "paperclip", current: s.shelf.open }
     let go = nav_files(s)
     nav_row(mut v, s, k, filed, "", nav_chosen(s.shelf.open), move go)
@@ -473,18 +471,18 @@ fn nav_files(s: Shell) -> Act {
 
 /// A section's name over its rows: small, heavy and quiet, as every group's is, with a
 /// section's air over it.
-fn nav_heading(mut v: ui.slab.View<Act>, k: Look, key: str, words: str) {
-    let cell = v.col(key, .Fill, .Fixed(30.0), 0.0)
-    v.pad(insets(10.0, 10.0, 8.0, 0.0))
+fn nav_heading(mut v: ui.View<Act>, k: Look, key: str, words: str) {
+    let cell = v.open_col(key, ui.Box { w: .Fill, h: .Fixed(30.0), gap: 0.0 })
+    paper.v_pad(mut v, insets(10.0, 10.0, 8.0, 0.0))
     line(mut v, "words", words, .Fill, 16.0, font(PT_DAY, ui.FACE_SEMIBOLD), k.faint)
     v.end(move cell)
 }
 
 /// One quiet sentence among the rows: what is being waited for, how many more there are.
-fn nav_note(mut v: ui.slab.View<Act>, k: Look, key: str, words: str) {
-    let cell = v.col(key, .Fill, .Hug, 0.0)
-    v.pad(insets(10.0, 6.0, 8.0, 6.0))
-    v.text_box("words", words, .Fill, .Hug, font(PT_META, ui.FACE_REGULAR))
+fn nav_note(mut v: ui.View<Act>, k: Look, key: str, words: str) {
+    let cell = v.open_col(key, ui.Box { w: .Fill, h: .Hug, gap: 0.0 })
+    paper.v_pad(mut v, insets(10.0, 6.0, 8.0, 6.0))
+    v.text_box("words", words, .Fill, .Hug, v.style(ui.Style { font: font(PT_META, ui.FACE_REGULAR) }))
     ink(mut v, k.faint)
     v.end(move cell)
 }
@@ -494,8 +492,8 @@ fn nav_note(mut v: ui.slab.View<Act>, k: Look, key: str, words: str) {
 /// press. The place on screen is lifted as the list's cursor row is, its name a weight up; the
 /// pointer's row has the quieter fill of a picked one. `marks` is what a screen reader is told
 /// of the row beside its name (`nav_chosen`, `EXPANDED`).
-fn nav_row(mut v: ui.slab.View<Act>, s: Shell, k: Look, r: NavRow, tail: str, marks: u8, move msg: Act) {
-    let box = v.stack("row", .Fill, .Fill)
+fn nav_row(mut v: ui.View<Act>, s: Shell, k: Look, r: NavRow, tail: str, marks: u8, move msg: Act) {
+    let box = v.open_stack("row", ui.Box { w: .Fill, h: .Fill })
     let at = v.last_id()
     let pick = at.child("pick")
     // The pointer is on this row: on its press, or on its chevron.
@@ -507,10 +505,10 @@ fn nav_row(mut v: ui.slab.View<Act>, s: Shell, k: Look, r: NavRow, tail: str, ma
     let said = if r.strong && r.count > 0 { "${named}, ${count} unread" } else { named.clone() }
     let _ = pane_hit(mut v, "pick", said, fill, fill, s.hover, R_KEY, move msg)
     if marks != 0u8 { v.describe(marks, "") }
-    let c = v.aligned("c", .Fill, .Fill, 8.0, .Center)
+    let c = v.open_row("c", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center })
     v.decorative()
     let depth: u64 = if r.depth > 4 { 4 } else { r.depth }
-    v.pad(insets(10.0 + NAV_NEST * depth.to_f32(), 0.0, 8.0, 0.0))
+    paper.v_pad(mut v, insets(10.0 + NAV_NEST * depth.to_f32(), 0.0, 8.0, 0.0))
     if r.glyph == "" {
         v.spacer("glyph", .Fixed(NAV_GLYPH), .Fixed(1.0))
     } else {
@@ -529,8 +527,8 @@ fn nav_row(mut v: ui.slab.View<Act>, s: Shell, k: Look, r: NavRow, tail: str, ma
     if r.kids { v.spacer("room", .Fixed(NAV_FOLD), .Fixed(1.0)) }
     v.end(move c)
     if r.kids {
-        let acts = v.aligned("acts", .Fill, .Fill, 0.0, .Center)
-        v.pad(insets(0.0, 0.0, 8.0, 0.0))
+        let acts = v.open_row("acts", ui.Box { w: .Fill, h: .Fill, gap: 0.0, align: .Center })
+        paper.v_pad(mut v, insets(0.0, 0.0, 8.0, 0.0))
         v.spacer("lead", .Fill, .Fixed(1.0))
         nav_fold(mut v, s, k, r)
         v.end(move acts)
@@ -540,15 +538,15 @@ fn nav_row(mut v: ui.slab.View<Act>, s: Shell, k: Look, r: NavRow, tail: str, ma
 
 /// A label's chevron, over its row's end: a press shows the labels under it or puts them away,
 /// and goes nowhere. It says which it will do, and whether they show now.
-fn nav_fold(mut v: ui.slab.View<Act>, s: Shell, k: Look, r: NavRow) {
-    let box = v.stack("fold", .Fixed(NAV_FOLD), .Fixed(NAV_FOLD))
+fn nav_fold(mut v: ui.View<Act>, s: Shell, k: Look, r: NavRow) {
+    let box = v.open_stack("fold", ui.Box { w: .Fixed(NAV_FOLD), h: .Fixed(NAV_FOLD) })
     let noun = if r.folders { "folders" } else { "labels" }
     let said = if r.open { "Hide ${noun} in ${r.label}" } else { "Show ${noun} in ${r.label}" }
     // A step over the fill its row has under it: the place on screen's, else the pointer's.
     let lit = if r.current { k.reading } else { k.lift }
     let id = pane_hit(mut v, "go", said, ui.Color.clear(), lit, s.hover, 6.0, Act.Nav { act: NavAct.Fold { id: r.id.clone() } })
-    if r.open { v.describe(ui.slab.EXPANDED, "") }
-    let art = v.aligned("art", .Fill, .Fill, 0.0, .Center)
+    if r.open { v.describe(ui.EXPANDED, "") }
+    let art = v.open_row("art", ui.Box { w: .Fill, h: .Fill, gap: 0.0, align: .Center })
     v.decorative()
     v.spacer("lead", .Fill, .Fixed(1.0))
     nav_symbol(mut v, "glyph", if r.open { "chevron.down" } else { "chevron.right" }, 12.0, 9.0,
@@ -561,9 +559,9 @@ fn nav_fold(mut v: ui.slab.View<Act>, s: Shell, k: Look, r: NavRow) {
 /// The foot: an account that can't be reached says so in a line that opens Settings, where its
 /// way back is; a mailbox with only the sample in it offers an account of the person's own;
 /// then Settings, with its key.
-fn nav_foot(mut v: ui.slab.View<Act>, s: Shell, k: Look) {
-    let foot = v.col("foot", .Fill, .Hug, 2.0)
-    v.pad(insets(6.0, 6.0, 6.0, 2.0))
+fn nav_foot(mut v: ui.View<Act>, s: Shell, k: Look) {
+    let foot = v.open_col("foot", ui.Box { w: .Fill, h: .Hug, gap: 2.0 })
+    paper.v_pad(mut v, insets(6.0, 6.0, 6.0, 2.0))
     let told: u64 = 0
     let more: u64 = 0
     for i in 0..s.dir.accounts.len() {
@@ -577,13 +575,13 @@ fn nav_foot(mut v: ui.slab.View<Act>, s: Shell, k: Look) {
     }
     if more > 0 { nav_note(mut v, k, "rest", "and ${more} more") }
     if s.setup.offered && !s.draft.open && s.dir.loaded && !beacon_real(s) {
-        let cell = v.col("add", .Fill, .Fixed(NAV_ROW), 0.0)
+        let cell = v.open_col("add", ui.Box { w: .Fill, h: .Fixed(NAV_ROW), gap: 0.0 })
         let row = NavRow { label: "Add account", glyph: "plus" }
         nav_row(mut v, s, k, row, "", 0u8, Act.SetupOpen)
         v.end(move cell)
     }
     let command = cap_title("⌘")
-    let cell = v.col("settings", .Fill, .Fixed(NAV_ROW), 0.0)
+    let cell = v.open_col("settings", ui.Box { w: .Fill, h: .Fixed(NAV_ROW), gap: 0.0 })
     let row = NavRow { label: "Settings", glyph: "gearshape", current: s.prefs_open }
     nav_row(mut v, s, k, row, "${command} ,", 0u8, Act.PrefsOpen)
     v.end(move cell)
@@ -592,17 +590,17 @@ fn nav_foot(mut v: ui.slab.View<Act>, s: Shell, k: Look) {
 
 /// An account's lasting problem, in Settings' own words for it: its name, then what is wrong,
 /// in the stronger tone where only the person can put it right. A press opens Settings.
-fn nav_trouble(mut v: ui.slab.View<Act>, s: Shell, k: Look, i: u64, a: Account) {
+fn nav_trouble(mut v: ui.View<Act>, s: Shell, k: Look, i: u64, a: Account) {
     let name = if a.name.len() > 0 { a.name.clone() } else { a.address.clone() }
     let issue = sync_status(a)
     let words = "${name} · ${issue}"
-    let cell = v.col_ix(i, .Fill, .Fixed(24.0), 0.0)
-    let box = v.stack("row", .Fill, .Fill)
+    let cell = v.open_col_ix(i, ui.Box { w: .Fill, h: .Fixed(24.0), gap: 0.0 })
+    let box = v.open_stack("row", ui.Box { w: .Fill, h: .Fill })
     let act = if a.trouble == "Keychain" { Act.UnlockKeychain { account: a.id.clone() } } else { Act.PrefsOpen }
     let _ = pane_hit(mut v, "open", words, ui.Color.clear(), k.picked, s.hover, R_KEY, act)
-    let c = v.aligned("c", .Fill, .Fill, 0.0, .Center)
+    let c = v.open_row("c", ui.Box { w: .Fill, h: .Fill, gap: 0.0, align: .Center })
     v.decorative()
-    v.pad(insets(10.0, 0.0, 10.0, 0.0))
+    paper.v_pad(mut v, insets(10.0, 0.0, 10.0, 0.0))
     line(mut v, "words", words, .Fill, PANE_META_LH, font(PT_META, ui.FACE_REGULAR),
         if a.trouble == "SignIn" { k.bad } else if a.trouble == "Keychain" { k.warn } else { k.muted })
     v.end(move c)

@@ -261,7 +261,7 @@ fn setup_sending(mut s: Shell, account: str) {
     s.focus_next = fid_setup(.Host)
 }
 
-fn sending_port(p: u16) -> bool { p != 0 && p != 25 && p != 143 && p != 587 }
+fn sending_port(p: u16) -> bool { p != 0 && p != 25 && p != 143 }
 
 fn setup_submit_address(mut s: Shell) {
     let address = std.text.trim(s.setup.address.value)

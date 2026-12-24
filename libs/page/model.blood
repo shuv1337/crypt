@@ -696,10 +696,10 @@ pub struct Metrics {
 /// What setting text asks of a font. The app answers with its window's faces (`HostMeasure`), a
 /// check without a window with a table (`TableMeasure`); both are in fonts.blood. Only measure.blood,
 /// query.blood and tools ask: layout itself works on numbers already taken.
-pub trait Measure {
+pub service Measure {
     /// The advance in pixels of `text` on one line in face `slot` at `px`, kerning included.
-    fn width(m: Self, text: [u8], slot: u8, px: f32) -> f32
-    fn metrics(m: Self, slot: u8, px: f32) -> Metrics
+    fn width(text: [u8], slot: u8, px: f32) -> f32
+    fn metrics(slot: u8, px: f32) -> Metrics
 }
 
 // ---- Computed style (cascade.blood writes it, everything after reads it) ----

@@ -32,7 +32,12 @@ fn google_submit(mut s: Shell) {
 fn google_sentence(s: Shell) -> str {
     if s.setup.step is .Held { return "Finish signing in with Google in your browser. This request expires in five minutes." }
     if s.setup.step is .Connecting { return "Checking the signed-in address with Google and fetching your inbox." }
-    "Sign in with Google to read, send, and organize your mail."
+    if s.setup.google.bundled { return "Sign in with Google to read, send, and organize your mail." }
+    if s.setup.rejoin != "" || !(s.setup.step is .Server) { return "Choose your Google Cloud Desktop OAuth client JSON file." }
+    if setup_method(s.setup) is .Gmail || s.setup.guide.method is .Gmail {
+        return "Choose your Google Cloud Desktop OAuth client JSON file, or use a Gmail app password below."
+    }
+    "Choose your Google Cloud Desktop OAuth client JSON file, or use IMAP below."
 }
 
 fn google_take(mut s: Shell) -> Option<GoogleSignIn> needs { NativeDesktop, NativeKeychain } {

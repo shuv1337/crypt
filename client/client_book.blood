@@ -433,7 +433,7 @@ priv fn ClientBook.project_name(book: ClientBook, client_id: str) -> str {
 /// Record a window sign-in only once its answer and the worker's session agree.
 /// A client first seen here leaves its public ID and no secret.
 fn ClientBook.signed_in(mut book: ClientBook, logins: Vec<SignIn>, mark: BookMark, answer: str)
-    needs { std.sys.Random, std.sys.Time } {
+    needs { std.sys.Random, std.sys.Clock } {
     let result = json_value(answer)
     if word(result, "ok") != "Configured" || mark.ticket == 0 { return }
     let account = word(result, "reading")

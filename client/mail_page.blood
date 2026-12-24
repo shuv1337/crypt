@@ -311,7 +311,7 @@ fn mp_moved(r: page.Rect, y: f32, gap: f32) -> page.Rect {
 
 /// Lays `msg`'s page out for `pane`: only the lines anew when a drag of the pane asks, else its styles
 /// too. False when there is no page to show in it: what it holds is then a document of libs/paper.
-pub fn page_lay<M: page.Measure + Clone>(mut msg: Message, pane: page.Pane, faces: page.Faces, mut widths: page.Widths, m: M) -> bool {
+pub fn page_lay(mut msg: Message, pane: page.Pane, faces: page.Faces, mut widths: page.Widths) -> bool needs { page.Measure } {
     let held: Option<MailPage> = .None
     std.mem.swap(mut held, mut msg.page)
     let .Some(p) = move held else { return false }
@@ -321,7 +321,7 @@ pub fn page_lay<M: page.Measure + Clone>(mut msg: Message, pane: page.Pane, face
     p.rough = !first && !p.stale && p.dark == pane.dark && page.reset(p.src, mut p.made, pane)
     if !p.rough {
         mp_dress(mut p, [])
-        p.made = page.make(p.src, pane, faces, mut widths, m)
+        p.made = page.make(p.src, pane, faces, mut widths)
         if pane.dark { p.night = .Some(p.made.page.sheet.tone) }
     }
     mp_worn(was, mut p)
@@ -353,7 +353,7 @@ pub fn page_lay<M: page.Measure + Clone>(mut msg: Message, pane: page.Pane, face
 /// a page's pictures): every one of them that is a page is laid out for the column and the
 /// appearance as they are now. Cheap when they are. True when one was laid out. A page is not laid out for the
 /// first time before the sizes of its pictures are here: bars stand in for it, a frame as a rule.
-pub fn page_sync(mut s: Shell, mut sh: ui.WindowShell) -> bool needs { ui.WindowHost } {
+pub fn page_sync(mut s: Shell, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
     if !s.reader.open { return false }
     let w = rd_measure(metrics(s))
     if !(w > 1.0) { return false }
@@ -379,9 +379,9 @@ pub fn page_sync(mut s: Shell, mut sh: ui.WindowShell) -> bool needs { ui.Window
             page.load_faces(mut sh, mut s.faces, want)
             s.widths.clear()
         }
-        let m = page.host_measure(sh, s.faces)
         let pane = page.Pane { w, dark, pal: paper.palette(dark) }
-        if page_lay(mut s.reader.messages[at], pane, s.faces, mut s.widths, m) {
+        let laid = provide { page.Measure = page.HostMeasureLayer(sh.host_handle(), s.faces) } { page_lay(mut s.reader.messages[at], pane, s.faces, mut s.widths) }
+        if laid {
             if s.reader.messages[at].page is .Some(p) && p.band.bottom <= p.band.top { mp_band(mut s.reader.messages[at], 0.0, 2.0 * s.vh) }
             if s.pictures.epoch == s.reader.epoch && mp_here(s.pictures, mut s.reader.messages[at]) { page_pictures(mut s.reader.messages[at]) }
             if first { page_free(mut s.reader.messages[at], s.clock.now_ms + PAGE_OPENED_MS) }
@@ -421,7 +421,7 @@ fn mp_worn(was: Vec<page.Mark>, mut p: MailPage) {
 /// button over a picture would lie under it. Few pages want any, and most of those one pixel of a colour,
 /// so the conversation keeps each once, by what it is made from (`mp_swatch_key`), and frees them with its
 /// pictures. A page may ask for any number: no pixel is made for one that is here already or has no room.
-fn page_swatches(mut s: Shell, mut sh: ui.WindowShell) needs { ui.WindowHost } {
+fn page_swatches(mut s: Shell, mut sh: ui.Window) needs { ui.WindowHost } {
     if s.pictures.epoch != s.reader.epoch { return }
     for i in 0..s.reader.messages.len() {
         if s.reader.messages[i].page is .Some(p) { if !p.laid || !p.bare { continue } } else { continue }
@@ -498,7 +498,7 @@ fn mp_swatch_key(p: page.Page, j: u64) -> u64 {
 }
 
 /// The texture of mark `j`, 0 when it has none or the conversation has no room for another: it is then drawn without.
-fn mp_swatch(mut p: Pictures, of: page.Page, j: u64, under: u32, mut sh: ui.WindowShell) -> u32 needs { ui.WindowHost } {
+fn mp_swatch(mut p: Pictures, of: page.Page, j: u64, under: u32, mut sh: ui.Window) -> u32 needs { ui.WindowHost } {
     let key = mp_swatch_key(of, j)
     let made: Option<page.Swatch> = .None
     if of.marks[j].kind is .Picture {
@@ -517,7 +517,7 @@ fn mp_swatch(mut p: Pictures, of: page.Page, j: u64, under: u32, mut sh: ui.Wind
 }
 
 /// Frees the small textures no page shows any more: a gradient has another at every width of a drag.
-fn mp_sweep(mut s: Shell, mut sh: ui.WindowShell) needs { ui.WindowHost } {
+fn mp_sweep(mut s: Shell, mut sh: ui.Window) needs { ui.WindowHost } {
     let worn = mp_textures(s)
     let kept: Vec<(u64, ui.ImageId)> = []
     for (k, tex) in s.pictures.swatches { if worn.contains(tex.raw) { kept.push((k, tex)) } else { sh.release_image(tex) } }
@@ -550,7 +550,7 @@ fn mp_band(mut msg: Message, top: f32, bottom: f32) {
 }
 
 /// Where message `index`'s page starts from the conversation's top, in the frame the window holds.
-fn mp_top(s: Shell, w: ui.slab.Window<Act>, m: Metrics, index: u64) -> Option<f32> {
+fn mp_top(s: Shell, w: ui.Scene<Act>, m: Metrics, index: u64) -> Option<f32> {
     let all = w.slab.v.decl.find(rd_scroll_id(s, m).child("across"))?.to_u64()
     let lay = w.slab.v.decl.find(rs_part_id(s, m, index, 0))?.to_u64()
     if all >= w.slab.laid.target.len() || lay >= w.slab.laid.target.len() { return .None }
@@ -561,7 +561,7 @@ fn mp_top(s: Shell, w: ui.slab.Window<Act>, m: Metrics, index: u64) -> Option<f3
 /// and below, and is declared again once less than a quarter of one is left. A page far from
 /// sight declares nothing. Called before a frame, where a scroll is known, and after one was laid
 /// out, where a page's place is. True when a page is to be declared again.
-pub fn page_bands(mut s: Shell, w: ui.slab.Window<Act>) -> bool {
+pub fn page_bands(mut s: Shell, w: ui.Scene<Act>) -> bool {
     if !s.reader.open || s.draft.open { return false }
     let any = false
     for msg in s.reader.messages { if msg.open && (msg.page is .Some(_)) { any = true } }
@@ -604,7 +604,7 @@ pub fn page_bands(mut s: Shell, w: ui.slab.Window<Act>) -> bool {
 }
 
 /// Steps the window and, when that frame shows a page past what is declared of it, steps it again.
-pub fn page_step(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell) -> ui.slab.FrameKind needs { ui.WindowHost } {
+pub fn page_step(mut s: Shell, mut w: ui.Scene<Act>, mut sh: ui.Window) -> ui.engine.FrameKind needs { ui.WindowHost } {
     let k = w.step_host(s, mut sh)
     if k is .Idle { return k }
     if page_bands(mut s, w) {
@@ -793,7 +793,7 @@ fn page_asked(mut msg: Message, asked: bool, now_ms: u64) {
 /// a box narrower than it, set in its middle): each is decoded once more, and what shows of it is a
 /// texture of its own. Not while the pane is dragged: until that is over they keep the one they had
 /// (`mp_worn`). True when what a page shows changed.
-fn page_cuts(mut s: Shell, mut sh: ui.WindowShell) -> bool needs { ui.WindowHost, NativeDesktop } {
+fn page_cuts(mut s: Shell, mut sh: ui.Window) -> bool needs { ui.WindowHost, NativeDesktop } {
     let owed: Vec<(u64, u64, u64)> = []
     let changed: Vec<u64> = []
     let any = false
@@ -873,7 +873,7 @@ fn mp_cut_kept(p: Pictures, key: u64) -> u32 {
 
 /// The texture of what mark `j` shows of its picture, whose texels are `px`; 0 when there is no room for it, and
 /// the picture is then set from the left edge of its box.
-fn mp_cut(mut p: Pictures, of: page.Page, j: u64, key: u64, px: PicTexels, mut sh: ui.WindowShell) -> u32 needs { ui.WindowHost } {
+fn mp_cut(mut p: Pictures, of: page.Page, j: u64, key: u64, px: PicTexels, mut sh: ui.Window) -> u32 needs { ui.WindowHost } {
     if p.cuts.len() >= PIC_CUTS { return 0 }
     let .Some(c) = of.cut(j, px.rgba.view_of(), px.w.to_u32(), px.h.to_u32()) else { return 0 }
     let texels = c.w.to_u64() * c.h.to_u64()
@@ -985,7 +985,7 @@ fn page_stretches(p: MailPage) -> Vec<RfSpan> {
 
 /// The find's marks in the unfolded pages, made again when the find or a page changed: at most
 /// `RF_MARKS_MAX` of a page's matches, the ones round the match the reader is on. True when any were.
-pub fn page_find(mut s: Shell, sh: ui.WindowShell) -> bool needs { ui.WindowHost } {
+pub fn page_find(mut s: Shell, sh: ui.Window) -> bool needs { ui.WindowHost } {
     if !s.reader.open { return false }
     let changed = false
     let n = s.reader.find.hits.len()
@@ -1003,13 +1003,14 @@ pub fn page_find(mut s: Shell, sh: ui.WindowShell) -> bool needs { ui.WindowHost
                 let at = s.reader.find.at
                 if at >= first && at < last && at - first > RF_MARKS_MAX / 2 { first = at - RF_MARKS_MAX / 2 }
                 last = std.num.min<u64>(last, first + RF_MARKS_MAX)
-                let m = page.host_measure(sh, s.faces)
+                provide { page.Measure = page.HostMeasureLayer(sh.host_handle(), s.faces) } {
                 for j in first..last {
                     let h = s.reader.find.hits[j]
                     if h.whole { continue }
                     if j == at { from = rects.len() }
-                    p.made.page.rects(m, h.start, h.end, mut rects)
+                    p.made.page.rects(h.start, h.end, mut rects)
                     if j == at { to = rects.len() }
+                }
                 }
             }
         } else { continue }
@@ -1029,12 +1030,12 @@ pub fn page_find(mut s: Shell, sh: ui.WindowShell) -> bool needs { ui.WindowHost
 
 /// The byte of message `index`'s text the window point `(x, y)` means, in a page: a caret between two of
 /// the characters its nearest block shows.
-fn page_hit(s: Shell, w: ui.slab.Window<Act>, sh: ui.WindowShell, m: Metrics, index: u64, x: f32, y: f32) -> Option<u32> needs { ui.WindowHost } {
+fn page_hit(s: Shell, w: ui.Scene<Act>, sh: ui.Window, m: Metrics, index: u64, x: f32, y: f32) -> Option<u32> needs { ui.WindowHost } {
     let o = rs_origin(s, w, m, index, 0)?
     let .Some(p) = s.reader.messages[index].page else { return .None }
     if !p.laid || p.made.page.frags.len() == 0 { return .None }
     let ly = std.num.min<f32>(y - o.y, mp_height(s.reader.messages[index], p) - 1.0)
-    let at = p.made.page.byte_at(page.host_measure(sh, s.faces), x - o.x, ly)
+    let at = provide { page.Measure = page.HostMeasureLayer(sh.host_handle(), s.faces) } { p.made.page.byte_at(x - o.x, ly) }
     let (lo, hi) = page_shown(s.reader.messages[index])
     .Some(if at < lo { lo } else if at > hi { hi } else { at })
 }
@@ -1047,10 +1048,10 @@ fn page_shown(msg: Message) -> (u32, u32) {
 }
 
 /// The selection's marks over the bytes `from..to` of message `index`'s page.
-fn page_rects(s: Shell, sh: ui.WindowShell, index: u64, from: u32, to: u32, mut rects: Vec<RsRect>) needs { ui.WindowHost } {
+fn page_rects(s: Shell, sh: ui.Window, index: u64, from: u32, to: u32, mut rects: Vec<RsRect>) needs { ui.WindowHost } {
     let .Some(p) = s.reader.messages[index].page else { return }
     let out: Vec<page.Rect> = []
-    p.made.page.rects(page.host_measure(sh, s.faces), from, to, mut out)
+    provide { page.Measure = page.HostMeasureLayer(sh.host_handle(), s.faces) } { p.made.page.rects(from, to, mut out) }
     let dark = mp_on_dark(p.made.page, out)
     for i in 0..out.len() {
         if rects.len() >= RS_RECTS_MAX { return }

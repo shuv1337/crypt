@@ -19,7 +19,6 @@ pub shareable extern service NativeBg {
     fn contacts_save(name: [u8], email: [u8], phone: [u8], org: [u8]) -> u64 = "blood_crypt_contacts_save"
 }
 
-@derive(Clone)
 pub enum NativeAct {
     LoginToggle
     LoginOpenSettings
@@ -260,7 +259,7 @@ pub fn ql_file_done(mut s: Shell, path: str, ok: bool) -> bool {
 }
 
 /// Cleans up Quick Look panel and temporary preview file before window exit.
-pub fn native_shutdown(mut s: Shell, mut sh: ui.WindowShell) needs { NativeDesktop, ui.WindowHost, std.sys.Fs } {
+pub fn native_shutdown(mut s: Shell, mut sh: ui.Window) needs { NativeDesktop, ui.WindowHost, std.sys.Fs } {
     if std.os.macos() {
         let _ = NativeDesktop.quicklook_close()
     }
@@ -365,7 +364,7 @@ pub fn ql_prepare_dir(s: Shell) needs { std.sys.Fs } {
 /// One UI-thread turn of native parity work: syncs `keep_running`, saves `agents.json`,
 /// triggers Contacts permission prompt when opted in, shows Quick Look for staged files,
 /// pushes queued jobs to the background worker, and drains replies.
-pub fn native_turn(mut s: Shell, mut sh: ui.WindowShell, ntx: std.sync.Sink<NativeJob>,
+pub fn native_turn(mut s: Shell, mut sh: ui.Window, ntx: std.sync.Sink<NativeJob>,
                    nrx: std.sync.Channel<NativeReply>) -> bool
     needs { NativeDesktop, NativeKeychain, ui.WindowHost, std.sys.Fs, std.sys.Env } {
     let changed = false
@@ -533,8 +532,7 @@ pub fn native_contacts_updated(mut s: Shell) needs { NativeDesktop } {
 /// Background worker loop for blocking native operations (SMAppService XPC, Contacts lookups,
 /// Gravatar fetches, and update feed checks). Never touches `WindowHost` directly.
 pub fn native_worker(rx: std.sync.Channel<NativeJob>, tx: std.sync.Sink<NativeReply>, host: u64)
-    needs { NativeBg, MailWake, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
-            std.sys.Time, std.sys.Dns, std.sys.TlsRoots, std.sys.Fs } {
+    needs { NativeBg, MailWake, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Fs } {
     loop {
         let job = try { rx.recv()? } catch { std.sync.ChannelClosed {} => break }
         let reply = match move job {
@@ -578,7 +576,7 @@ pub fn native_worker(rx: std.sync.Channel<NativeJob>, tx: std.sync.Sink<NativeRe
             }
         }
         if tx.send(move reply) is .Err(_) { break }
-        if host != 0 { let _ = MailWake.post(host, ui.EV_TICK.to_u64(), 0, 0, 0) }
+        if host != 0 { let _ = MailWake.post(host, ui.engine.EV_TICK.to_u64(), 0, 0, 0) }
     }
 }
 
@@ -633,7 +631,7 @@ pub fn native_prefs_height(s: Shell, inner: f32) -> f32 {
     h
 }
 
-pub fn native_prefs(s: Shell, k: Look, inner: f32, mut v: ui.slab.View<Act>) {
+pub fn native_prefs(s: Shell, k: Look, inner: f32, mut v: ui.View<Act>) {
     prf_heading(k, "general", "General", mut v)
     system_general_prefs(s, k, mut v)
     if std.os.macos() {
@@ -642,7 +640,7 @@ pub fn native_prefs(s: Shell, k: Look, inner: f32, mut v: ui.slab.View<Act>) {
         prf_switch(s, k, "login-item", "Launch at login", lnote, lnh,
             s.native.login_status == 1, Act.Native { act: NativeAct.LoginToggle }, mut v)
         if s.native.login_status == 2 {
-            let open = v.aligned("login-open", .Fill, .Fixed(38.0), 0.0, .Center)
+            let open = v.open_row("login-open", ui.Box { w: .Fill, h: .Fixed(38.0), gap: 0.0, align: .Center })
             let _ = key_button(mut v, "settings", "Open Login Items", 28.0, s, Act.Native { act: NativeAct.LoginOpenSettings })
             v.end(move open)
         }

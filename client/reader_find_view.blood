@@ -25,13 +25,13 @@ pub fn fid_reader_find(s: Shell) -> ui.Id {
 /// Shift-Return back, Escape puts the bar away, ⌘F selects what is typed and nothing else is
 /// a command. True when the field has the keys: nothing more is declared then, so no key is
 /// ever bound twice in one frame (the mailbox's Escape asks `rf_escape` what it does).
-pub fn rf_keys(s: Shell, mut v: ui.slab.View<Act>) -> bool {
+pub fn rf_keys(s: Shell, mut v: ui.View<Act>) -> bool {
     if !s.reader.open || !s.reader.find.open { return false }
     let field = s.focus == fid_reader_find(s)
     if !field && s.typing { return false }
     v.key(.Char { ch: 'g' }, chord(), .FindHereNext)
-    v.key(.Char { ch: 'g' }, ui.slab.Mods { cmd: true, shift: true }, .FindHerePrev)
-    v.key(.Char { ch: 'G' }, ui.slab.Mods { cmd: true, shift: true }, .FindHerePrev)
+    v.key(.Char { ch: 'g' }, ui.Mods { cmd: true, shift: true }, .FindHerePrev)
+    v.key(.Char { ch: 'G' }, ui.Mods { cmd: true, shift: true }, .FindHerePrev)
     if !field { return false }
     v.key(.Escape, bare(), .FindHereClose)
     v.key(.Enter, bare(), .FindHereNext)
@@ -104,12 +104,12 @@ fn rf_words(s: Shell) -> str {
 
 /// A key of the bar: the band's key at a row's size. One with nothing to do stands quiet and
 /// takes no press.
-fn rf_key(mut v: ui.slab.View<Act>, s: Shell, k: Look, key: str, glyph: str, pt: f32, name: str, on: bool, move msg: Act) {
+fn rf_key(mut v: ui.View<Act>, s: Shell, k: Look, key: str, glyph: str, pt: f32, name: str, on: bool, move msg: Act) {
     if on {
         let _ = pane_key_sized(mut v, s, k, key, glyph, pt, RF_KEY, name, move msg)
         return
     }
-    let box = v.aligned(key, .Fixed(RF_KEY), .Fixed(RF_KEY), 0.0, .Center)
+    let box = v.open_row(key, ui.Box { w: .Fixed(RF_KEY), h: .Fixed(RF_KEY), gap: 0.0, align: .Center })
     v.decorative()
     v.spacer("lead", .Fill, .Fixed(1.0))
     symbol(mut v, "glyph", glyph, pt + 3.0, pt, k.faint)
@@ -120,24 +120,23 @@ fn rf_key(mut v: ui.slab.View<Act>, s: Shell, k: Look, key: str, glyph: str, pt:
 /// The bar: the glass, the field as part of the page, what the find says, the keys for the
 /// match before and the next, and the way to put it away; then a hairline over the messages.
 /// `fid_reader_find` names the field declared here.
-pub fn draw_reader_find(s: Shell, k: Look, mut v: ui.slab.View<Act>) {
+pub fn draw_reader_find(s: Shell, k: Look, mut v: ui.View<Act>) {
     let stepping = s.reader.find.hits.len() > 0
     let y = (RF_FIELD_H - LH_CONTROL) / 2.0
-    let bar = v.aligned("find", .Fill, .Fixed(RF_BAR_H), 8.0, .Center)
-    v.pad(insets(END_X, 0.0, END_X - 8.0, 0.0))
+    let bar = v.open_row("find", ui.Box { w: .Fill, h: .Fixed(RF_BAR_H), gap: 8.0, align: .Center })
+    paper.v_pad(mut v, insets(END_X, 0.0, END_X - 8.0, 0.0))
     symbol(mut v, "glass", "magnifyingglass", 16.0, 13.0, k.faint)
-    v.field_in("q", "Find in conversation", .Fill, .Fixed(RF_FIELD_H), font(PT_CONTROL, ui.FACE_REGULAR),
-        s.reader.find.query, on_find_here_edit)
-    v.style(ui.slab.Style {
-        fill_color: .Some(ui.Color.clear())
-        ink_color: .Some(if s.reader.find.query.value.len() == 0 { k.faint } else { k.text })
+    v.text_field("q", "Find in conversation", s.reader.find.query, ui.FieldSpec { w: .Fill, h: .Fixed(RF_FIELD_H), font: .Some(font(PT_CONTROL, ui.FACE_REGULAR)) }, on_find_here_edit)
+    paper.v_style(mut v, ui.Style {
+        bg: .Some(ui.Color.clear())
+        color: .Some(if s.reader.find.query.value.len() == 0 { k.faint } else { k.text })
         pad: insets(CMP_INSET, y, 0.0, y)
     })
     let words = rf_words(s)
     if words.len() > 0 {
         label(mut v, "count", words, font(PT_META, ui.FACE_REGULAR), if rf_failing(s) { k.bad } else { k.faint })
     }
-    let keys = v.aligned("keys", .Hug, .Fill, 2.0, .Center)
+    let keys = v.open_row("keys", ui.Box { w: .Hug, h: .Fill, gap: 2.0, align: .Center })
     rf_key(mut v, s, k, "prev", "chevron.up", 12.0, "Previous match", stepping, Act.FindHerePrev)
     rf_key(mut v, s, k, "next", "chevron.down", 12.0, "Next match", stepping, Act.FindHereNext)
     rf_key(mut v, s, k, "close", "xmark", 11.0, "Close find", true, Act.FindHereClose)
@@ -149,14 +148,14 @@ pub fn draw_reader_find(s: Shell, k: Look, mut v: ui.slab.View<Act>) {
 /// The node of the frame that shows the current mark in the message whose box is node `box`:
 /// the one node under it filled with the current mark's tint (`paper` gives every marked
 /// stretch a box of its own in its run's fill). `None` when no mark is laid for it.
-fn rf_current_node(w: ui.slab.Window<Act>, box: u64, dark: bool) -> Option<u64> {
+fn rf_current_node(w: ui.Scene<Act>, box: u64, dark: bool) -> Option<u64> {
     let n = std.num.min<u64>(w.slab.v.decl.len(), w.slab.laid.target.len())
     let end: u64 = if box < w.slab.v.decl.end.len() { w.slab.v.decl.end[box].to_u64() } else { box + 1 }
     let stop = std.num.min<u64>(end, n)
     if stop <= box + 1 { return .None }
     let strong = ui.Color.from_rgb(paper.rgb_of(rf_tint(dark, true)), 1.0)
     for i in (box + 1)..stop {
-        if w.slab.v.decl.style_of(i).fill_color is .Some(c) && c == strong { return .Some(i) }
+        if w.slab.v.decl.style_of(i).bg is .Some(c) && c == strong { return .Some(i) }
     }
     .None
 }
@@ -176,7 +175,7 @@ fn rf_depth(msg: Message, hit: RfHit) -> f32 {
 
 /// How far from the conversation's top the line a hit in a page starts on stands: a page knows where
 /// each of its words is. None for a document.
-fn rf_page_y(s: Shell, w: ui.slab.Window<Act>, m: Metrics, hit: RfHit) -> Option<f32> {
+fn rf_page_y(s: Shell, w: ui.Scene<Act>, m: Metrics, hit: RfHit) -> Option<f32> {
     let p = s.reader.messages[hit.message].page?
     if !p.laid { return .None }
     .Some(mp_top(s, w, m, hit.message)? + p.made.page.y_of(hit.start))
@@ -189,7 +188,7 @@ fn rf_page_y(s: Shell, w: ui.slab.Window<Act>, m: Metrics, hit: RfHit) -> Option
 /// else about where its words stand in the message, and for a message that only steps its
 /// first line. What already stands in comfortable sight keeps its place. True when a frame
 /// was laid out, so the window is drawn again.
-pub fn rf_reveal(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell) -> bool needs { ui.WindowHost } {
+pub fn rf_reveal(mut s: Shell, mut w: ui.Scene<Act>, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
     if !s.reader.find.reveal { return false }
     s.reader.find.reveal = false
     if !s.reader.open || !s.reader.find.open || s.draft.open { return false }

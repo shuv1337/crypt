@@ -13,7 +13,13 @@ pub fn init_filing(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.
     ) WITHOUT ROWID;
     INSERT OR IGNORE INTO imap_filing(account,place,advertised,custom_box)
         SELECT p.account,p.key,p.role,CASE WHEN p.role='custom' THEN p.mailbox END
-        FROM places p JOIN remotes r ON p.account=r.account WHERE r.provider='imap';")?
+        FROM places p JOIN remotes r ON p.account=r.account WHERE r.provider='imap';
+    CREATE TABLE IF NOT EXISTS imap_delimiter (
+        account TEXT NOT NULL REFERENCES remotes(account) ON DELETE CASCADE,
+        place TEXT NOT NULL,
+        delimiter TEXT NOT NULL,
+        PRIMARY KEY(account,place)
+    ) WITHOUT ROWID;")?
 }
 
 /// An explicit choice outranks a hint on any other folder, except Inbox.
@@ -48,8 +54,15 @@ fn filing_apply(mut db: sqlite.Db, account: str, source: Vec<Place>) -> Vec<Plac
 pub fn filing_sync(mut db: sqlite.Db, account: str, source: Vec<Place>, complete: bool, now_ms: u64) -> u64
     needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     if remote_gate(mut db, account)? != RemoteKind.Imap { return sy_places(mut db, account, source, complete, now_ms)? }
+    let before_rev = revision(mut db)?
     let mapped = filing_apply(mut db, account, source)?
     let made = sy_places(mut db, account, mapped, complete, now_ms)?
+    let delim_changed = false
+    let delim_st = db.prepare("INSERT INTO imap_delimiter(account,place,delimiter)
+        SELECT account,key,?3 FROM places WHERE account=?1 AND key=?2
+        ON CONFLICT(account,place) DO UPDATE SET delimiter=excluded.delimiter WHERE delimiter!=excluded.delimiter")?
+    defer { let _ = try delim_st.close() }
+    delim_st.bind_text(1, account)?
     for p in source {
         exec(mut db, "INSERT INTO imap_filing(account,place,advertised,custom_box)
             SELECT account,key,?3,CASE WHEN role='custom' THEN mailbox END FROM places WHERE account=?1 AND key=?2
@@ -58,11 +71,22 @@ pub fn filing_sync(mut db: sqlite.Db, account: str, source: Vec<Place>, complete
                 assigned=CASE WHEN excluded.advertised='inbox' THEN NULL ELSE assigned END
             WHERE advertised!=excluded.advertised OR (excluded.custom_box IS NOT NULL AND custom_box IS NOT excluded.custom_box)",
             [.Text(account.clone()), .Text(p.key.clone()), .Text(p.role.word())])?
+        if p.delimiter is .Some(d) {
+            delim_st.reset()?
+            delim_st.bind_text(2, p.key)?
+            delim_st.bind_text(3, d)?
+            let _ = delim_st.step()?
+            if db.changes() > 0 { delim_changed = true }
+        }
     }
     if complete {
         exec(mut db, "DELETE FROM imap_filing WHERE account=?1 AND place NOT IN (SELECT key FROM places WHERE account=?1)",
             [.Text(account.clone())])?
+        exec(mut db, "DELETE FROM imap_delimiter WHERE account=?1 AND place NOT IN (SELECT key FROM places WHERE account=?1)",
+            [.Text(account.clone())])?
+        if db.changes() > 0 { delim_changed = true }
     }
+    if delim_changed && revision(mut db)? == before_rev { let _ = bump(mut db)? }
     made
 }
 
@@ -135,6 +159,71 @@ pub fn filing_assigned(mut db: sqlite.Db) -> Map<str, str> needs { sqlite.Sqlite
     result
 }
 
+
+/// Map of mailbox id to stored IMAP hierarchy delimiter (`""` means IMAP `NIL`), including
+/// `imap_filing.custom_box` for reassigned folders (with active `places.mailbox` taking precedence).
+/// Returns empty when an older database is opened read-only before `init` creates the table.
+pub fn filing_delimiters(mut db: sqlite.Db) -> Map<str, str> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let result: Map<str, str> = Map.new()
+    if !has_row(mut db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='imap_delimiter'", [])? { return result }
+    let has_filing = has_row(mut db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='imap_filing'", [])?
+    let sql = if has_filing {
+        "SELECT p.mailbox, f.custom_box, d.delimiter FROM places p
+         JOIN imap_delimiter d ON p.account=d.account AND p.key=d.place
+         LEFT JOIN imap_filing f ON p.account=f.account AND p.key=f.place
+         WHERE p.mailbox IS NOT NULL OR f.custom_box IS NOT NULL ORDER BY p.account, p.key"
+    } else {
+        "SELECT p.mailbox, NULL, d.delimiter FROM places p
+         JOIN imap_delimiter d ON p.account=d.account AND p.key=d.place
+         WHERE p.mailbox IS NOT NULL ORDER BY p.account, p.key"
+    }
+    let st = db.prepare(sql)?
+    defer { let _ = try st.close() }
+    let active: Map<str, bool> = Map.new()
+    while st.step()? {
+        let delim = st.text(2)?
+        if !st.is_null(0)? {
+            let mb = st.text(0)?
+            active.insert(mb.clone(), true)
+            result.insert(mb, delim.clone())
+        }
+        if !st.is_null(1)? {
+            let cbox = st.text(1)?
+            if !active.contains(cbox) { result.insert(cbox, delim) }
+        }
+    }
+    result
+}
+
+priv fn filing_matches_at(hay: str, at: u64, needle: str) -> bool {
+    if needle.len() == 0 || at + needle.len() > hay.len() { return false }
+    for i in 0..needle.len() { if hay.byte(at + i) != needle.byte(i) { return false } }
+    true
+}
+
+/// Deepest existing ancestor of `name` in `label_by_name` separated by `delim`.
+/// Empty `delim` (IMAP `NIL`) never splits; trailing/leading delimiters are ignored.
+fn filing_split_parent(name: str, delim: str, label_by_name: Map<str, str>) -> (str, str, i64) {
+    let dlen = delim.len()
+    if dlen == 0 || name.len() <= dlen + 1 { return ("", name.clone(), 0) }
+    let parent_id = ""
+    let parent_end: u64 = 0
+    let depth: i64 = 0
+    let pos: u64 = 1
+    while pos + dlen < name.len() {
+        if filing_matches_at(name, pos, delim) {
+            let prefix = name[0..pos].clone()
+            if label_by_name.lookup(prefix) is .Some(anc_id) {
+                parent_id = anc_id
+                parent_end = pos + dlen
+                depth += 1
+            }
+        }
+        pos += 1
+    }
+    let leaf = if depth > 0 { name[parent_end..name.len()].clone() } else { name.clone() }
+    (parent_id, leaf, depth)
+}
 
 /// The actual server folder is distinct from its presentation in the sidebar.
 /// Several server names can be folded into Sent; Archive has no system box.

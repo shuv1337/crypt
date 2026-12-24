@@ -108,7 +108,6 @@ pub enum OutFail {
 
 /// One message in the outbox, as the service last answered it (`Outgoing` in docs/api.md), and
 /// what this client has asked of it since.
-@derive(Clone)
 pub struct OutItem {
     /// The service's submission id: what every outbox command names.
     id: i64 = 0
@@ -203,7 +202,6 @@ pub enum OutDo {
 
 /// One request of the service about the outbox (`ReqKind.Out`). The command's JSON is written
 /// when it is sent (`out_command`).
-@derive(Clone)
 pub enum OutAsk {
     /// `{"ListOutgoing":"<account>"}`, answered `{"OutgoingList":[…]}`.
     List { account: str }
@@ -235,7 +233,7 @@ pub fn OutAsk.op(a: OutAsk) -> i64 {
 }
 
 /// Every workflow of the feature (`Act.Out`). The command menu's rows send these, and a headless
-/// driver sends the same ones: `ui.slab.dispatch(mut w, mut s, Act.Out { act: OutAct.Open })`.
+/// driver sends the same ones: `ui.dispatch(mut w, mut s, Act.Out { act: OutAct.Open })`.
 @derive(Copy, Eq)
 pub enum OutAct {
     /// The command menu as the outbox, read again from the service.
@@ -278,7 +276,6 @@ pub struct ZoneStep {
 }
 
 /// One time the menu offers: its words ("Tomorrow morning") and the instant, UTC milliseconds.
-@derive(Clone)
 pub struct WhenChoice {
     label: str = ""
     at_ms: i64 = 0
@@ -329,7 +326,6 @@ pub struct OutChange {
 }
 
 /// One account's last reading of its outbox.
-@derive(Clone)
 pub struct OutListed {
     account: str = ""
     /// When (clock ms) it was last asked and last answered; 0 before.
@@ -512,7 +508,7 @@ pub fn og_ask(mut s: Shell, ask: OutAsk) {
     let now = s.clock.now_ms
     s.out.asked(ask, now)
     let tries: u8 = if reading { 1 } else { 2 }
-    s.net.queue.push(Req { kind: ReqKind.Out { ask: ask.clone() }, epoch: 0, tries })
+    request_with(mut s, ReqKind.Out { ask: ask.clone() }, tries)
 }
 
 /// Whether a reading of an account is still waiting its turn.
@@ -547,9 +543,7 @@ fn og_show(mut s: Shell) {
     }
 }
 
-fn og_composer_free(s: Shell) -> bool {
-    !s.draft.open && !s.draft.busy && !s.draft.saving && !s.draft.sending
-}
+fn og_composer_free(s: Shell) -> bool { !s.draft.open && !s.draft.busy_any() }
 
 /// A message in its hold: the notice the ordinary Send gives, with the same Undo. Over a
 /// message being written the Undo is left out, since its answer would open in that place.
@@ -639,10 +633,7 @@ fn og_taken(mut s: Shell, op: i64, edit: bool, data: std.json.Value) -> bool {
     let held_sig = ""
     if s.net.held_send == op {
         held_sig = s.net.held_signature.clone()
-        s.net.held_send = 0
-        s.net.held_draft = ""
-        s.net.held_signature = ""
-        if s.notice.does == NoticeDo.UndoSend { s.notice.on = false }
+        clear_held_send(mut s, op, true)
     }
     let draft = word(data, "id")
     if draft == "" {
@@ -694,6 +685,8 @@ pub fn og_answer(mut s: Shell, ask: OutAsk, tag: str, data: std.json.Value) -> b
             if tag != "Submission" { return false }
             let .Some(it) = out_item(data) else { return false }
             if it.draft != s.draft.id { return false }
+            s.draft.done_after_send = false
+            s.draft.follow_ms = 0
             let held_sig = if signature_attached(s) { s.draft.signature.clone() } else { "" }
             s.draft.sending = false
             red_put_away(mut s, false)
@@ -880,11 +873,7 @@ pub fn og_changed(mut s: Shell, change: std.json.Value) {
     let follow_read = state_name == "accepted" && rk_follow_pending(s, id)
     if s.out.change(ch, now) || follow_read { og_ask(mut s, .Read { op: id }) }
     if state == OutState.Unconfirmed {
-        if id == s.net.held_send {
-            s.net.held_send = 0
-            s.net.held_draft = ""
-            s.net.held_signature = ""
-        }
+        clear_held_send(mut s, id, false)
         s.say("Crypt isn't sure a message was sent.", .Warn, "Outbox", .Outbox, 8000)
     } else if id != s.net.held_send && state == OutState.Rejected {
         // The message whose hold's notice is up is spoken for by that notice.
@@ -914,8 +903,7 @@ fn og_phase_code(p: OutPhase) -> u64 {
 pub fn og_tick(mut s: Shell, now_ms: u64) -> bool {
     // An Undo a notice offered ends: Z no longer reaches that message.
     if s.out.undo_id != 0 && now_ms >= s.out.undo_until_ms {
-        if s.net.held_send == s.out.undo_id { s.net.held_send = 0; s.net.held_draft = ""; s.net.held_signature = "" }
-        s.out.undo_id = 0
+        clear_held_send(mut s, s.out.undo_id, false)
     }
     if !s.palette.open || !og_owns(s.palette.mode) { return false }
     let asks = out_plan(s, now_ms, false)
@@ -1064,7 +1052,7 @@ fn og_release(mut s: Shell, id: i64, due: i64, confirm: bool) {
     let release = post.DeliveryPick { id, account: it.account.clone(), due_ms: due }
     let ask = OutAsk.Drive { op: id }
     s.out.asked(ask, s.clock.now_ms)
-    s.net.queue.push(Req { kind: .Out { ask }, tries: 2, release: .Some(release) })
+    request_release(mut s, .Out { ask }, release)
     s.say("Sending…", .Quiet, "", .Nothing, 4000)
 }
 
@@ -1181,7 +1169,7 @@ fn og_later(mut s: Shell, at_ms: i64) {
 }
 
 /// Every `OutAct` (`reduce`).
-pub fn og_reduce(mut s: Shell, act: OutAct) -> ui.Cmd<Act> {
+pub fn og_reduce(mut s: Shell, act: OutAct) -> Cmd<Act> {
     match act {
         .Open => og_open(mut s)
         .Pick { id } => og_pick(mut s, id)
@@ -1202,5 +1190,5 @@ pub fn og_reduce(mut s: Shell, act: OutAct) -> ui.Cmd<Act> {
         .CheckTest { id } => cd_confirm(mut s, id)
         .CancelTest { id } => cd_cancel(mut s, id)
     }
-    ui.Cmd<Act>.None
+    Cmd<Act>.None
 }

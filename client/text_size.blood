@@ -1,6 +1,6 @@
 /// The text size a person can choose, from the Rust app (its settings.rs `TextSize`): 90%,
 /// 100% as the app comes, 110% and 125%. A size is the window's own scale
-/// (`ui.WindowShell.set_ui_scale`), so everything in the window grows by it together: the
+/// (`ui.Window.set_ui_scale`), so everything in the window grows by it together: the
 /// type, the rows, the sheets, the fields, the message's editor and where the pointer is.
 /// Nothing here or anywhere else scales a font by itself. Here are the sizes' names and ids,
 /// the reducer, what the settings file keeps, and what a host does with a size: `text_size_turn`
@@ -80,7 +80,6 @@ pub fn TextSize.step(t: TextSize, up: bool) -> TextSize {
 }
 
 /// The person's own choice of a size (Settings, the command menu, the keys).
-@derive(Clone)
 pub enum TextSizeAct {
     /// This size.
     Set { which: TextSize }
@@ -121,9 +120,9 @@ pub fn text_size_load(mut p: Prefs, v: std.json.Value) {
 /// would carry a page a quarter further than the fingers went. The deltas are divided here
 /// once, before anything reads them (host.blood `route`), so the list, Files, the sheets and
 /// the three editors all take the same event. Any other event is passed as it came.
-pub fn text_size_scroll(ev: ui.HostEvent, scale: f32) -> ui.HostEvent {
-    if ev.kind != ui.EV_SCROLL || !(scale > 0.0) || scale == 1.0 { return ev }
-    ui.HostEvent { kind: ev.kind, mods: ev.mods, a: ts_delta(ev.a, scale), b: ts_delta(ev.b, scale), t_ns: ev.t_ns }
+pub fn text_size_scroll(ev: ui.engine.HostEvent, scale: f32) -> ui.engine.HostEvent {
+    if ev.kind != ui.engine.EV_SCROLL || !(scale > 0.0) || scale == 1.0 { return ev }
+    ui.engine.HostEvent { kind: ev.kind, mods: ev.mods, a: ts_delta(ev.a, scale), b: ts_delta(ev.b, scale), t_ns: ev.t_ns }
 }
 
 /// A delta in sixteenths of a point over `scale`, to the nearest sixteenth. One that moved
@@ -145,7 +144,7 @@ pub fn text_size_controls_end(scale: f32) -> f32 {
 }
 
 /// The host's scale in thousandths, as the sizes count it. One that is no scale counts as 100%.
-fn ts_host_milli(sh: ui.WindowShell) -> u64 needs { ui.WindowHost } {
+fn ts_host_milli(sh: ui.Window) -> u64 needs { ui.WindowHost } {
     let scale = sh.ui_scale()
     if !(scale >= 0.01) || scale > 100.0 { return 1000 }
     (scale * 1000.0 + 0.5).to_u64()
@@ -162,7 +161,7 @@ fn ts_point(at: f32, ratio: f32) -> f32 {
 /// out for the new scale, and the pointer where it now is in those points: a host divides the
 /// pointer by the scale and says nothing while it rests, so what was last seen of it is the
 /// old scale's. It is set, never sent: a move is the person's own.
-fn ts_reflow(mut s: Shell, mut w: ui.slab.Window<Act>, width: f32, height: f32, ratio: f32) {
+fn ts_reflow(mut s: Shell, mut w: ui.Scene<Act>, width: f32, height: f32, ratio: f32) {
     resize(mut s, width, height)
     w.input(mut s, .Resize { width, height })
     s.pointer_x = ts_point(s.pointer_x, ratio)
@@ -189,7 +188,7 @@ fn ts_reflow(mut s: Shell, mut w: ui.slab.Window<Act>, width: f32, height: f32, 
 /// resize the window instead, telling nobody; given the points the old window holds at the
 /// new scale they put the window back, which is the same zoom in place. They count whole
 /// points and none under the smallest size, and scale that smallest size themselves.
-pub fn text_size_turn(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell) -> bool needs { ui.WindowHost } {
+pub fn text_size_turn(mut s: Shell, mut w: ui.Scene<Act>, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
     if !s.text_size_offered { return false }
     let wanted = s.prefs.text_size.milli()
     let prior = ts_host_milli(sh)
@@ -229,7 +228,7 @@ pub fn text_size_turn(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.Windo
 /// in place keeps its own. `width` by `height` is the launch's size in points; at 100% they
 /// are the frame's again. A capture at 100% asks the host for nothing but its scale, and is
 /// the frame it always was.
-pub fn text_size_capture(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell, width: u64, height: u64) needs { ui.WindowHost } {
+pub fn text_size_capture(mut s: Shell, mut w: ui.Scene<Act>, mut sh: ui.Window, width: u64, height: u64) needs { ui.WindowHost } {
     if !s.text_size_offered { return }
     let wanted = s.prefs.text_size.milli()
     let prior = ts_host_milli(sh)

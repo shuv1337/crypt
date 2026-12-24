@@ -9,9 +9,9 @@ const B64_DIGITS: [u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvw
 /// and 255 for any other byte.
 pub fn b64_val(b: u8) -> u8 {
     match b {
-        'A'..='Z' => b - 'A'
-        'a'..='z' => b - 'a' + 26
-        '0'..='9' => b - '0' + 52
+        _rp if (_rp >= 'A' && _rp <= 'Z') => b - 'A'
+        _rp if (_rp >= 'a' && _rp <= 'z') => b - 'a' + 26
+        _rp if (_rp >= '0' && _rp <= '9') => b - '0' + 52
         '+' => 62
         '-' => 62
         '/' => 63

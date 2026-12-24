@@ -195,7 +195,7 @@ pub fn beacon_body(subject: str, preview: str) -> str {
     let head_end = clean.len()
     let over = false
     for i in 0..clean.len() {
-        if !ui.utf8_is_cont(clean.byte(i)) {
+        if ui.utf8_is_lead(clean.byte(i)) {
             if scalars == 140 {
                 head_end = i
                 over = true

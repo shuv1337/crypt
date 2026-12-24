@@ -87,7 +87,9 @@ priv fn org_lt_bring(mut db: sqlite.Db, account: str, thread: str, label: str, d
 /// back to the inbox, as read as they were, and the row goes. False when it is not snoozed
 /// (no 'away' row): nothing changes. Bumps as its store actions do.
 pub fn org_snooze_end(mut db: sqlite.Db, account: str, thread: str, now_ms: u64) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
-    let row: Option<str> = find_text(mut db, "SELECT label FROM org_snoozes WHERE account = ?1 AND thread = ?2 AND state = 'away'",
+    let row: Option<str> = find_text(mut db, "SELECT z.label FROM org_snoozes z
+        JOIN threads t ON t.account = z.account AND t.id = z.thread AND t.messages > 0
+        WHERE z.account = ?1 AND z.thread = ?2 AND z.state = 'away'",
         [.Text(account.clone()), .Text(thread.clone())])?
     let .Some(label) = row else { return false }
     let _ = org_lt_bring(mut db, account, thread, label, false, now_ms)?
@@ -165,6 +167,7 @@ pub fn org_snoozes(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out
     let _ = now_ms
     let account: sqlite.Value = org_lt_account(args)?
     let st = db.prepare("SELECT z.account, z.thread, z.until_ms, z.at_ms, z.label FROM org_snoozes z
+        JOIN threads t ON t.account = z.account AND t.id = z.thread AND t.messages > 0
         WHERE z.state = 'away' AND (?1 IS NULL OR z.account = ?1)
             AND NOT EXISTS (SELECT 1 FROM slots s WHERE s.mailbox = z.account || ':inbox'
                 AND s.account = z.account AND s.thread = z.thread)
@@ -249,6 +252,7 @@ pub fn org_later_tick(mut db: sqlite.Db, now_ms: u64) -> u64 needs { sqlite.Sqli
     {
         // Take one snapshot before changing any slots. End those already back first.
         let st = db.prepare("SELECT z.account, z.thread, z.label FROM org_snoozes z
+            JOIN threads t ON t.account = z.account AND t.id = z.thread AND t.messages > 0
             LEFT JOIN slots s ON s.mailbox = z.account || ':inbox' AND s.account = z.account AND s.thread = z.thread
             WHERE z.state = 'away' AND (s.thread IS NOT NULL OR z.until_ms <= ?1)
             ORDER BY s.thread IS NULL, z.until_ms, z.account, z.thread")?
@@ -269,8 +273,10 @@ pub fn org_later_tick(mut db: sqlite.Db, now_ms: u64) -> u64 needs { sqlite.Sqli
             AND m.from_me = 0 AND m.date > org_followups.after_ms)", [.UInt(now_ms), .Int(ORG_DAY_MS * 30)])?
     let waiting: Vec<Key> = []
     {
-        let st = db.prepare("SELECT account, thread FROM org_followups WHERE state = 'waiting' AND until_ms <= ?1
-            ORDER BY until_ms, account, thread")?
+        let st = db.prepare("SELECT f.account, f.thread FROM org_followups f
+            JOIN threads t ON t.account = f.account AND t.id = f.thread AND t.messages > 0
+            WHERE f.state = 'waiting' AND f.until_ms <= ?1
+            ORDER BY f.until_ms, f.account, f.thread")?
         defer { let _ = try st.close() }
         st.bind_u64(1, now_ms)?
         while st.step()? {
@@ -282,8 +288,12 @@ pub fn org_later_tick(mut db: sqlite.Db, now_ms: u64) -> u64 needs { sqlite.Sqli
     }
     // What is still due now was refused just now: it is looked at again a minute from this
     // look (`org_later_next`), so a conversation that cannot come back never spins the timer.
-    let stuck: bool = has_row(mut db, "SELECT 1 FROM org_snoozes WHERE state = 'away' AND until_ms <= ?1
-        UNION ALL SELECT 1 FROM org_followups WHERE state = 'waiting' AND until_ms <= ?1 LIMIT 1", [.UInt(now_ms)])?
+    let stuck: bool = has_row(mut db, "SELECT 1 FROM org_snoozes z
+            JOIN threads t ON t.account = z.account AND t.id = z.thread AND t.messages > 0
+            WHERE z.state = 'away' AND z.until_ms <= ?1
+        UNION ALL SELECT 1 FROM org_followups f
+            JOIN threads t ON t.account = f.account AND t.id = f.thread AND t.messages > 0
+            WHERE f.state = 'waiting' AND f.until_ms <= ?1 LIMIT 1", [.UInt(now_ms)])?
     org_lt_looked(mut db, if stuck { now_ms.to_i64() } else { 0 })?
     n
 }
@@ -313,15 +323,15 @@ pub fn org_later_now(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut o
 /// else comes due if that is sooner: never at once, whatever its own time.
 pub fn org_later_next(mut db: sqlite.Db) -> Option<i64> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
     let soonest: Option<i64> = find_int(mut db, "SELECT min(due) FROM (
-        SELECT min(until_ms) AS due FROM org_snoozes WHERE state = 'away'
-        UNION ALL SELECT min(until_ms) FROM org_followups WHERE state = 'waiting')", [])?
+        SELECT min(z.until_ms) AS due FROM org_snoozes z JOIN threads t ON t.account = z.account AND t.id = z.thread AND t.messages > 0 WHERE z.state = 'away'
+        UNION ALL SELECT min(f.until_ms) FROM org_followups f JOIN threads t ON t.account = f.account AND t.id = f.thread AND t.messages > 0 WHERE f.state = 'waiting')", [])?
     let .Some(at) = soonest else { return .None }
     let looked: i64 = get_int(mut db, "SELECT n FROM meta WHERE k = 'org_looked'", [])?
     if looked == 0 || at > looked { return .Some(at) }
     let retry: i64 = looked + ORG_MINUTE_MS
     let later: Option<i64> = find_int(mut db, "SELECT min(due) FROM (
-        SELECT min(until_ms) AS due FROM org_snoozes WHERE state = 'away' AND until_ms > ?1
-        UNION ALL SELECT min(until_ms) FROM org_followups WHERE state = 'waiting' AND until_ms > ?1)", [.Int(looked)])?
+        SELECT min(z.until_ms) AS due FROM org_snoozes z JOIN threads t ON t.account = z.account AND t.id = z.thread AND t.messages > 0 WHERE z.state = 'away' AND z.until_ms > ?1
+        UNION ALL SELECT min(f.until_ms) FROM org_followups f JOIN threads t ON t.account = f.account AND t.id = f.thread AND t.messages > 0 WHERE f.state = 'waiting' AND f.until_ms > ?1)", [.Int(looked)])?
     match later {
         .Some(t) => .Some(std.num.min<i64>(t, retry)),
         .None => .Some(retry),
@@ -404,7 +414,8 @@ pub fn org_follow_ups(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut 
     let _ = now_ms
     let account: sqlite.Value = org_lt_account(args)?
     let st = db.prepare("SELECT f.account, f.thread, f.after_ms, f.until_ms, f.at_ms, f.state, f.returned_ms
-        FROM org_followups f WHERE (?1 IS NULL OR f.account = ?1) AND f.state IN ('waiting', 'returned')
+        FROM org_followups f JOIN threads t ON t.account = f.account AND t.id = f.thread AND t.messages > 0
+        WHERE (?1 IS NULL OR f.account = ?1) AND f.state IN ('waiting', 'returned')
             AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.account = f.account AND m.thread = f.thread
                 AND m.from_me = 0 AND m.date > f.after_ms)
         ORDER BY f.until_ms, f.account, f.thread")?

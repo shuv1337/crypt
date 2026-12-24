@@ -82,6 +82,7 @@ priv struct q_OutBox {
     parent: str
     leaf: str
     depth: i64
+    delimiter: str = "/"
 }
 
 @derive(Copy, Eq)
@@ -534,6 +535,7 @@ priv fn q_write_box(b: q_OutBox, mut out: Out) {
     }
     out.field_text("leaf", b.leaf)
     out.field_int("depth", b.depth)
+    if b.delimiter != "/" { out.field_text("delimiter", b.delimiter) }
     out.field_bool("hidden", false)
     out.field_text("backfill", "Complete")
     out.field_bool("assigned", b.assigned)
@@ -657,6 +659,7 @@ pub fn q_directory(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out
     let boxes: Vec<q_OutBox> = []
     let acct_labels: Vec<Vec<str>> = []
     let assigned = filing_assigned(mut db)?
+    let delims = filing_delimiters(mut db)?
     let imap_accounts: Map<str, bool> = Map.new()
 
     for a in accounts {
@@ -728,35 +731,11 @@ pub fn q_directory(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out
         for cb in custom_boxes {
             let tot: i64 = box_totals.lookup(cb.id) ?? 0
             let unr: i64 = box_unreads.lookup(cb.id) ?? 0
-            let parent_id: str = ""
-            let parent_slash: u64 = 0
-            let depth: i64 = 0
-            let pos: u64 = 1
-            while pos < cb.name.len() {
-                if cb.name.byte(pos) == '/' {
-                    let prefix: str = cb.name[0..pos].clone()
-                    if label_by_name.lookup(prefix) is .Some(anc_id) {
-                        parent_id = anc_id
-                        parent_slash = pos
-                        depth += 1
-                    }
-                }
-                pos += 1
-            }
-            let leaf: str = if depth > 0 {
-                cb.name[parent_slash + 1..cb.name.len()].clone()
-            } else {
-                cb.name.clone()
-            }
+            let delim: str = delims.lookup(cb.id) ?? "/"
+            let (parent_id, leaf, depth) = filing_split_parent(cb.name, delim, label_by_name)
             boxes.push(q_OutBox {
-                account: cb.account.clone(),
-                id: cb.id.clone(),
-                name: cb.name.clone(),
-                role: "custom",
-                count: q_Count { total: tot, unread: unr },
-                parent: parent_id,
-                leaf,
-                depth,
+                account: cb.account.clone(), id: cb.id.clone(), name: cb.name.clone(), role: "custom",
+                count: q_Count { total: tot, unread: unr }, parent: parent_id, leaf, depth, delimiter: delim,
             })
         }
     }
@@ -766,8 +745,8 @@ pub fn q_directory(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out
     out.obj()
     out.field_bool("keep_draft_copy", true)
     out.field_bool("repairing", false)
-    let live = path_state(mut db)?
-    out.field_text("network", live.path)
+    let live = path_state(db)
+    out.field_text("network", live.path.word())
     out.field_bool("download_anyway", live.override_on)
     out.field_bool("auto_images", detail_setting(mut db, DETAIL_AUTO_IMAGES)?)
     out.field_bool("disk_full", false)
@@ -809,7 +788,7 @@ pub fn q_directory(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out
         out.field_int("of_about", n_msgs)
         out.field_null("eta")
         if options.remote && live.limited() && (a.caught_up == 0 || a.caught_up < a.streams) {
-            out.field_text("paused", if live.path == "Constrained" { "lowDataMode" } else { "meteredNetwork" })
+            out.field_text("paused", if live.path == .Constrained { "lowDataMode" } else { "meteredNetwork" })
         } else { out.field_null("paused") }
         out.field_null("missing_since")
         out.end_obj()
@@ -897,7 +876,7 @@ pub fn q_directory(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out
 
         out.key("prefetch")
         out.obj()
-        out.field_text("path", if live.override_on && (live.path == "Metered" || live.path == "Constrained") { "Unmetered" } else { live.path })
+        out.field_text("path", if live.override_on && (live.path == .Metered || live.path == .Constrained) { "Unmetered" } else { live.path.word() })
         out.field_int("targets", 0)
         out.field_int("ready", 0)
         out.field_int("messages", 0)

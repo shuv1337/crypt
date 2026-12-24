@@ -17,7 +17,7 @@ pub fn init_transfer_options(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails
 
 pub fn transfer_options(mut db: sqlite.Db, account: str, send: bool, write: bool)
     needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
-    db.exec("BEGIN IMMEDIATE")?
+    tr_begin(mut db, true)?
     errdefer rollback_quiet(mut db)
     let _ = remote_gate(mut db, account)?
     exec(mut db, "INSERT INTO transfer_options(account, queue_mail, write_mail) VALUES(?1, ?2, ?3)
@@ -27,7 +27,7 @@ pub fn transfer_options(mut db: sqlite.Db, account: str, send: bool, write: bool
     let changed = db.changes() != 0
     let withdrawn = if !write { dj_withdraw(mut db, account, 0)? } else { 0u64 }
     if changed || withdrawn != 0 { let _ = bump(mut db)? }
-    db.exec("COMMIT")?
+    tr_commit(mut db)?
 }
 
 pub struct TransferOptions {

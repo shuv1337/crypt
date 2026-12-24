@@ -77,8 +77,8 @@ priv fn prepared_input(command: str, args: std.json.Value) -> PreparedImap fails
 priv fn prepared_dial(mut db: sqlite.Db, login: SignIn)
     needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { post.Fault, sqlite.SqliteError, provider.ProviderError } {
-    let path = post.path_state(mut db)?
-    if path.path == "Offline" { fail post.offline() }
+    let path = post.path_state(db)
+    if path.offline() { fail post.offline() }
     if path.limited() { fail post.refusal("Unavailable", "limitedNetwork") }
     let server = provider.MailServer { host: login.host.clone(), port: login.port }
     let auth = login_auth(login.username, login.secret, false)
@@ -87,7 +87,7 @@ priv fn prepared_dial(mut db: sqlite.Db, login: SignIn)
 }
 
 priv fn prepared_add(mut db: sqlite.Db, mut sessions: Vec<SignIn>, move entry: PreparedImap) -> str
-    needs { sqlite.SqliteSys, std.sys.Time } fails { post.Fault, sqlite.SqliteError } {
+    needs { sqlite.SqliteSys, std.sys.Clock } fails { post.Fault, sqlite.SqliteError } {
     if sessions.len() >= LOGIN_LIMIT { return "{\"err\":\"Full\"}" }
     if post.account_exists(mut db, entry.remote.account)? { fail post.stale() }
     let _ = post.account_put(mut db, entry.remote, wall_ms())?
@@ -96,7 +96,7 @@ priv fn prepared_add(mut db: sqlite.Db, mut sessions: Vec<SignIn>, move entry: P
 }
 
 priv fn prepared_command(mut db: sqlite.Db, mut sessions: Vec<SignIn>, mut pending: Vec<PreparedImap>, name: str, args: std.json.Value) -> str
-    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time, std.sys.Random }
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Random }
     fails { post.Fault, sqlite.SqliteError, provider.ProviderError } {
     let now = std.sys.Clock.now()
     let wall = wall_ms()
@@ -145,7 +145,7 @@ priv fn prepared_command(mut db: sqlite.Db, mut sessions: Vec<SignIn>, mut pendi
 }
 
 fn setup_stdio(mut db: sqlite.Db, mut sessions: Vec<SignIn>, mut pending: Vec<PreparedImap>, command: str) -> Option<str>
-    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time, std.sys.Random } {
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Random } {
     let c = std.json.Cursor.new(command)
     let .Some(f) = (c.next_field() ?? .None) else { return .None }
     if !(f.key_eq("Test") || f.key_eq("Add") || f.key_eq("PrepareImap") || f.key_eq("AddPrepared") ||

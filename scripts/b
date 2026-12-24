@@ -1,50 +1,54 @@
 #!/bin/sh
-# Run the same Blood SDK used by the desktop UI and websocket packages.
+# Run the pinned public Blood 0.0.21 toolchain (installed via scripts/install-toolchain.sh).
 set -eu
 root=$(CDPATH='' cd -- "$(dirname "$0")/.." && pwd)
 cd "$root"
-slack=${BLOOD_SLACK:-"$root/../blood-slack"}
 if [ -n "${BLOOD_SDK:-}" ]; then
     sdk=$BLOOD_SDK
-elif [ -x "$root/.toolchain/blood-3e3a92ed-6ad85ad3a/bin/blood" ]; then
-    sdk="$root/.toolchain/blood-3e3a92ed-6ad85ad3a"
 else
-    sdk="$slack/.toolchain/blood-3e3a92ed-6ad85ad3a"
+    sdk="$root/.toolchain/blood-0.0.21"
 fi
 blood=$sdk/bin/blood
 if [ ! -x "$blood" ] || [ ! -d "$sdk/bin/std-store" ]; then
-    echo 'Set BLOOD_SDK to the Blood 0.0.4 SDK (bin/blood, bin/std-store and pkg).' >&2
+    echo 'Run `bash scripts/install-toolchain.sh` or set BLOOD_SDK to the Blood 0.0.21 SDK.' >&2
     exit 1
 fi
 case "$("$blood" --version)" in
-    'blood 0.0.4 (#3e3a92ed,'*) ;;
-    *) echo 'Crypt requires the 3e3a92ed toolchain.' >&2; exit 1 ;;
+    'blood 0.0.21 (#6a1e4800,'*) ;;
+    *) echo 'Crypt requires Blood 0.0.21 (#6a1e4800).' >&2; exit 1 ;;
 esac
 
-mkdir -p .blood libs
-if [ ! -e pkg ]; then
-    [ -d "$sdk/pkg/ui" ] && [ -d "$sdk/pkg/sqlite" ] || {
-        echo 'The Blood SDK is missing ui or sqlite.' >&2; exit 1
+mkdir -p .blood
+need_pkg=0
+if [ ! -d pkg/ui ] || [ ! -d pkg/http ]; then
+    need_pkg=1
+elif [ -f "$sdk/pkg/.stamp" ]; then
+    if [ ! -f pkg/.stamp ] || ! cmp -s "$sdk/pkg/.stamp" pkg/.stamp; then
+        need_pkg=1
+    fi
+fi
+if [ "$need_pkg" -ne 0 ]; then
+    [ -d "$sdk/pkg/ui" ] && [ -d "$sdk/pkg/http" ] || {
+        echo 'The Blood SDK is missing pkg/ui or pkg/http.' >&2; exit 1
     }
     staging=$(mktemp -d .blood/sdk.XXXXXXXX)
+    trap 'chmod -R u+w "$staging" 2>/dev/null || true; rm -rf "$staging"' EXIT
     cp -R "$sdk/pkg" "$staging/pkg"
-    mv "$staging/pkg" pkg
+    if [ -e pkg ]; then
+        old=$(mktemp -d .blood/pkg-old.XXXXXXXX)
+        rmdir "$old"
+        mv pkg "$old"
+        if ! mv "$staging/pkg" pkg; then mv "$old" pkg || true; exit 1; fi
+        chmod -R u+w "$old" 2>/dev/null || true
+        rm -rf "$old"
+    else
+        mv "$staging/pkg" pkg
+    fi
     rmdir "$staging"
+    trap - EXIT
 fi
-if [ ! -e libs/ws ]; then
-    [ -f "$slack/libs/ws/package.blood" ] || {
-        echo 'Set BLOOD_SLACK to the Blood Slack checkout containing libs/ws.' >&2; exit 1
-    }
-    staging=$(mktemp -d .blood/ws.XXXXXXXX)
-    cp -R "$slack/libs/ws" "$staging/ws"
-    mv "$staging/ws" libs/ws
-    rmdir "$staging"
-fi
-# The WS client is not yet packaged in the SDK. Refuse to build against drift.
-digest=$(cd libs/ws && shasum -a 256 client.blood codec.blood types.blood package.blood |
-    shasum -a 256 | cut -d ' ' -f 1)
-if [ "$digest" != 57eae104fd80ffe17a89e1775f9dd53f583e19c8203eb80a2b7198b24ec3e99a ]; then
-    echo 'Use libs/ws from blood-slack revision 2ddfebd135bd342f4aaa50497e1142c2d270b05a.' >&2
+if ! grep -Fq 'pub fn http.Reader.head_cloned(' pkg/http/h1/fetch.blood 2>/dev/null; then
+    echo 'pkg/http/h1/fetch.blood is missing the Crypt Reader helper patch; run `bash scripts/install-toolchain.sh --force`.' >&2
     exit 1
 fi
 exec "$blood" --db "$root/.blood/store" "$@"

@@ -7,7 +7,7 @@
 namespace post
 
 /// One provider copy the provider just confirmed, as the projection reads it.
-@derive(Eq, Clone)
+@derive(Eq)
 pub struct EvidenceFact {
     /// The message it is a copy of (`messages.rid`).
     rid: i64
@@ -21,7 +21,7 @@ pub struct EvidenceFact {
 
 /// One registered place of the account (`places`): its key, its role word (inbox, sent, drafts,
 /// trash, junk, archive, custom) and the local mailbox its mail is filed in ("" for none).
-@derive(Eq, Clone)
+@derive(Eq)
 pub struct EvidencePlace {
     key: str
     role: str
@@ -29,14 +29,14 @@ pub struct EvidencePlace {
 }
 
 /// How many of a conversation's messages the provider holds in one local mailbox.
-@derive(Eq, Clone)
+@derive(Eq)
 pub struct EvidenceBox {
     mailbox: str
     members: u64
 }
 
 /// The provider's view of one conversation: the numbers of the wire's `Probed`.
-@derive(Eq, Clone)
+@derive(Eq)
 pub struct EvidenceView {
     boxes: Vec<EvidenceBox> = []
     members: u64 = 0

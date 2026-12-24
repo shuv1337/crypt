@@ -25,24 +25,24 @@ pub fn Widths.clear(mut w: Widths) {
 }
 
 /// The width of `text` in one face at one size, asked of `m` only the first time.
-pub fn Widths.of<M: Measure>(mut w: Widths, m: M, text: [u8], slot: u8, px: f32) -> f32 {
+pub fn Widths.of(mut w: Widths, text: [u8], slot: u8, px: f32) -> f32 needs { Measure } {
     if text.len == 0 || !(px > 0.0) { return 0.0 }
     let key = std.hash.wyhash(text, mea_seed(slot, px)) | 1
     if w.find(key) is .Some(v) { return v }
-    let v = Measure.width(m, text, slot, px)
+    let v = Measure.width(text, slot, px)
     w.keep(key, v)
     v
 }
 
 /// How much nearer the characters `text[a..b]` and `text[b..c]` stand together than their widths say: below 0
 /// when they do. Kept like a width, under a key of its own.
-pub fn Widths.kern<M: Measure>(mut w: Widths, m: M, text: str, a: u64, b: u64, c: u64, slot: u8, px: f32) -> f32 {
+pub fn Widths.kern(mut w: Widths, text: str, a: u64, b: u64, c: u64, slot: u8, px: f32) -> f32 needs { Measure } {
     // Two ideographs never do, and there are too many pairs of them to keep.
     let square = text.byte(a) >= 0xe4 && text.byte(a) <= 0xe9 && text.byte(b) >= 0xe4 && text.byte(b) <= 0xe9
     if square || !(px > 0.0) { return 0.0 }
     let key = std.hash.wyhash(text[a..c], mea_seed(slot, px) | (1 << 63)) | 1
     if w.find(key) is .Some(v) { return v }
-    let v = Measure.width(m, text[a..c], slot, px) - w.of(m, text[a..b], slot, px) - w.of(m, text[b..c], slot, px)
+    let v = Measure.width(text[a..c], slot, px) - w.of(text[a..b], slot, px) - w.of(text[b..c], slot, px)
     w.keep(key, v)
     v
 }
@@ -68,7 +68,7 @@ priv fn Widths.keep(mut w: Widths, key: u64, v: f32) {
 }
 
 /// What the text of one style needs of a line.
-priv fn mea_strut<M: Measure>(s: Style, faces: Faces, m: M) -> Strut {
+priv fn mea_strut(s: Style, faces: Faces) -> Strut needs { Measure } {
     let slot = face_slot(faces, s.family, s.weight, s.italic)
     if !(s.size > 0.0) {
         // Text of no size still has a line of the height its style states.
@@ -76,7 +76,7 @@ priv fn mea_strut<M: Measure>(s: Style, faces: Faces, m: M) -> Strut {
         let up = std.f32.floor(line / 2.0)
         return Strut { slot, above: up, below: line - up }
     }
-    let k = Measure.metrics(m, slot, s.size)
+    let k = Measure.metrics(slot, s.size)
     let line = match s.line {
         .Normal => k.normal
         // By the percentage as it was written, for 1.05 times 40 is 42 and not a hair less; and here Chrome cuts off what it
@@ -90,12 +90,12 @@ priv fn mea_strut<M: Measure>(s: Style, faces: Faces, m: M) -> Strut {
 
 /// The width of the space `text[at..end]` between two words of the stretch `start..stop`. Fonts kern it with
 /// the characters beside it (Arial's "A", Lato's comma), so it is measured with each of them.
-pub fn space_width<M: Measure>(mut w: Widths, m: M, text: str, at: u64, end: u64, start: u64, stop: u64, slot: u8, px: f32) -> f32 {
-    let plain = w.of(m, text[at..end], slot, px)
+pub fn space_width(mut w: Widths, text: str, at: u64, end: u64, start: u64, stop: u64, slot: u8, px: f32) -> f32 needs { Measure } {
+    let plain = w.of(text[at..end], slot, px)
     if end > at + 1 { return plain }
     let v = plain
-    if at > start && text.byte(at - 1) < 128 { v += w.kern(m, text, at - 1, at, end, slot, px) }
-    if end < stop && text.byte(end) < 128 { v += w.kern(m, text, at, end, end + 1, slot, px) }
+    if at > start && text.byte(at - 1) < 128 { v += w.kern(text, at - 1, at, end, slot, px) }
+    if end < stop && text.byte(end) < 128 { v += w.kern(text, at, end, end + 1, slot, px) }
     v
 }
 
@@ -104,7 +104,7 @@ pub fn space_width<M: Measure>(mut w: Widths, m: M, text: str, at: u64, end: u64
 /// space, as in Chrome, and never drawn: another font's is wider.
 pub fn no_narrow_space(family: u16) -> bool {
     match family_of(family) {
-        1 | 4 | 7 | 8 | 9 | 11 | 23 | 26 | 33..=40 | 43 | 44 | 46 | 47 => true
+        _rp if _rp == 1 || _rp == 4 || _rp == 7 || _rp == 8 || _rp == 9 || _rp == 11 || _rp == 23 || _rp == 26 || (_rp >= 33 && _rp <= 40) || _rp == 43 || _rp == 44 || _rp == 46 || _rp == 47 => true
         _ => false
     }
 }
@@ -114,10 +114,10 @@ pub fn no_narrow_space(family: u16) -> bool {
 priv const MEA_LONG: f32 = 160.0
 
 /// The width of the narrow space `text[a..e]` in a face that has none: half a space, kerned like a whole one.
-priv fn mea_narrow<M: Measure>(mut w: Widths, m: M, text: str, a: u64, e: u64, start: u64, end: u64, slot: u8, px: f32) -> f32 {
-    let v = w.of(m, " ", slot, px) / 2.0
-    if a > start && text.byte(a - 1) < 128 { v += w.kern(m, "${text[a - 1..a]} ", 0, 1, 2, slot, px) }
-    if e < end && text.byte(e) < 128 { v += w.kern(m, " ${text[e..e + 1]}", 0, 1, 2, slot, px) }
+priv fn mea_narrow(mut w: Widths, text: str, a: u64, e: u64, start: u64, end: u64, slot: u8, px: f32) -> f32 needs { Measure } {
+    let v = w.of(" ", slot, px) / 2.0
+    if a > start && text.byte(a - 1) < 128 { v += w.kern("${text[a - 1..a]} ", 0, 1, 2, slot, px) }
+    if e < end && text.byte(e) < 128 { v += w.kern(" ${text[e..e + 1]}", 0, 1, 2, slot, px) }
     v
 }
 
@@ -150,7 +150,7 @@ pub fn spaced_count(s: str) -> f32 {
 
 /// Gives the pieces of text box `b` their widths, and a long one that may be cut its offsets. `start..end` is the
 /// text it is set together with: its own, with that of the boxes beside it that are `mea_joined`.
-priv fn mea_text<M: Measure>(mut t: Tree, b: u64, start: u64, end: u64, mut w: Widths, m: M) {
+priv fn mea_text(mut t: Tree, b: u64, start: u64, end: u64, mut w: Widths) needs { Measure } {
     let x = t.boxes[b]
     let s = t.styles[x.style.to_u64()]
     let slot = t.struts[x.style.to_u64()].slot
@@ -164,18 +164,18 @@ priv fn mea_text<M: Measure>(mut t: Tree, b: u64, start: u64, end: u64, mut w: W
         if (p.flags & PIECE_HANG) != 0 { extra += s.word * p.len.to_f32() }
         // A tab is as wide as eight spaces; how much of that is left where it stands is its line's to say.
         let tab = (p.flags & PIECE_HANG) != 0 && t.text.byte(a) == '\t'
-        let v = if tab { w.of(m, " ", slot, s.size) * 8.0 } else if no_narrow_space(s.family) && t.text[a..e] == "\u{202f}" { mea_narrow(mut w, m, t.text, a, e, start, end, slot, s.size) + extra } else { w.of(m, t.text[a..e], slot, s.size) + extra }
+        let v = if tab { w.of(" ", slot, s.size) * 8.0 } else if no_narrow_space(s.family) && t.text[a..e] == "\u{202f}" { mea_narrow(mut w, t.text, a, e, start, end, slot, s.size) + extra } else { w.of(t.text[a..e], slot, s.size) + extra }
         let gap: f32 = 0.0
         if (p.flags & (PIECE_HARD | PIECE_HANG)) == 0 && e < end {
             if t.text.byte(e) == ' ' {
-                if e < stop && !(s.space is .Pre | .PreWrap) { gap = space_width(mut w, m, t.text, e, e + 1, start, end, slot, s.size) + s.letter + s.word }
+                if e < stop && !(s.space is .Pre | .PreWrap) { gap = space_width(mut w, t.text, e, e + 1, start, end, slot, s.size) + s.letter + s.word }
             } else if (p.flags & PIECE_END) != 0 && t.text.byte(e) == 194 && t.text.byte(e + 1) == 160 && i + 1 < (x.pieces.at + x.pieces.n).to_u64() && t.pieces[i + 1].at.to_u64() == e + 2 {
                 // Parted at a no-break space, for a page to fit (page.blood).
-                gap = w.of(m, t.text[e..e + 2], slot, s.size) + s.letter
+                gap = w.of(t.text[e..e + 2], slot, s.size) + s.letter
             } else if p.len > 0 && t.text.byte(e) != '\t' && t.text.byte(e) != '\n' {
                 // The next piece follows at once: how much nearer it stands for that.
                 let z = std.text.char_start_before(t.text, e)
-                gap = lesser(0.0, w.kern(m, t.text, z, e, std.num.min<u64>(e + paper.char_len(t.text.byte(e)), end), slot, s.size))
+                gap = lesser(0.0, w.kern(t.text, z, e, std.num.min<u64>(e + paper.char_len(t.text.byte(e)), end), slot, s.size))
             }
         }
         let cut: u32 = 0
@@ -191,8 +191,8 @@ priv fn mea_text<M: Measure>(mut t: Tree, b: u64, start: u64, end: u64, mut w: W
             while k < e {
                 let plain = t.text.byte(k) < 128 && (k + 1 == e || t.text.byte(k + 1) < 128)
                 let n = if plain { 1 } else { std.num.min<u64>(std.text.next_grapheme(t.text, k), e) - k }
-                sum += w.of(m, t.text[k..k + n], slot, s.size) + s.letter * spaced_count(t.text[k..k + n])
-                if k > a { sum += w.kern(m, t.text, z, k, k + n, slot, s.size) }
+                sum += w.of(t.text[k..k + n], slot, s.size) + s.letter * spaced_count(t.text[k..k + n])
+                if k > a { sum += w.kern(t.text, z, k, k + n, slot, s.size) }
                 z = k
                 k += n
                 t.cuts.push(Cut { len: (k - a).to_u32(), w: sum })
@@ -242,10 +242,10 @@ pub fn piece_cut(t: Tree, p: Piece, from: u32, room: f32) -> Cut {
 
 /// Fills `Tree.struts`, the widths and offsets of `Tree.pieces`, and `Tree.bounds`. `known` is the host's
 /// store of widths; `m` answers what is not in it.
-pub fn measure<M: Measure>(mut t: Tree, faces: Faces, mut known: Widths, m: M) {
+pub fn measure(mut t: Tree, faces: Faces, mut known: Widths) needs { Measure } {
     t.struts.clear()
     for i in 0..t.styles.len() {
-        let k = mea_strut(t.styles[i], faces, m)
+        let k = mea_strut(t.styles[i], faces)
         t.struts.push(k)
     }
     // Each text is measured once the next is known; `from` is where what it is set together with starts.
@@ -257,7 +257,7 @@ pub fn measure<M: Measure>(mut t: Tree, faces: Faces, mut known: Widths, m: M) {
             let joined = false
             if last is .Some(a) {
                 joined = mea_joined(t, a, b)
-                mea_text(mut t, a, from, if joined { x.stop } else { t.boxes[a].stop }.to_u64(), mut known, m)
+                mea_text(mut t, a, from, if joined { x.stop } else { t.boxes[a].stop }.to_u64(), mut known)
             }
             from = if joined { t.boxes[last ?? b].at.to_u64() } else { x.at.to_u64() }
             last = .Some(b)
@@ -266,9 +266,9 @@ pub fn measure<M: Measure>(mut t: Tree, faces: Faces, mut known: Widths, m: M) {
             let s = t.style_copy(b)
             let k = t.strut(b)
             let shape = std.f32.floor((std.f32.floor(k.ascent * 2.0 / 3.0) + 1.0) / 2.0) + 1.0 + s.size
-            t.pieces[x.pieces.at.to_u64()].w = if s.bullet is .Disc | .Circle | .Square { shape } else { known.of(m, marker_text(s.bullet, x.num), k.slot, s.size) }
-        } else if x.pieces.n > 0 && t.style(b).dots { t.pieces[x.pieces.at.to_u64()].w = known.of(m, "…", t.strut(b).slot, t.style(b).size) }
+            t.pieces[x.pieces.at.to_u64()].w = if s.bullet is .Disc | .Circle | .Square { shape } else { known.of(marker_text(s.bullet, x.num), k.slot, s.size) }
+        } else if x.pieces.n > 0 && t.style(b).dots { t.pieces[x.pieces.at.to_u64()].w = known.of("…", t.strut(b).slot, t.style(b).size) }
     }
-    if last is .Some(a) { mea_text(mut t, a, from, t.boxes[a].stop.to_u64(), mut known, m) }
+    if last is .Some(a) { mea_text(mut t, a, from, t.boxes[a].stop.to_u64(), mut known) }
     bound_boxes(mut t)
 }

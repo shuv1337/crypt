@@ -39,7 +39,6 @@ pub const COR_CHANGED: str = "That conversation changed. Try again."
 pub const COR_NO_FILES: str = "One sender’s files can’t be listed here."
 
 /// Someone a conversation is with.
-@derive(Clone)
 pub struct CorWho {
     /// The conversation they were read from: its account is the one whose mail is theirs here.
     key: Key = Key {}
@@ -52,7 +51,6 @@ pub struct CorWho {
 /// One step, from a row of the command menu. It names the conversation the person was read
 /// from by key and the person by address, never by a row's number: the list can be read again
 /// between a row's drawing and its press.
-@derive(Clone)
 pub enum CorStep {
     /// Files, as the files they sent.
     Files { key: Key, address: str }

@@ -29,7 +29,7 @@ pub const GMAIL_DRAFT_MAX: u64 = 4194304
 pub const GMAIL_DRAFT_PAGES: u32 = 20
 
 /// The bytes a draft copy held when the caller last read it.
-@derive(Eq, Show, Clone)
+@derive(Eq, Show)
 pub struct DraftSnapshot {
     /// How many bytes the RFC 822 message has, as read (not the server's RFC822.SIZE).
     size: u64
@@ -65,7 +65,7 @@ pub enum DraftRemoval {
 }
 
 /// A draft copy in an IMAP mailbox as the caller last knew it.
-@derive(Eq, Show, Clone)
+@derive(Eq, Show)
 pub struct ImapDraftCopy {
     /// The mailbox it is in, with the UIDVALIDITY its UID belongs to.
     place: ImapPlace
@@ -74,7 +74,7 @@ pub struct ImapDraftCopy {
 }
 
 /// What became of the copy an IMAP save replaced, once the new copy was written.
-@derive(Eq, Show, Clone)
+@derive(Eq, Show)
 pub enum DraftReplaced {
     /// There was no earlier copy.
     Nothing
@@ -90,7 +90,7 @@ pub enum DraftReplaced {
 }
 
 /// What became of saving a draft to an IMAP mailbox.
-@derive(Eq, Show, Clone)
+@derive(Eq, Show)
 pub enum ImapDraftSaved {
     /// The new copy is in the mailbox as `copy` (APPENDUID). Its snapshot is of the bytes sent.
     Saved { copy: ImapDraftCopy, replaced: DraftReplaced }
@@ -108,7 +108,7 @@ pub enum ImapDraftSaved {
 }
 
 /// A Gmail draft as the caller last knew it.
-@derive(Eq, Show, Clone)
+@derive(Eq, Show)
 pub struct GmailDraftCopy {
     /// The draft's own ID (drafts.*), which stays while the draft is edited.
     draft: str
@@ -119,7 +119,7 @@ pub struct GmailDraftCopy {
 }
 
 /// One page of drafts.list.
-@derive(Eq, Show, Clone)
+@derive(Eq, Show)
 pub struct GmailDraftListing {
     drafts: Vec<GmailDraftCopy> = []
     /// The token of the next page, "" on the last.
@@ -127,7 +127,7 @@ pub struct GmailDraftListing {
 }
 
 /// What became of saving a draft to Gmail.
-@derive(Eq, Show, Clone)
+@derive(Eq, Show)
 pub enum GmailDraftSaved {
     /// Gmail holds the draft as `copy`: a new draft, or the same draft with a new message.
     Saved { copy: GmailDraftCopy }

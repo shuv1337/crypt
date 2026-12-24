@@ -133,16 +133,20 @@ fn imapd_start(mut l: ImapLink, sign_in: SignIn, by: u64) needs { MailWire, std.
                 offered.push(cap[5..cap.len()].clone())
             }
         }
-        let start: SaslStart = sasl_start(sign_in, offered, l.server)?
-        let SaslStart { mechanism, response } = move start
-        let asked: Result<(), ProviderError> = try {
-            .Ok(l.session.authenticate(mechanism, response)?)
-        } catch {
-            e => .Err(e),
+        let has_plain = wirec_offers(offered, "PLAIN")
+        if !has_plain && sign_in is .Password { user, secret } && !l.session.has_capability("LOGINDISABLED") {
+            l.session.login(user, secret)?
+            imapd_await_ok(mut l, by)?
+        } else {
+            let start: SaslStart = sasl_start(sign_in, offered, l.server)?
+            let SaslStart { mechanism, response } = move start
+            let asked: Result<(), ProviderError> = try {
+                .Ok(l.session.authenticate(mechanism, response)?)
+            } catch { e => .Err(e) }
+            wire_wipe(mut response)
+            if asked is .Err(e) { fail e }
+            imapd_await_ok(mut l, by)?
         }
-        wire_wipe(mut response)
-        if asked is .Err(e) { fail e }
-        imapd_await_ok(mut l, by)?
     }
     let _folders: Vec<ImapFolder> = imapd_prepare(mut l, by)?
 }

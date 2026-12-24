@@ -12,7 +12,6 @@ const CT_DAV_RESP_MAX: u64 = 16_777_216
 const CT_DAV_KC_PREFIX: str = "carddav:"
 const CT_MAC_DUMP_CAP: u64 = 8_388_608
 
-@derive(Clone)
 pub struct CardDavConfig {
     id: str = ""
     name: str = ""
@@ -23,7 +22,6 @@ pub struct CardDavConfig {
     last_sync_ms: u64 = 0
 }
 
-@derive(Clone)
 pub struct ContactsFile {
     version: u64 = 1
     carddav: Vec<CardDavConfig> = []

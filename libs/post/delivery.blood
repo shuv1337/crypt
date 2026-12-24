@@ -48,14 +48,7 @@ priv fn dl_envelope(mut db: sqlite.Db, id: i64, now_ms: u64) -> Parcel needs { s
             CASE WHEN json_valid(o.frozen) THEN coalesce(json_extract(o.frozen, '$.signature_image.footer'), '') ELSE '' END
         FROM outbox o JOIN accounts a ON a.id = o.account JOIN drafts d ON d.id = o.draft AND d.account = o.account
         WHERE o.id = ?1 AND d.state = 'sending' AND o.attempt >= 0 AND (o.attempt = 0 OR o.date_ms IS NOT NULL)
-        AND CASE WHEN json_valid(o.frozen) THEN
-            d.revision = json_extract(o.frozen, '$.revision') AND json_type(o.frozen, '$.attachments') = 'array'
-            AND json_array_length(o.frozen, '$.attachments') = (SELECT count(*) FROM draft_files WHERE draft = d.id)
-            AND json_array_length(o.frozen, '$.attachments') = (
-                SELECT count(DISTINCT f.id) FROM json_each(o.frozen, '$.attachments') j JOIN draft_files f
-                ON f.draft = d.id AND CASE WHEN j.type = 'object' THEN
-                    f.id = json_extract(j.value, '$.id') AND f.sha256 = json_extract(j.value, '$.sha256') END)
-        END")?
+        AND ${ob_FROZEN_MATCH}")?
     defer { let _ = try st.close() }
     st.bind_int(1, id)?
     if !st.step()? { fail Fault { kind: .Storage } }
@@ -219,7 +212,7 @@ priv fn dl_accept(mut db: sqlite.Db, id: i64, remote: str, thread: str, source: 
     } else {
         if thread.len() > 0 {
             conversation = thread.clone()
-        } else if p.thread.len() > 0 && thread_exists(mut db, p.account, p.thread)? {
+        } else if p.thread.len() > 0 && thread_row_exists(mut db, p.account, p.thread)? {
             conversation = p.thread.clone()
         }
         let html = ""

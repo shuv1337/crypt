@@ -156,7 +156,7 @@ fn signature_field(s: Shell) -> ui.Rect {
     ui.Rect { x: (s.vw - w) / 2.0, y: (s.vh - h) / 2.0 - 30.0, w, h }
 }
 
-fn signature_prepare(mut s: Shell, mut sh: ui.WindowShell) needs { ui.WindowHost } {
+fn signature_prepare(mut s: Shell, mut sh: ui.Window) needs { ui.WindowHost } {
     if s.signature.address == "" {
         if s.signature.editor.focused { scribe.blur(mut s.signature.editor, mut sh) }
         return
@@ -168,15 +168,15 @@ fn signature_prepare(mut s: Shell, mut sh: ui.WindowShell) needs { ui.WindowHost
     if !s.signature.editor.focused { scribe.focus(mut s.signature.editor, mut sh) }
 }
 
-fn signature_draw(s: Shell, mut v: ui.slab.View<Act>) {
+fn signature_draw(s: Shell, mut v: ui.View<Act>) {
     let k = s.look()
     let box = signature_field(s)
     let layer = sheet_layer(mut v, "signature", k)
-    let pos = v.col("center", .Fill, .Fill, 0.0)
-    v.pad(insets(box.x - 20.0, box.y - 70.0, box.x - 20.0, 0.0))
-    let sheet = v.col("sheet", .Fill, .Fixed(box.h + 200.0), 0.0)
-    v.style(sheet_style(k))
-    v.pad(ui.slab.Insets.all(20.0))
+    let pos = v.open_col("center", ui.Box { w: .Fill, h: .Fill, gap: 0.0 })
+    paper.v_pad(mut v, insets(box.x - 20.0, box.y - 70.0, box.x - 20.0, 0.0))
+    let sheet = v.open_col("sheet", ui.Box { w: .Fill, h: .Fixed(box.h + 200.0), gap: 0.0 })
+    paper.v_style(mut v, sheet_style(k))
+    paper.v_pad(mut v, ui.Insets.all(20.0))
     v.describe_dialog()
     v.describe(0, "Edit signature")
     line(mut v, "title", "Signature", .Fill, 24.0, font(17.0, ui.FACE_SEMIBOLD), k.text)
@@ -185,7 +185,7 @@ fn signature_draw(s: Shell, mut v: ui.slab.View<Act>) {
     scribe.draw(mut v, s.signature.editor, box.w, k.dark, true)
     signature_image_row(s, mut v)
     v.spacer("bottom", .Fill, .Fixed(12.0))
-    let actions = v.aligned("actions", .Fill, .Fixed(30.0), 8.0, .Center)
+    let actions = v.open_row("actions", ui.Box { w: .Fill, h: .Fixed(30.0), gap: 8.0, align: .Center })
     line(mut v, "warning", s.signature.warning, .Fill, LH_CONTROL, font(PT_META, ui.FACE_REGULAR), k.bad)
     let _ = key_button(mut v, "cancel", "Cancel", 30.0, s, .SignatureDone { keep: false })
     let _ = key_button(mut v, "save", "Save", 30.0, s, .SignatureDone { keep: true })

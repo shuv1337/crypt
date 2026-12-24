@@ -38,7 +38,6 @@ pub const QUIET_WAIT: str = "Still loading. Try again in a moment."
 
 /// Someone a conversation's mail is from, as its row names them (a summary's `people`): who
 /// Block can be about.
-@derive(Clone)
 pub struct QuietSender {
     /// Their address as the service keys a block: no space around it, ASCII letters lowered.
     address: str = ""
@@ -47,7 +46,6 @@ pub struct QuietSender {
 }
 
 /// A muted conversation as the service lists it (the wire's `Muted`).
-@derive(Clone)
 pub struct QuietMuted {
     account: str = ""
     conversation: str = ""
@@ -55,7 +53,6 @@ pub struct QuietMuted {
 }
 
 /// A blocked sender as the service lists them (the wire's `Blocked`).
-@derive(Clone)
 pub struct QuietBlocked {
     /// Lowercase, as the service keys it.
     address: str = ""
@@ -65,14 +62,12 @@ pub struct QuietBlocked {
 }
 
 /// The service's `Quiet` answer: both lists, newest first.
-@derive(Clone)
 pub struct QuietLists {
     muted: Vec<QuietMuted> = []
     blocked: Vec<QuietBlocked> = []
 }
 
 /// One request, and what its answer means.
-@derive(Clone)
 pub enum QuietAsk {
     /// Quiet: both lists.
     Lists
@@ -90,7 +85,6 @@ pub enum QuietPage { Review, Senders, Sender }
 
 /// One step. A step names its conversation by key and its sender by address, never by a
 /// row's number: the list can be read again between a row's drawing and its press.
-@derive(Clone)
 pub enum QuietStep {
     /// A key's press: mute the conversation acted on, or unmute it when it is muted.
     Mute

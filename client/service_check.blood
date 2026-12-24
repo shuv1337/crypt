@@ -16,7 +16,7 @@ struct ServiceCheck {
 }
 
 fn check_login(mut db: sqlite.Db, sessions: Vec<SignIn>, account: str, sending: bool) -> u64
-    needs { sqlite.SqliteSys, std.sys.Time } fails { sqlite.SqliteError, post.Fault } {
+    needs { sqlite.SqliteSys, std.sys.Clock } fails { sqlite.SqliteError, post.Fault } {
     let _ = post.remote_gate(mut db, account)?
     for i in 0..sessions.len() {
         if sessions[i].account != account { continue }
@@ -29,9 +29,9 @@ fn check_login(mut db: sqlite.Db, sessions: Vec<SignIn>, account: str, sending: 
     fail post.refusal("Permission", "signInNeeded")
 }
 
-fn check_network(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, post.Fault } {
-    let path = post.path_state(mut db)?
-    if path.path == "Offline" { fail post.offline() }
+fn check_network(db: sqlite.Db) fails { post.Fault } {
+    let path = post.path_state(db)
+    if path.offline() { fail post.offline() }
     if path.limited() { fail post.refusal("Unavailable", "limitedNetwork") }
 }
 
@@ -41,7 +41,7 @@ fn check_pause(run: ServiceCheck, phase: str, delay: u64) -> depot.Reply {
 }
 
 fn check_start(mut db: sqlite.Db, sessions: Vec<SignIn>, mut run: ServiceCheck, command: str, intent: str) -> depot.Reply
-    needs { sqlite.SqliteSys, std.sys.Time } fails { sqlite.SqliteError, post.Fault } {
+    needs { sqlite.SqliteSys, std.sys.Clock } fails { sqlite.SqliteError, post.Fault } {
     if run.pick.id != 0 || run.quota.account != "" { fail post.Fault { kind: .Full } }
     let c = post.as_variant(json_value(command))?
     if c.name != "RunSendCheck" { fail post.invalid() }
@@ -50,7 +50,7 @@ fn check_start(mut db: sqlite.Db, sessions: Vec<SignIn>, mut run: ServiceCheck, 
     let reply = post.want_bool(c.value, "reply")?
     let sender = post.want_text(c.value, if reply { "to" } else { "from" })?
     let peer = post.want_text(c.value, if reply { "from" } else { "to" })?
-    check_network(mut db)?
+    check_network(db)?
     let _ = check_login(mut db, sessions, sender, true)?
     let _ = check_login(mut db, sessions, peer, false)?
     let now = wall_ms()
@@ -63,7 +63,7 @@ fn check_start(mut db: sqlite.Db, sessions: Vec<SignIn>, mut run: ServiceCheck, 
 /// uniquely mapped folder. Never infer it from a local placeholder or from
 /// a folder whose provider mapping has changed.
 fn check_stream(mut db: sqlite.Db, session: SignIn, sent: bool) -> str
-    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
     let login = session.clone()
     login.page_limit = 1
@@ -86,7 +86,7 @@ fn check_not_proven() -> depot.Reply {
 }
 
 fn check_step_run(mut db: sqlite.Db, sessions: Vec<SignIn>, mut run: ServiceCheck) -> depot.Reply
-    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
     let op = run.pick.id
     let .Some(item) = post.sc_load(mut db, op)? else { fail post.stale() }
@@ -94,7 +94,7 @@ fn check_step_run(mut db: sqlite.Db, sessions: Vec<SignIn>, mut run: ServiceChec
     let now = wall_ms()
     let due = run.pick.due_ms.to_u64()
     if now > due + 120_000 || now + 10000 < due { fail post.stale() }
-    check_network(mut db)?
+    check_network(db)?
     let from = check_login(mut db, sessions, run.pick.account, run.phase == TestPhase.Held)?
     let to = check_login(mut db, sessions, run.peer, false)?
     if post.sc_mailbox(sessions[to].address) != item.recipient { fail post.stale() }
@@ -139,7 +139,7 @@ fn check_step_run(mut db: sqlite.Db, sessions: Vec<SignIn>, mut run: ServiceChec
 }
 
 fn check_resume(mut db: sqlite.Db, sessions: Vec<SignIn>, mut run: ServiceCheck, mut probe: provider.GmailLink, ask: depot.Ask) -> depot.Reply
-    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time } fails { sqlite.SqliteError } {
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock } fails { sqlite.SqliteError } {
     let quota = run.quota.account != ""
     if (quota && ask.resume != QUOTA_TIMER) || (!quota && (ask.resume != run.pick.id || ask.resume <= 0)) {
         return depot.Reply { result: post.err_text(post.stale()) }
@@ -158,13 +158,21 @@ fn check_resume(mut db: sqlite.Db, sessions: Vec<SignIn>, mut run: ServiceCheck,
         }
     }
     if reply.result != "" {
-        if quota { probe.disconnect() } else { post.finish_diagnostic(mut db, ask.resume)? }
+        defer { run = ServiceCheck {} }
+        if quota { probe.disconnect() } else {
+            try { post.finish_diagnostic(mut db, ask.resume)? } catch {
+                err => if !bridge_is_busy(err.kind) { fail err }
+            }
+        }
         if run.intent != "" {
-            post.exec(mut db, "UPDATE service_requests SET answer=?2 WHERE intent=?1 AND answer IS NULL",
-                [.Text(run.intent.clone()), .Text(reply.result.clone())])?
+            try {
+                post.exec(mut db, "UPDATE service_requests SET answer=?2 WHERE intent=?1 AND answer IS NULL",
+                    [.Text(run.intent.clone()), .Text(reply.result.clone())])?
+            } catch {
+                err => if !bridge_is_busy(err.kind) { fail err }
+            }
         }
         reply.changed = !quota
-        run = ServiceCheck {}
     }
     reply
 }

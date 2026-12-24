@@ -48,7 +48,7 @@ g_id=$(c_esc "${CRYPT_GOOGLE_CLIENT_ID:-}") || exit 1
 g_sec=$(c_esc "${CRYPT_GOOGLE_CLIENT_SECRET:-}") || exit 1
 m_id=$(c_esc "${INBOX_MICROSOFT_APP_ID:-}") || exit 1
 m_ten=$(c_esc "${INBOX_MICROSOFT_TENANT:-}") || exit 1
-r_ver=$(c_esc "${CRYPT_RELEASE_VERSION:-0.3.1}") || exit 1
+r_ver=$(c_esc "${CRYPT_RELEASE_VERSION:-0.3.2}") || exit 1
 r_bld=$(c_esc "${CRYPT_BUILD_NUMBER:-0}") || exit 1
 r_pk=$(c_esc "${CRYPT_UPDATE_PUBLIC_KEY:-}") || exit 1
 exec "$BLOOD_REAL_CC" \

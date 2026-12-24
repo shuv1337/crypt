@@ -52,7 +52,7 @@ fn status_json(s: Shell) -> str {
     out.finish()
 }
 
-fn status_hide(mut s: Shell, mut sh: ui.WindowShell) needs { NativeDesktop, ui.WindowHost } {
+fn status_hide(mut s: Shell, mut sh: ui.Window) needs { NativeDesktop, ui.WindowHost } {
     if std.os.target_os() != 1u8 || !s.beacon.menu.presented { return }
     if s.beacon.menu.shortcut { let _ = sh.unregister_hotkey(MENU_COMPOSE) }
     let _ = NativeDesktop.status(0, 0, 0, 0, 0, "")
@@ -60,7 +60,7 @@ fn status_hide(mut s: Shell, mut sh: ui.WindowShell) needs { NativeDesktop, ui.W
     s.beacon.count_at = .None
 }
 
-fn status_turn(mut s: Shell, mut sh: ui.WindowShell) needs { NativeDesktop, ui.WindowHost } {
+fn status_turn(mut s: Shell, mut sh: ui.Window) needs { NativeDesktop, ui.WindowHost } {
     if std.os.target_os() != 1u8 || !s.beacon.started { return }
     if !s.prefs.menu_bar || s.net.down || !beacon_real(s) {
         status_hide(mut s, mut sh)
@@ -70,7 +70,7 @@ fn status_turn(mut s: Shell, mut sh: ui.WindowShell) needs { NativeDesktop, ui.W
     // Carbon's virtual key for N. A busy chord leaves the menu's ordinary
     // New Message item available without claiming a shortcut in its label.
     if !s.beacon.menu.presented {
-        let mods = ui.slab.Mods { cmd: true, ctrl: true, opt: true }
+        let mods = ui.Mods { cmd: true, ctrl: true, opt: true }
         s.beacon.menu.shortcut = sh.register_hotkey(MENU_COMPOSE, 45, mods)
     }
     let generation = s.beacon.menu.generation % 1000000000 + 1
@@ -93,7 +93,7 @@ fn status_turn(mut s: Shell, mut sh: ui.WindowShell) needs { NativeDesktop, ui.W
 fn status_pick(mut s: Shell, item: i32, generation: i32) {
     if !s.prefs.menu_bar || !s.beacon.menu.presented || item < 1 || generation < 1 ||
         generation.to_u64() != s.beacon.menu.generation { return }
-    if s.setup.open || s.draft.open || s.signature.address != "" || s.draft.busy || s.draft.saving || s.draft.sending {
+    if s.setup.open || s.draft.open || s.signature.address != "" || s.draft.busy_any() {
         s.say("Finish editing before opening another message.", .Quiet, "", .Nothing, 4000)
         return
     }

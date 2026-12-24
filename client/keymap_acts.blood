@@ -29,7 +29,7 @@ pub struct KeyBinder {
 }
 
 /// A pair's own number.
-fn kma_pair(key: ui.slab.KeyIn, mods: ui.slab.Mods) -> u64 {
+fn kma_pair(key: ui.KeyIn, mods: ui.Mods) -> u64 {
     let code: u64 = match key {
         .Tab => 1
         .Enter => 2
@@ -45,15 +45,16 @@ fn kma_pair(key: ui.slab.KeyIn, mods: ui.slab.Mods) -> u64 {
         .Right => 12
         .Up => 13
         .Down => 14
+        .F { n } => 128 + n.to_u64()
         .Char { ch } => 256 + ch.to_u64()
         .Hotkey { id } => 4294967296 + id.to_u64()
     }
-    code * 16 + ui.mac_mod_bits(mods).to_u64()
+    code * 16 + ui.engine.mac_mod_bits(mods).to_u64()
 }
 
 /// Declares `key` with `mods` for `msg` unless the pair is taken in this frame. True when it
 /// was declared.
-pub fn keymap_put(mut b: KeyBinder, mut v: ui.slab.View<Act>, key: ui.slab.KeyIn, mods: ui.slab.Mods, move msg: Act) -> bool {
+pub fn keymap_put(mut b: KeyBinder, mut v: ui.View<Act>, key: ui.KeyIn, mods: ui.Mods, move msg: Act) -> bool {
     let pair = kma_pair(key, mods)
     if b.seen.contains(pair) { return false }
     b.seen.push(pair)
@@ -63,7 +64,7 @@ pub fn keymap_put(mut b: KeyBinder, mut v: ui.slab.View<Act>, key: ui.slab.KeyIn
 
 /// Marks a pair as taken that another part of the frame declares (the command menu's chord,
 /// the find's keys).
-pub fn keymap_taken(mut b: KeyBinder, key: ui.slab.KeyIn, mods: ui.slab.Mods) {
+pub fn keymap_taken(mut b: KeyBinder, key: ui.KeyIn, mods: ui.Mods) {
     let pair = kma_pair(key, mods)
     if !b.seen.contains(pair) { b.seen.push(pair) }
 }
@@ -79,16 +80,16 @@ fn kma_shifted_symbol(ch: u32) -> bool {
 /// reported beside an already shifted character, so a shifted letter is bound as its capital
 /// both ways and as its small letter with Shift, and a symbol with and without Shift where
 /// Shift types it. "?" is also "/" with Shift, as the guide's own key has always been.
-fn kma_put_chord(mut b: KeyBinder, mut v: ui.slab.View<Act>, c: KeyChord, msg: Act) {
+fn kma_put_chord(mut b: KeyBinder, mut v: ui.View<Act>, c: KeyChord, msg: Act) {
     if keymap_is_named(c) {
-        let _ = keymap_put(mut b, mut v, ui.mac_key(c.code.to_i32()), ui.slab.Mods { cmd: c.cmd, shift: c.shift }, msg.clone())
+        let _ = keymap_put(mut b, mut v, ui.engine.mac_key(c.code.to_i32()), ui.Mods { cmd: c.cmd, shift: c.shift }, msg.clone())
         return
     }
     let ch = c.code
     if ch >= 'a' && ch <= 'z' {
         let capital = ch - 32
         if c.cmd && c.shift {
-            let both = ui.slab.Mods { cmd: true, shift: true }
+            let both = ui.Mods { cmd: true, shift: true }
             let _ = keymap_put(mut b, mut v, .Char { ch }, both, msg.clone())
             let _ = keymap_put(mut b, mut v, .Char { ch: capital }, both, msg.clone())
         } else if c.cmd {
@@ -165,7 +166,7 @@ fn kma_own(m: Keymap, id: str, c: KeyChord) -> bool {
 /// surface's own key and `draw_keys` has it. A reserved key the preset did not give the command
 /// is left out too, whatever a settings file says. Under Gmail's keys Mark read or unread is
 /// two marks: Shift-U unread, Shift-I read (`keymap_gmail_read`).
-pub fn keymap_bind(s: Shell, mut b: KeyBinder, mut v: ui.slab.View<Act>, id: str) {
+pub fn keymap_bind(s: Shell, mut b: KeyBinder, mut v: ui.View<Act>, id: str) {
     let keys = keymap_keys(s.prefs.keymap, id)
     let marks = id == "read" && keymap_gmail_read(s.prefs.keymap)
     for i in 0..keys.len() {
@@ -178,7 +179,7 @@ pub fn keymap_bind(s: Shell, mut b: KeyBinder, mut v: ui.slab.View<Act>, id: str
 }
 
 /// Declares every command's keys, in the table's order, after the mailbox's fixed keys.
-pub fn keymap_bind_all(s: Shell, mut b: KeyBinder, mut v: ui.slab.View<Act>) {
+pub fn keymap_bind_all(s: Shell, mut b: KeyBinder, mut v: ui.View<Act>) {
     let ids = keymap_ids()
     let in_reader = rk_in_reader(s)
     let has_msgs = s.reader.open && s.reader.messages.len() > 0
@@ -191,7 +192,7 @@ pub fn keymap_bind_all(s: Shell, mut b: KeyBinder, mut v: ui.slab.View<Act>) {
 }
 
 /// One key the recorder listens for.
-fn kma_offer(mut b: KeyBinder, mut v: ui.slab.View<Act>, c: KeyChord) {
+fn kma_offer(mut b: KeyBinder, mut v: ui.View<Act>, c: KeyChord) {
     kma_put_chord(mut b, mut v, c, Act.Keymap { act: KeymapAct.Bind { key: c } })
 }
 
@@ -201,7 +202,7 @@ fn kma_offer(mut b: KeyBinder, mut v: ui.slab.View<Act>, c: KeyChord) {
 /// the recorder's, the reserved ones too, so it can say so. Return runs a row only once the
 /// cursor has left the first one: that row is Cancel, which Escape already is, and the Return
 /// that opened the recorder may still be down and repeating.
-pub fn keymap_capture(s: Shell, mut v: ui.slab.View<Act>) {
+pub fn keymap_capture(s: Shell, mut v: ui.View<Act>) {
     let b = KeyBinder {}
     let _ = keymap_put(mut b, mut v, .Escape, bare(), Act.Keymap { act: KeymapAct.Cancel })
     let _ = keymap_put(mut b, mut v, .Enter, bare(), if s.palette.cursor > 0 { Act.PaletteRun } else { Act.Noop })

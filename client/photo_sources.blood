@@ -5,7 +5,6 @@ namespace crypt
 const PHOTO_MAX_URLS: u64 = 48
 const PHOTO_MAX_BYTES: u64 = 12_582_912
 
-@derive(Clone)
 pub struct PhotoSources {
     urls: Vec<str> = []
     ends: Vec<u32> = []
@@ -72,7 +71,6 @@ fn photo_in_text(m: Message, src: str) -> bool {
     false
 }
 
-@derive(Clone)
 pub struct PhotoPlan {
     account: str
     message: str
@@ -100,7 +98,7 @@ fn photo_ahead(html: str) -> PhotoSources {
 
 /// Never parse a newsletter on the window thread just to warm its images.
 fn photo_arrivals(mut db: sqlite.Db, mut seen: i64, tx: std.sync.Sink<MailEvent>, host: u64)
-    needs { sqlite.SqliteSys, std.sys.Time, MailWake } {
+    needs { sqlite.SqliteSys, std.sys.Clock, MailWake } {
     let upto = post.image_cursor(mut db) ?? -1
     if upto <= seen { return }
     let after = seen

@@ -44,7 +44,7 @@ pub struct ImapMoved {
 }
 
 /// The bracketed response code of a status response.
-@derive(Eq, Show, Clone)
+@derive(Eq, Show)
 pub enum ImapCode {
     /// The status carried no code.
     Absent
@@ -71,7 +71,7 @@ pub enum ImapCode {
 }
 
 /// One BODY[section]<origin> item of a FETCH response.
-@derive(Eq, Show, Clone)
+@derive(Eq, Show)
 pub struct ImapBody {
     /// The section between the brackets as sent, uppercased: "" is the whole message.
     section: str = ""
@@ -82,7 +82,7 @@ pub struct ImapBody {
 }
 
 /// The items of one FETCH response this package reads. Items it does not know are skipped.
-@derive(Eq, Show, Clone)
+@derive(Eq, Show)
 pub struct ImapFetch {
     seq: u32 = 0
     uid: Option<u32> = .None
@@ -97,7 +97,7 @@ pub struct ImapFetch {
 }
 
 /// One LIST row.
-@derive(Eq, Show, Clone)
+@derive(Eq, Show)
 pub struct ImapFolder {
     /// The mailbox as the server names it, for commands.
     name: str = ""
@@ -108,7 +108,7 @@ pub struct ImapFolder {
 }
 
 /// One complete server response.
-@derive(Eq, Show, Clone)
+@derive(Eq, Show)
 pub enum ImapResponse {
     /// "+ ...": the server waits for the rest of a command.
     Continue { text: str }
@@ -135,7 +135,7 @@ pub enum ImapResponse {
 }
 
 /// The selected mailbox as SELECT or EXAMINE described it.
-@derive(Eq, Show, Clone)
+@derive(Eq, Show)
 pub struct ImapMailbox {
     name: str = ""
     validity: u32 = 0
@@ -151,7 +151,7 @@ pub struct ImapMailbox {
 }
 
 /// What a UID means: UIDs are only comparable inside one mailbox and one UIDVALIDITY.
-@derive(Eq, Show, Clone)
+@derive(Eq, Show)
 pub struct ImapEpoch {
     mailbox: str
     validity: u32
@@ -212,7 +212,7 @@ pub enum ImapIdleEvent {
 }
 
 /// What one finished command produced. The session fills only the fields its kind has.
-@derive(Eq, Show, Clone)
+@derive(Eq, Show)
 pub struct ImapDone {
     kind: ImapCommandKind
     /// `.None`: the server answered with a tagged completion (`status`, `code`, `text`).
@@ -343,7 +343,7 @@ pub enum ImapPlan {
 }
 
 /// What was read from the server for one reconciliation, all in one epoch.
-@derive(Eq, Show, Clone)
+@derive(Eq, Show)
 pub struct ImapObserved {
     /// (UID FLAGS) rows: new messages and changed flags, in any order; a UID's last row wins.
     rows: Vec<ImapSeen> = []
@@ -357,7 +357,7 @@ pub struct ImapObserved {
 }
 
 /// The difference between what the caller knew and what the server has.
-@derive(Eq, Show, Clone)
+@derive(Eq, Show)
 pub struct ImapDelta {
     /// Messages the caller did not know, ascending by UID.
     arrived: Vec<ImapSeen> = []
@@ -374,7 +374,7 @@ pub struct ImapDelta {
 }
 
 /// A flag change split by what each target needs.
-@derive(Eq, Show, Clone)
+@derive(Eq, Show)
 pub struct ImapFlagPlan {
     /// Targets that are not in the mailbox now.
     gone: Vec<u32> = []

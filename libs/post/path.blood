@@ -1,43 +1,118 @@
 namespace post
 
-/// Network policy is a property of the live worker, never of the profile.
-/// TEMP keeps it on the same SQLite owner as all connected reads.
+/// Network path of the live worker connection (never persisted to the profile).
+@derive(Copy, Eq)
+pub enum NetworkPath {
+    Unknown
+    Offline
+    Constrained
+    Metered
+    Unmetered
+}
+
+/// Parse a wire-level network path name at the boundary.
+pub fn NetworkPath.parse(s: str) -> Option<NetworkPath> {
+    match s {
+        "Unknown" => .Some(.Unknown)
+        "Offline" => .Some(.Offline)
+        "Constrained" => .Some(.Constrained)
+        "Metered" => .Some(.Metered)
+        "Unmetered" => .Some(.Unmetered)
+        _ => .None
+    }
+}
+
+/// Serialize a `NetworkPath` back to its wire-level name at the boundary.
+pub fn NetworkPath.word(p: NetworkPath) -> str {
+    match p {
+        .Unknown => "Unknown"
+        .Offline => "Offline"
+        .Constrained => "Constrained"
+        .Metered => "Metered"
+        .Unmetered => "Unmetered"
+    }
+}
+
+priv fn np_from_conn(p: sqlite.ConnPath) -> NetworkPath {
+    match p {
+        .Unknown => .Unknown
+        .Offline => .Offline
+        .Constrained => .Constrained
+        .Metered => .Metered
+        .Unmetered => .Unmetered
+    }
+}
+
+priv fn np_to_conn(p: NetworkPath) -> sqlite.ConnPath {
+    match p {
+        .Unknown => .Unknown
+        .Offline => .Offline
+        .Constrained => .Constrained
+        .Metered => .Metered
+        .Unmetered => .Unmetered
+    }
+}
+
+/// Network policy is a property of the live worker connection, stored in `db.conn` rather than
+/// SQLite `TEMP` tables so it works identically on `bsqlite` and needs no SQL round-trip.
+@derive(Copy, Eq)
 pub struct PathState {
-    path: str = "Unknown"
+    path: NetworkPath = .Unknown
     override_on: bool = false
     active: bool = false
 }
 
+pub fn PathState.offline(p: PathState) -> bool { p.path == .Offline }
+
 pub fn PathState.limited(p: PathState) -> bool {
-    !p.override_on && (p.path == "Metered" || p.path == "Constrained")
+    !p.override_on && (p.path == .Metered || p.path == .Constrained)
 }
 
-pub fn init_path(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
-    db.exec("CREATE TEMP TABLE IF NOT EXISTS mail_network(
-        id INTEGER PRIMARY KEY CHECK(id=1), path TEXT NOT NULL, override_on INTEGER NOT NULL, active INTEGER NOT NULL);
-        INSERT OR IGNORE INTO temp.mail_network VALUES (1,'Unknown',0,0);
-        CREATE TEMP TABLE IF NOT EXISTS mail_recent(account TEXT PRIMARY KEY,tried_ms INTEGER NOT NULL) WITHOUT ROWID")?
+@derive(Copy, Eq)
+pub enum PathCmd {
+    Network
+    Foreground
+    DownloadAnyway
 }
 
-pub fn path_state(mut db: sqlite.Db) -> PathState needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
-    let st = db.prepare("SELECT path,override_on,active FROM temp.mail_network WHERE id=1")?
-    defer { let _ = try st.close() }
-    if !st.step()? { return PathState {} }
-    PathState { path: st.text(0)?, override_on: st.int(1)? != 0, active: st.int(2)? != 0 }
+pub fn path_cmd(name: str) -> Option<PathCmd> {
+    match name {
+        "NetworkChanged" => .Some(.Network)
+        "SetForeground" => .Some(.Foreground)
+        "DownloadAnyway" => .Some(.DownloadAnyway)
+        _ => .None
+    }
 }
 
-pub fn path_change(mut db: sqlite.Db, name: str, value: std.json.Value, mut out: Out)
-    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
-    if name == "NetworkChanged" {
-        let path = as_text(value)?
-        if path != "Unknown" && path != "Offline" && path != "Constrained" && path != "Metered" && path != "Unmetered" {
-            fail invalid()
+pub fn path_state(db: sqlite.Db) -> PathState {
+    PathState {
+        path: np_from_conn(db.conn.path),
+        override_on: db.conn.override_on,
+        active: db.conn.active,
+    }
+}
+
+pub fn path_change(mut db: sqlite.Db, cmd: PathCmd, value: std.json.Value, mut out: Out) fails { Fault } {
+    match cmd {
+        .Network => {
+            let .Some(parsed) = NetworkPath.parse(as_text(value)?) else { fail invalid() }
+            db.conn.path = np_to_conn(parsed)
         }
-        exec(mut db, "UPDATE temp.mail_network SET path=?1", [.Text(path.clone())])?
-    } else if name == "SetForeground" {
-        exec(mut db, "UPDATE temp.mail_network SET active=?1", [.Int(if as_bool(value)? { 1 } else { 0 })])?
-    } else {
-        exec(mut db, "UPDATE temp.mail_network SET override_on=?1", [.Int(if want_bool(value, "on")? { 1 } else { 0 })])?
+        .Foreground => { db.conn.active = as_bool(value)? }
+        .DownloadAnyway => { db.conn.override_on = want_bool(value, "on")? }
     }
     out.text("Configured")
+}
+
+pub fn recent_tried_ms(db: sqlite.Db, account: str) -> u64 {
+    db.conn.recent.lookup(account) ?? 0
+}
+
+pub fn recent_mark(mut db: sqlite.Db, account: str, now_ms: u64) {
+    let capped = std.num.min<u64>(now_ms, std.i64.MAX.to_u64())
+    db.conn.recent.insert(account.clone(), capped)
+}
+
+pub fn recent_clear(mut db: sqlite.Db, account: str) {
+    let _ = db.conn.recent.remove(account)
 }

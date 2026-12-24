@@ -1,0 +1,115 @@
+namespace crypt
+
+test "bridge_parse_cmd matches single-key top-level command tags without substring sniffing" {
+    assert bridge_parse_cmd("\"Directory\"") == .Other
+    assert bridge_parse_cmd("{\"RenameAccount\":{\"account\":\"a\",\"name\":\"\\\"NetworkChanged\\\"\"}}") == .Other
+    assert bridge_parse_cmd("{\"RenameAccount\":{\"account\":\"a\",\"name\":\"\\\"RequestKeychainAccess\\\"\"}}") == .Other
+    assert bridge_parse_cmd(" { \"SetForeground\" : false } ") == .SetForeground { on: false }
+    assert bridge_parse_cmd("{\"SetForeground\":true}") == .SetForeground { on: true }
+    assert bridge_parse_cmd("{\"SetForeground\":\"true\"}") == .Other
+    assert bridge_parse_cmd("{\"NetworkChanged\":\"Unmetered\"}") == .NetworkChanged
+    assert bridge_parse_cmd("{\"RequestKeychainAccess\":{}}") == .RequestKeychainAccess
+    assert bridge_parse_cmd("{\"AdoptClientNow\":{}}") == .AdoptClientNow
+    assert bridge_parse_cmd("{\"NetworkChanged\":\"Unmetered\",\"extra\":1}") == .Other
+    assert bridge_parse_cmd("{\"NetworkChanged\":\"Unmetered\"} trailing") == .Other
+    assert bridge_parse_cmd("{broken") == .Other
+}
+
+test "bridge_is_busy identifies transient SQLite contention only" {
+    assert bridge_is_busy(.Busy)
+    assert bridge_is_busy(.BusySnapshot)
+    assert bridge_is_busy(.Locked)
+    assert !bridge_is_busy(.Corrupt)
+    assert !bridge_is_busy(.ReadOnly)
+}
+
+test "local_command and bridge_after_step survive a locked database without crashing" {
+    provide { std.sys.Host, sqlite.SqliteSys, MailWake } {
+        let dir = std.sys.Env.var("TMPDIR") ?? (std.sys.Env.var("TEMP") ?? "/tmp")
+        let (pid, seed) = std.sys.Fs.temp_seed("crypt-br-test")
+        let base = std.os.temp_name(dir, "crypt-br-test", pid, seed)
+        let wal_path = "${base}-wal.sqlite3"
+        let del_path = "${base}-del.sqlite3"
+        defer {
+            let _ = try std.sys.Fs.remove(wal_path)
+            let _ = try std.sys.Fs.remove("${wal_path}-wal")
+            let _ = try std.sys.Fs.remove("${wal_path}-shm")
+            let _ = try std.sys.Fs.remove(del_path)
+            let _ = try std.sys.Fs.remove("${del_path}-wal")
+            let _ = try std.sys.Fs.remove("${del_path}-shm")
+            let _ = try std.sys.Fs.remove("${del_path}-journal")
+        }
+
+        let ctl = std.sync.Channel.new<IdleCtl>(4)
+        let ev = std.sync.Channel.new<IdleEvent>(4)
+        let mail = std.sync.Channel.new<MailEvent>(4)
+        let ctl_tx = ctl.sink()
+        let mail_tx = mail.sink()
+        defer {
+            ctl_tx.release()
+            mail_tx.release()
+            ctl.close(); ev.close(); mail.close()
+            let _ = std.sync.Channel.into_vec(move ctl)
+            let _ = std.sync.Channel.into_vec(move ev)
+            let _ = std.sync.Channel.into_vec(move mail)
+        }
+        let sched = autosync_start(wal_path, 0)
+        let age = InboxAge {}
+        let idle = IdleState {}
+        let due: u64 = 0
+        let rev: u64 = 42
+
+        // Under WAL, an exclusive write lock makes local_command return Busy while keeping rev untouched when update_rev=false.
+        let wal_locker = sqlite.Db.open(wal_path, .ReadWrite { create: true })?
+        defer { sqlite.Db.close(move wal_locker) ?? () }
+        post.init(mut wal_locker)?
+        let rw = sqlite.Db.open(wal_path, .ReadWrite { create: false })?
+        defer { sqlite.Db.close(move rw) ?? () }
+        rw.exec("PRAGMA busy_timeout = 0")?
+        wal_locker.exec("BEGIN EXCLUSIVE")?
+        let busy = local_command(mut rw, "{\"SetAutoImages\":true}")
+        let wal_step = bridge_after_step(mut rw, [], mut sched, mut age, mut idle, ctl_tx, ev, false, false, 0, mail_tx, mut due, mut rev, false, true)?
+        wal_locker.exec("ROLLBACK")?
+        assert busy == "{\"err\":\"Busy\"}"
+        assert wal_step == .Ok && rev == 42
+        assert local_command(mut rw, "\"Directory\"").starts_with("{\"ok\":")
+
+        // On a separate DB switched to DELETE journal mode (sole connection), BEGIN EXCLUSIVE blocks reads too.
+        let del_locker = sqlite.Db.open(del_path, .ReadWrite { create: true })?
+        defer { sqlite.Db.close(move del_locker) ?? () }
+        post.init(mut del_locker)?
+        let _ = del_locker.query_text("PRAGMA journal_mode = DELETE", [])?
+        let ro = sqlite.Db.open_readonly(del_path)?
+        defer { sqlite.Db.close(move ro) ?? () }
+        ro.exec("PRAGMA busy_timeout = 0")?
+        del_locker.exec("BEGIN EXCLUSIVE")?
+        let before_ms = wall_ms()
+        let step = bridge_after_step(mut ro, [], mut sched, mut age, mut idle, ctl_tx, ev, false, false, 0, mail_tx, mut due, mut rev, true, true)?
+        del_locker.exec("ROLLBACK")?
+        assert step == .Busy
+        assert due >= before_ms + BRIDGE_BUSY_BACKOFF_MS
+        assert rev == 42
+    }
+}
+
+test "svc_listen_loopback probes registered range, honors skip, and refuses occupied explicit port (#81)" {
+    provide { std.sys.Host } {
+        let fd1 = svc_listen_loopback(0, 29731, 0)?
+        defer { std.sys.Net.close(move fd1) ?? () }
+        let p1 = std.sys.Net.local_port(fd1)?
+        assert p1 >= 29731 && p1 < 29751
+
+        let skip_target: u16 = if p1 + 1 < 29751 { p1 + 1 } else { 29731 }
+        let fd2 = svc_listen_loopback(0, 29731, skip_target)?
+        defer { std.sys.Net.close(move fd2) ?? () }
+        let p2 = std.sys.Net.local_port(fd2)?
+        assert p2 >= 29731 && p2 < 29751 && p2 != p1 && p2 != skip_target
+
+        let clash = try {
+            let f = svc_listen_loopback(p1, 29731, 0)?
+            std.sys.Net.close(move f) ?? ()
+            false
+        } catch { std.sys.IoError { .. } => true }
+        assert clash
+    }
+}

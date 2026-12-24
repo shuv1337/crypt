@@ -1,8 +1,7 @@
 namespace crypt
 
-priv fn run_client(l: Launch, b: Backend, logins: Vec<SignIn>, mut sh: ui.WindowShell) -> u8
-    needs { provider.NativeMail, ui.WindowHost, NativeDesktop, NativeKeychain, NativeBg, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll,
-            std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Zone, std.sys.Dns, std.sys.TlsRoots, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Sleep } {
+priv fn run_client(l: Launch, b: Backend, logins: Vec<SignIn>, mut sh: ui.Window) -> u8
+    needs { provider.NativeMail, ui.WindowHost, NativeDesktop, NativeKeychain, NativeBg, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     let authorized: Vec<str> = []
     let incoming: Vec<str> = []
     let writable: Vec<str> = []
@@ -178,8 +177,7 @@ priv fn run_client(l: Launch, b: Backend, logins: Vec<SignIn>, mut sh: ui.Window
 }
 
 fn start_client(l: Launch, b: Backend) -> u8
-    needs { provider.NativeMail, provider.MailWire, ui.WindowHost, NativeDesktop, NativeKeychain, NativeBg, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Env, std.sys.Net, std.sys.Poll,
-            std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Zone, std.sys.Dns, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Sleep, std.sys.Signals } {
+    needs { provider.NativeMail, provider.MailWire, ui.WindowHost, NativeDesktop, NativeKeychain, NativeBg, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Signals } {
     if l.mode is .Pull | .Flush {
         let .Local { path, .. } = b else { return 2 }
         return provider_run(path, l.mode is .Pull, l.retry)
@@ -195,7 +193,7 @@ fn start_client(l: Launch, b: Backend) -> u8
         return run_server(path, demo, logins, auto_online, l.offline, l.port, l.web_dir, l.no_web, l.allow_hosts, l.hooks, l.hooks_port, l.tunnel, l.tunnel_profile)
     }
     if !(l.mode is .Window | .Capture) {
-        let headless = ui.WindowShell.headless(.Dark)
+        let headless = ui.Window.headless(.Dark)
         return run_client(l, b, logins, mut headless)
     }
     let mode = if l.mode is .Capture {
@@ -203,15 +201,58 @@ fn start_client(l: Launch, b: Backend) -> u8
     } else {
         ui.SurfaceMode.Standard { unified_toolbar: true, min_w_pt: 420.0, min_h_pt: 380.0 }
     }
-    let sh = ui.WindowShell.open(l.width, l.height, WINDOW_TITLE, .Dark, mode)
+    let sh = ui.Window.open(l.width.to_f32(), l.height.to_f32(), WINDOW_TITLE, .Dark, mode)
     if !sh.is_open() { std.sys.Stdio.eprintln("Could not open the native window."); return 3 }
     defer sh.close()
     fonts_install(mut sh)
     run_client(l, b, logins, mut sh)
 }
 
+/// The profile is held by something that is no window. An agent's helper lets go of it seconds after its last question:
+/// wait for that. One from before 0.3.2 never does: after some seconds it is asked to leave.
+priv fn profile_wait(l: Launch, lock: std.os.Fd, path: str) -> AwakenClaim
+    needs { NativeDesktop, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll } {
+    let dir = std.path.parent(path) ?? ""
+    for i in 0..100u64 {
+        if i % 10 == 0 && dir.len() > 0 && svc_discover(dir) is .Some(_) { break }
+        if i == 20 { helper_dismiss("${path}.lock") }
+        std.sys.Clock.sleep(std.time.Duration { ns: 200_000_000i64 })
+        match awaken_claim(l, lock) {
+            .Busy => ()
+            other => return other
+        }
+    }
+    .Busy
+}
+
+/// Ends the agent helpers (`inboxctl … mcp`) that hold `lock_path`. Nothing else that holds it is touched.
+priv fn helper_dismiss(lock_path: str) needs { std.sys.Process } {
+    if !std.os.macos() { return }
+    let find = std.sys.command("/usr/sbin/lsof")
+    std.sys.arg(mut find, "-t")
+    std.sys.arg(mut find, "--")
+    std.sys.arg(mut find, lock_path)
+    std.sys.timeout(mut find, 5_000_000_000)
+    let held = try { std.sys.Process.run_status(find)? } catch { _ => return }
+    for line in held.stdout.split("\n") {
+        let pid = std.num.parse_u64(line.trim()) ?? 0
+        if pid < 2 { continue }
+        let ask = std.sys.command("/bin/ps")
+        std.sys.arg(mut ask, "-o")
+        std.sys.arg(mut ask, "command=")
+        std.sys.arg(mut ask, "-p")
+        std.sys.arg(mut ask, "${pid}")
+        std.sys.timeout(mut ask, 5_000_000_000)
+        let seen = try { std.sys.Process.run_status(ask)? } catch { _ => continue }
+        let command = seen.stdout.trim().clone()
+        if command.contains("/inboxctl ") && (command.contains(" mcp ") || command.ends_with(" mcp")) {
+            try { std.sys.Process.kill(pid, std.os.SIGTERM)?; () } catch { _ => () }
+        }
+    }
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.BlockingTasks, ui.WindowHost, NativeDesktop, NativeKeychain, NativeBg, MailWake, sqlite.SqliteSys,
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, ui.WindowHost, NativeDesktop, NativeKeychain, NativeBg, MailWake, sqlite.SqliteSys,
               provider.NativeMail, provider.NativeMailWire } {
         if ctl_should_run() { return ctl_main() }
         let .Some(l) = parse_launch() else { usage(); return 2 }
@@ -228,11 +269,10 @@ pub fn main() -> u8 {
             return 0
         }
         if l.mode is .Mcp && !l.service && !l.demo && l.profile.len() > 0 {
-            if svc_discover(l.profile) is .Some(reg) {
-                if svc_ws_endpoint(reg.url) is .Some(ep) {
-                    return start_client(l, .Service { endpoint: ep, grant: reg.secret })
-                }
-            }
+            return ctl_mcp(l.profile, McpConfig {
+                profile_dir: l.profile.clone(), client_id: l.client_id.clone(), read_only: l.read_only, demo: false,
+                prefs_path: "${l.profile}/mail.sqlite3.json",
+            })
         }
         let .Some(b) = backend(l) else {
             if l.mode is .Migrate { return migrate_cli_error("use a private mailbox folder with read and write access") }
@@ -247,7 +287,9 @@ pub fn main() -> u8 {
             defer std.sys.Fs.close_quiet(move lock)
             // A plain launch of a profile whose window is open asks that window forward and
             // leaves here, before the mailbox is opened (awaken.blood).
-            match awaken_claim(l, lock) {
+            let claim = awaken_claim(l, lock)
+            if claim is .Busy && l.mode is .Window && !demo { claim = profile_wait(l, lock, path) }
+            match claim {
                 .Handed => return 0
                 .Busy => {
                     if l.mode is .Migrate { return migrate_cli_error("destination mailbox is already open") }
@@ -271,12 +313,29 @@ pub fn main() -> u8 {
                 if l.mode is .Migrate { return migrate_cli(l.migrate_from, path) }
                 if !demo && !(l.mode is .Mcp) {
                     let dir = std.path.parent(path) ?? ""
-                    if dir.len() > 0 && migrate_needed(dir) {
-                        let rep = migrate_rust_profile(dir, path)
+                    let src_dir: Option<str> = if dir.len() > 0 && migrate_needed(dir) { .Some(dir.clone()) } else { .None }
+                    let empty_bak = "${path}.empty.bak"
+                    let swapped: Option<Vec<str>> = .None
+                    if src_dir is .None && l.profile.len() == 0 {
+                        if legacy_windows_home() is .Some(leg) && leg != dir && (std.sys.Fs.exists("${leg}/inbox.sqlite") ?? false) {
+                            if !(std.sys.Fs.exists(path) ?? true) {
+                                src_dir = .Some(leg)
+                            } else if migrate_store_empty(path) && migrate_prefs_untouched("${path}.json") {
+                                if migrate_swap_empty(path, empty_bak) is .Some(moved) {
+                                    swapped = .Some(move moved)
+                                    src_dir = .Some(leg)
+                                }
+                            }
+                        }
+                    }
+                    if src_dir is .Some(from_dir) {
+                        let rep = migrate_rust_profile(from_dir, path)
                         if !rep.ok {
+                            if swapped is .Some(moved) { migrate_restore_empty(path, empty_bak, moved) }
                             std.sys.Stdio.eprintln("Migration failed: ${rep.error}")
                             return 1
                         }
+                        if swapped is .Some(moved) { migrate_drop_empty(empty_bak, moved) }
                         std.sys.Stdio.eprintln(migrate_summary_line(rep))
                     }
                 }

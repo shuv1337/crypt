@@ -347,6 +347,15 @@ pub fn default_home() -> Option<str> needs { std.sys.Env } {
     if root.starts_with("/") { .Some("${root}/ly.anoma.inbox/profile") } else { .Some("${home}/.local/share/ly.anoma.inbox/profile") }
 }
 
+/// Legacy Rust/Rune profile directory on Windows (`%APPDATA%\ly.anoma.inbox\profile`), where
+/// 0.1.x stored `inbox.sqlite` before 0.2.0 moved to `%LOCALAPPDATA%`.
+pub fn legacy_windows_home() -> Option<str> needs { std.sys.Env } {
+    if !std.os.windows() { return .None }
+    let p = std.sys.Env.var("APPDATA")?
+    if p.len() == 0 { return .None }
+    .Some("${p}/ly.anoma.inbox/profile")
+}
+
 pub fn store_path(l: Launch) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
     if l.service { return .None }
     if l.profile.len() == 0 && l.demo { return .Some(":memory:") }
@@ -368,7 +377,7 @@ pub fn store_path(l: Launch) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
     .Some("${dir}/${name}")
 }
 
-pub fn wall_ms() -> u64 needs { std.sys.Time } {
-    let stamp = std.sys.Time.now().ns
+pub fn wall_ms() -> u64 needs { std.sys.Clock } {
+    let stamp = std.sys.Clock.wall().ns
     if stamp < 0 { 0 } else { (stamp / 1_000_000).to_u64() }
 }

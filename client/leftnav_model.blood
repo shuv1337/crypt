@@ -112,12 +112,20 @@ fn lnm_key(account: str, name: str) -> str {
     "${account.len()}:${account}${name}"
 }
 
-/// The nearest parent there is a place for, or `n` for a top-level label.
+fn lnm_matches_at(hay: str, at: u64, needle: str) -> bool {
+    if needle.len() == 0 || at + needle.len() > hay.len() { return false }
+    for i in 0..needle.len() { if hay.byte(at + i) != needle.byte(i) { return false } }
+    true
+}
+
+/// The nearest parent there is a place for (using the folder's hierarchy delimiter), or `n`.
 fn lnm_parent(p: Place, names: Map<str, u64>, n: u64) -> u64 {
-    let pos = p.name.len()
+    let dlen = p.delimiter.len()
+    if dlen == 0 || p.name.len() <= dlen + 1 { return n }
+    let pos = p.name.len() - dlen
     while pos > 1 {
         pos -= 1
-        if p.name.byte(pos) == '/' {
+        if lnm_matches_at(p.name, pos, p.delimiter) {
             let prefix = p.name[0..pos].clone()
             let key = lnm_key(p.account, prefix)
             if names.lookup(key) is .Some(j) { return j }
@@ -193,14 +201,14 @@ fn lnm_kept(tops: u64, head: u64, sibling: Vec<u64>, rank: Vec<u64>, show_all: b
     kept
 }
 
-/// A label as it is read under its parent, or its whole path with room about each slash at the top.
+/// A label as it is read under its parent, or its whole path with room around each delimiter at the top.
 fn lnm_text(s: Shell, p: Place, labels: Vec<u64>, up: u64) -> str {
     if up == labels.len() {
         let name = if p.name.len() > 0 { p.name } else { p.id }
-        return name.replace("/", " / ")
+        return if p.delimiter.len() > 0 { name.replace(p.delimiter, " / ") } else { name.clone() }
     }
     let index = labels[up]
-    let pos = s.dir.places[index].name.len() + 1
+    let pos = s.dir.places[index].name.len() + p.delimiter.len()
     if pos < p.name.len() {
         let leaf = p.name[pos..p.name.len()].clone()
         if leaf.trim() != "" { return leaf }

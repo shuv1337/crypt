@@ -2,45 +2,118 @@
 /// new mail goes to Trash), applied to each message as it arrives.
 namespace post
 
-/// `Command::Mute { key: Key, on: bool }`: mutes the conversation, or not anymore. It is not
-/// moved by this. Answers `"Configured"`; an unknown conversation is Invalid.
+priv const QUIET_PAIR_WINDOW_MS: u64 = 15_000
+
+priv enum org_QuietMode {
+    On { op: Option<i64> }
+    Off
+}
+
+priv struct org_MuteCmd {
+    key: Key
+    mode: org_QuietMode
+}
+
+priv struct org_BlockCmd {
+    address: str
+    name: str
+    from: Option<Key>
+    mode: org_QuietMode
+}
+
+priv fn org_parse_quiet_mode(args: std.json.Value) -> org_QuietMode fails { Fault } {
+    if !want_bool(args, "on")? { return .Off }
+    let raw_op = field(args, "op")
+    let op: Option<i64> = if is_null(raw_op) { .None } else {
+        let n = as_int(raw_op)?
+        if n < 1 || n >= ORG_PIN_BASE { fail invalid() }
+        .Some(n)
+    }
+    .On { op }
+}
+
+/// Finds the single most recent undone paired mail op (`archive` for Mute, `trash` for Block)
+/// queued on `key` immediately before this command when the caller did not pass `op` explicitly.
+priv fn org_verify_explicit_op(mut db: sqlite.Db, op: i64, owner: Option<Key>) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    if !has_row(mut db, "SELECT 1 FROM ops WHERE id = ?1 AND id < ?2 AND undone = 0", [.Int(op), .Int(ORG_PIN_BASE)])? {
+        fail invalid()
+    }
+    if owner is .Some(key) {
+        if !has_row(mut db, "SELECT 1 FROM op_items WHERE op = ?1 AND account = ?2 AND thread = ?3",
+            [.Int(op), .Text(key.account.clone()), .Text(key.id.clone())])? {
+            fail invalid()
+        }
+    }
+}
+
+priv fn org_find_paired_op(mut db: sqlite.Db, key: Key, verb: str, now_ms: u64) -> Option<i64>
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let since: i64 = if now_ms > QUIET_PAIR_WINDOW_MS { (now_ms - QUIET_PAIR_WINDOW_MS).to_i64() } else { 0 }
+    let max_i = std.i64.MAX.to_u64()
+    let until: i64 = if now_ms >= max_i - QUIET_PAIR_WINDOW_MS { std.i64.MAX } else { (now_ms + QUIET_PAIR_WINDOW_MS).to_i64() }
+    find_int(mut db, "SELECT o.id FROM ops o
+        JOIN op_items i ON i.op = o.id
+        WHERE o.undone = 0 AND o.verb = ?1 AND i.account = ?2 AND i.thread = ?3
+          AND o.at_ms BETWEEN ?4 AND ?5
+        ORDER BY o.id DESC LIMIT 1",
+        [.Text(verb.clone()), .Text(key.account.clone()), .Text(key.id.clone()), .Int(since), .Int(until)])?
+}
+
+priv fn org_parse_mute(args: std.json.Value) -> org_MuteCmd fails { Fault } {
+    org_MuteCmd { key: want_key(args, "key")?, mode: org_parse_quiet_mode(args)? }
+}
+
+priv fn org_parse_block(args: std.json.Value) -> org_BlockCmd fails { Fault } {
+    let address: str = lower(want_text(args, "address")?.trim())
+    if !address.contains("@") { fail invalid() }
+    let from_raw = field(args, "from")
+    let from: Option<Key> = if is_null(from_raw) { .None } else { .Some(as_key(from_raw)?) }
+    org_BlockCmd { address, name: want_text(args, "name")?.trim().clone(), from, mode: org_parse_quiet_mode(args)? }
+}
+
+/// `Command::Mute { key: Key, on: bool, op?: i64 }`: mutes the conversation, or not anymore.
+/// Answers `"Configured"`; an unknown conversation is Invalid.
 pub fn org_mute(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
-    let key: Key = want_key(args, "key")?
-    let on: bool = want_bool(args, "on")?
-    if !thread_exists(mut db, key.account, key.id)? { fail invalid() }
-    if on {
-        ss_let_go(mut db, key.account, key.id)?
-        exec(mut db, "INSERT OR REPLACE INTO org_muted (account, thread, at_ms) VALUES (?1, ?2, ?3)",
-            [.Text(key.account.clone()), .Text(key.id.clone()), .UInt(now_ms)])?
-    } else {
-        exec(mut db, "DELETE FROM org_muted WHERE account = ?1 AND thread = ?2", [.Text(key.account.clone()), .Text(key.id.clone())])?
+    let cmd = org_parse_mute(args)?
+    if !thread_exists(mut db, cmd.key.account, cmd.key.id)? { fail invalid() }
+    match cmd.mode {
+        .On { op } => {
+            ss_let_go(mut db, cmd.key.account, cmd.key.id)?
+            if op is .Some(n) { org_verify_explicit_op(mut db, n, .Some(cmd.key.clone()))? }
+            let linked: Option<i64> = if op is .Some(n) { .Some(n) } else { org_find_paired_op(mut db, cmd.key, "archive", now_ms)? }
+            exec(mut db, "INSERT OR REPLACE INTO org_muted (account, thread, at_ms, op) VALUES (?1, ?2, ?3, ?4)",
+                [.Text(cmd.key.account.clone()), .Text(cmd.key.id.clone()), .UInt(now_ms), int_or_null(linked)])?
+        }
+        .Off => {
+            exec(mut db, "DELETE FROM org_muted WHERE account = ?1 AND thread = ?2",
+                [.Text(cmd.key.account.clone()), .Text(cmd.key.id.clone())])?
+        }
     }
     out.text("Configured")
 }
 
-/// `Command::Block { address: String, name: String, on: bool, from: Option<Key> }`: blocks a
-/// sender's address on every account, or not anymore. Answers `"Configured"`; Invalid when
-/// `address` holds no '@'.
+/// `Command::Block { address: String, name: String, on: bool, from: Option<Key>, op?: i64 }`:
+/// blocks a sender's address on every account, or not anymore. Invalid when `address` holds no '@'.
 pub fn org_block(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
-    let raw: str = want_text(args, "address")?
-    let address: str = lower(raw.trim())
-    if !address.contains("@") { fail invalid() }
-    let on: bool = want_bool(args, "on")?
-    let name: str = want_text(args, "name")?
-    let from: std.json.Value = field(args, "from")
-    let account: sqlite.Value = .Null
-    let thread: sqlite.Value = .Null
-    if !is_null(from) {
-        let key: Key = as_key(from)?
-        account = .Text(key.account.clone())
-        thread = .Text(key.id.clone())
-    }
-    if on {
-        exec(mut db, "DELETE FROM screened WHERE sender=?1", [.Text(address.clone())])?
-        exec(mut db, "INSERT OR REPLACE INTO org_blocked (address, name, at_ms, from_account, from_thread)
-            VALUES (?1, ?2, ?3, ?4, ?5)", [.Text(address), .Text(name.trim()), .UInt(now_ms), account, thread])?
-    } else {
-        exec(mut db, "DELETE FROM org_blocked WHERE address = ?1", [.Text(address)])?
+    let cmd = org_parse_block(args)?
+    match cmd.mode {
+        .On { op } => {
+            if op is .Some(n) { org_verify_explicit_op(mut db, n, cmd.from.clone())? }
+            let (account, thread, linked) = match cmd.from {
+                .Some(key) => {
+                    let paired: Option<i64> = if op is .Some(n) { .Some(n) } else { org_find_paired_op(mut db, key, "trash", now_ms)? }
+                    (sqlite.Value.Text(key.account.clone()), sqlite.Value.Text(key.id.clone()), paired)
+                }
+                .None => (sqlite.Value.Null, sqlite.Value.Null, op)
+            }
+            exec(mut db, "DELETE FROM screened WHERE sender=?1", [.Text(cmd.address.clone())])?
+            exec(mut db, "INSERT OR REPLACE INTO org_blocked (address, name, at_ms, from_account, from_thread, op)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                [.Text(cmd.address), .Text(cmd.name), .UInt(now_ms), account, thread, int_or_null(linked)])?
+        }
+        .Off => {
+            exec(mut db, "DELETE FROM org_blocked WHERE address = ?1", [.Text(cmd.address)])?
+        }
     }
     out.text("Configured")
 }
@@ -56,7 +129,7 @@ pub fn org_quiet(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: 
     out.key("muted")
     out.list()
     {
-        let st = db.prepare("SELECT account, thread, at_ms FROM org_muted ORDER BY at_ms DESC, account, thread")?
+        let st = db.prepare("SELECT u.account, u.thread, u.at_ms FROM org_muted u JOIN threads t ON t.account = u.account AND t.id = u.thread AND t.messages > 0 ORDER BY u.at_ms DESC, u.account, u.thread")?
         defer { let _ = try st.close() }
         while st.step()? {
             out.obj()
@@ -145,14 +218,11 @@ pub fn org_quiet_arrived(mut db: sqlite.Db, account: str, message: str, now_ms: 
     !refused
 }
 
-/// The mail op `op` was just taken back by the store's undo: a mute of one of its
-/// conversations, or a block made from one, set within 15 s of that op goes with it.
+/// The mail op `op` was just taken back by the store's undo: remove only mutes and blocks
+/// explicitly linked to `op`.
 pub fn org_quiet_undone(mut db: sqlite.Db, op: i64) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
-    let .Some(at) = find_int(mut db, "SELECT at_ms FROM ops WHERE id = ?1", [.Int(op)])? else { return }
-    exec(mut db, "DELETE FROM org_muted WHERE at_ms BETWEEN ?2 - 15000 AND ?2 + 15000
-        AND (account, thread) IN (SELECT account, thread FROM op_items WHERE op = ?1)", [.Int(op), .Int(at)])?
-    exec(mut db, "DELETE FROM org_blocked WHERE at_ms BETWEEN ?2 - 15000 AND ?2 + 15000
-        AND (from_account, from_thread) IN (SELECT account, thread FROM op_items WHERE op = ?1)", [.Int(op), .Int(at)])?
+    exec(mut db, "DELETE FROM org_muted WHERE op = ?1", [.Int(op)])?
+    exec(mut db, "DELETE FROM org_blocked WHERE op = ?1", [.Int(op)])?
 }
 
 /// Whether the conversation is muted.

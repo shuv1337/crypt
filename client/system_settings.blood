@@ -5,13 +5,12 @@
 namespace crypt
 
 /// Custom host events posted by `mac/polish.m` (202 drop, 203 URL, 204 beacon, 205 menu bar,
-/// 206 menus, 207 hide-on-close, 208 reopen, 209 contacts).
+/// 206 menus, 207 hide-on-close, 208 reopen, 209 contacts, 213 side buttons in trail.blood).
 pub const POLISH_APPEARANCE_EVENT: u32 = 210
 pub const POLISH_WAKE_EVENT: u32 = 211
 pub const POLISH_MAIL_LINKS_EVENT: u32 = 212
 
 /// User actions originating from Settings › General.
-@derive(Clone)
 pub enum SystemAct {
     UseDefaultMail
 }
@@ -58,7 +57,7 @@ priv fn sys_round_i64(v: f64) -> i64 {
 }
 
 /// Installs native macOS polish hooks for a live window (never called during `--capture`).
-pub fn system_install(mut s: Shell, l: Launch, sh: ui.WindowShell) needs { NativeDesktop, ui.WindowHost, std.sys.Env } {
+pub fn system_install(mut s: Shell, l: Launch, sh: ui.Window) needs { NativeDesktop, ui.WindowHost, std.sys.Env } {
     if !std.os.macos() || !(l.mode is .Window) { return }
     let host = sh.host_handle()
     let scale = sh.ui_scale()
@@ -120,7 +119,7 @@ pub fn system_capture_frame(mut s: Shell, now: u64) -> bool needs { NativeDeskto
 /// Per-turn maintenance for live windows: keeps the first-click drag strip synced to `ui_scale`,
 /// refreshes the default-mail status when Settings opens, and triggers the OS prompt on click.
 /// Returns true when the UI should repaint.
-pub fn system_turn(mut s: Shell, sh: ui.WindowShell, closing: bool) -> bool needs { NativeDesktop, ui.WindowHost } {
+pub fn system_turn(mut s: Shell, sh: ui.Window, closing: bool) -> bool needs { NativeDesktop, ui.WindowHost } {
     if !std.os.macos() || closing { return false }
     let scale = sh.ui_scale()
     let milli = (scale * 1000.0).to_u64()
@@ -153,7 +152,7 @@ pub fn system_turn(mut s: Shell, sh: ui.WindowShell, closing: bool) -> bool need
 /// - 0 if `e` was not a polish event
 /// - 1 if handled (appearance or mail-links changed)
 /// - 2 if the system woke from sleep (caller should recheck network & mail)
-pub fn system_event(mut s: Shell, e: ui.HostEvent) -> u8 needs { NativeDesktop } {
+pub fn system_event(mut s: Shell, e: ui.engine.HostEvent) -> u8 needs { NativeDesktop } {
     if !std.os.macos() { return 0u8 }
     if e.kind == POLISH_APPEARANCE_EVENT {
         s.sys.system_dark = NativeDesktop.system_dark() == 1u8
@@ -212,9 +211,9 @@ pub fn system_general_height(s: Shell) -> f32 {
 
 /// Settings › General "Email links" row on macOS inside a packaged app bundle.
 /// Rendered inside `native_prefs` under the single "General" heading (avoiding duplicate keys).
-pub fn system_general_prefs(s: Shell, k: Look, mut v: ui.slab.View<Act>) {
+pub fn system_general_prefs(s: Shell, k: Look, mut v: ui.View<Act>) {
     if !std.os.macos() || s.sys.mail_links == 2u8 { return }
-    let row = v.aligned("email-links", .Fill, .Fixed(PRF_ROW_H), 12.0, .Center)
+    let row = v.open_row("email-links", ui.Box { w: .Fill, h: .Fixed(PRF_ROW_H), gap: 12.0, align: .Center })
     label(mut v, "name", "Email links", font(PT_CONTROL, ui.FACE_REGULAR), k.text)
     v.spacer("gap", .Fill, .Fixed(1.0))
     if s.sys.mail_links == 1u8 {

@@ -10,7 +10,6 @@ const ESC_HTML_MAX: u64 = 16_777_216
 /// Number of reader attachment "Open attachment…" rows offered before anything is typed.
 const ESC_MENU_ROWS: u64 = 6
 
-@derive(Clone)
 pub struct EscHtml {
     title: str = ""
     html: str = ""

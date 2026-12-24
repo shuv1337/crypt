@@ -1,5 +1,7 @@
 # Inbox's style
 
+> Historical visual design spec retained as the reference cited by `client/`. Any Rust, Rune, or `apps/web` wasm pointers predate the Blood rewrite.
+
 One app, one frame. The core's older view specs (Runway, Editorial, Shelf and the rest) stay for settings saved by earlier builds and for the engine's bundles; nothing offers them.
 
 ## Shared

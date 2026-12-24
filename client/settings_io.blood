@@ -1,0 +1,83 @@
+/// Profile preferences JSON encoding/decoding and fail-closed settings file persistence.
+namespace crypt
+
+pub fn prefs_encode(p: Prefs) -> str {
+    let layout_id = std.json.encode(p.layout.id())
+    "{\"dark\":${p.dark},\"density\":${p.density},\"split\":${p.split},\"split_width\":${p.split_width},\"group_feed\":${p.group_feed},\"code_done_on_copy\":${p.code_done_on_copy},\"layout\":${layout_id}${appearance_json(p)}${text_size_json(p)}${beacon_json(p)}${native_prefs_json(p)}${signature_json(p)}${snippets_json(p)}${spaces_json(p)}${tabs_pins_json(p)}${keymap_json(p)}${leftnav_json(p)}${place_json(p.session)}}"
+}
+
+pub fn prefs_decode_value(mut p: Prefs, v: std.json.Value) {
+    p.session = place_read(field(v, "session"))
+    signature_load(mut p, field(v, "signatures"))
+    snippets_load(mut p, field(v, "snippets"))
+    spaces_load(mut p, field(v, "spaces"))
+    tabs_pins_load(mut p, field(v, "pinned_labels"))
+    keymap_load(mut p, field(v, "keys"))
+    beacon_load(mut p, v)
+    native_prefs_load(mut p, v)
+    if field(v, "dark") is .Bool { value } { p.dark = value }
+    appearance_load(mut p, v)
+    text_size_load(mut p, v)
+    leftnav_load(mut p, v)
+    if field(v, "layout") is .Str { value } {
+        if ui_from_id(value) is .Some(which) { p.layout = which }
+    }
+    if field(v, "split") is .Bool { value } { p.split = value }
+    if field(v, "split_width") is .Number { value } {
+        let n = std.num.parse_u64(value.text) ?? SPLIT_LIST_W
+        p.split_width = std.num.max<u64>(LIST_MIN, std.num.min<u64>(n, LIST_MAX))
+    }
+    if field(v, "group_feed") is .Bool { value } { p.group_feed = value }
+    if field(v, "code_done_on_copy") is .Bool { value } { p.code_done_on_copy = value }
+    if field(v, "density") is .Number { value } {
+        let n = std.num.parse_u64(value.text) ?? 3
+        if n <= 2 { p.density = n.to_u8() }
+    }
+}
+
+/// Persistence state for the profile settings file. `.Locked` refuses writes so a corrupt
+/// or temporarily unreadable file is never silently overwritten with defaults.
+pub enum SettingsStore {
+    Off
+    Writable { path: str, last: str }
+    Locked
+}
+
+fn SettingsStore.sync_baseline(mut store: SettingsStore, value: str) {
+    if store is .Writable { path, .. } {
+        store = .Writable { path: path.clone(), last: value.clone() }
+    }
+}
+
+fn load_settings(mut s: Shell, path: str) -> SettingsStore needs { std.sys.Fs } {
+    if path == "" { return .Off }
+    let text = try {
+        let st = std.sys.Fs.stat(path)?
+        if !(st.kind is .File) || st.len > 8_388_608 { return .Locked }
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return .Writable { path: path.clone(), last: prefs_json(s) } }
+            return .Locked
+        }
+        std.Malformed { .. } => return .Locked
+    }
+    if !apply_prefs(mut s, text) { return .Locked }
+    .Writable { path: path.clone(), last: prefs_json(s) }
+}
+
+fn save_settings(mut store: SettingsStore, s: Shell) -> bool needs { std.sys.Fs } {
+    match store {
+        .Off => true
+        .Locked => false
+        .Writable { path, last } => {
+            let value = prefs_json(s)
+            if value == last { return true }
+            try {
+                std.sys.Fs.write_atomic(path, value)?
+                store = .Writable { path: path.clone(), last: value }
+                true
+            } catch { std.sys.IoError { .. } => false }
+        }
+    }
+}

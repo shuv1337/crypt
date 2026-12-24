@@ -1,5 +1,6 @@
 Package {
     name: "paper"
+    caps: []
     ffi: .Some { value: Ffi {} }
     deps: [
         Dep { name: "letter" }

@@ -51,7 +51,7 @@ fn rsl_align(a: ui.TextAlign) -> u8 {
 
 /// A text's box inside its node's padding. Its width is the one layout wraps the text to
 /// (pkg/ui/slab_layout.blood), and the rest is the box the renderer hands the host.
-fn rsl_inner(at: ui.Rect, pad: ui.slab.Insets) -> ui.Rect {
+fn rsl_inner(at: ui.Rect, pad: ui.Insets) -> ui.Rect {
     let left = ui.nonneg_f32(pad.left)
     let top = ui.nonneg_f32(pad.top)
     let right = ui.nonneg_f32(pad.right)
@@ -62,14 +62,14 @@ fn rsl_inner(at: ui.Rect, pad: ui.slab.Insets) -> ui.Rect {
 /// The height of one line of type `pt` points in `face`, as layout has it: the host's own
 /// metrics for the face, else the ones layout falls back to (pkg/ui/host_text.blood). The
 /// last answer is kept in `lay`, so a run of texts in one type asks the host once.
-fn rsl_line_h(sh: ui.WindowShell, pt: f32, scale: f32, face: u8, mut lay: RsLay) -> f32 needs { ui.WindowHost } {
+fn rsl_line_h(sh: ui.Window, pt: f32, scale: f32, face: u8, mut lay: RsLay) -> f32 needs { ui.WindowHost } {
     if lay.line_h > 0.0 && lay.line_pt == pt && lay.line_face == face { return lay.line_h }
     let high = ui.FontMetrics.fallback(scale).line_h()
     let host = sh.host_handle()
     if host != 0 && pt > 0.0 {
         let slots: [f32; 4] = [0.0; 4]
         let got = ui.WindowHost.font_metrics(host, pt, face.to_u64(), mut slots)
-        high = ui.txa_metrics_from_host(got, slots, scale).line_h()
+        high = ui.engine.txa_metrics_from_host(got, slots, scale).line_h()
     }
     lay.line_pt = pt
     lay.line_face = face
@@ -79,7 +79,7 @@ fn rsl_line_h(sh: ui.WindowShell, pt: f32, scale: f32, face: u8, mut lay: RsLay)
 
 /// How wide `bytes` are set on one line in type `pt` points in `face`, as layout measures
 /// them: the host's measure, else its fallback for each character.
-fn rsl_width(sh: ui.WindowShell, bytes: [u8], pt: f32, scale: f32, face: u8) -> f32 needs { ui.WindowHost } {
+fn rsl_width(sh: ui.Window, bytes: [u8], pt: f32, scale: f32, face: u8) -> f32 needs { ui.WindowHost } {
     let n = bytes.len
     if n == 0 { return 0.0 }
     let got = sh.measure_bytes(bytes, pt, ui_face(face), bytes[0..0])
@@ -92,7 +92,7 @@ fn rsl_width(sh: ui.WindowShell, bytes: [u8], pt: f32, scale: f32, face: u8) -> 
 }
 
 /// Whether the `n` bytes of the frame's text from `ta` are the document's from `at`.
-fn rsl_same(w: ui.slab.Window<Act>, text: str, at: u64, ta: u64, n: u64) -> bool {
+fn rsl_same(w: ui.Scene<Act>, text: str, at: u64, ta: u64, n: u64) -> bool {
     if at + n > text.len() || ta + n > w.slab.v.decl.bytes.len() { return false }
     for k in 0..n {
         if text.byte(at + k) != w.slab.v.decl.bytes[ta + k] { return false }
@@ -102,7 +102,7 @@ fn rsl_same(w: ui.slab.Window<Act>, text: str, at: u64, ta: u64, n: u64) -> bool
 
 /// Whether text `i` of the frame is a list item's marker: `paper` sets the bullet or the
 /// number in a lane keyed "k" beside the item, and it is no word of the block's text.
-fn rsl_marker(w: ui.slab.Window<Act>, i: u64) -> bool {
+fn rsl_marker(w: ui.Scene<Act>, i: u64) -> bool {
     let n = w.slab.v.decl.len()
     let lane = w.slab.v.decl.parent[i].to_u64()
     if lane >= n { return false }
@@ -122,14 +122,14 @@ fn rsl_pictured(doc: paper.Document, r: paper.Run) -> bool {
 /// Takes text `i` of the frame as the words `at .. at + len` of the document's text: its box
 /// from its part's corner `(ox, oy)`, its type, and how its lines are known. A one-line text
 /// the host cuts short is left out: words that are not all drawn are never selected.
-fn rsl_node(w: ui.slab.Window<Act>, sh: ui.WindowShell, i: u64, at: u64, len: u64, part: u8, ox: f32, oy: f32,
+fn rsl_node(w: ui.Scene<Act>, sh: ui.Window, i: u64, at: u64, len: u64, part: u8, ox: f32, oy: f32,
     mut lay: RsLay) needs { ui.WindowHost } {
     if i >= w.slab.laid.target.len() || i >= w.slab.laid.line.len() { return }
     let f = w.slab.v.decl.font[i]
     let st = w.slab.v.decl.style_of(i)
     let pt = f.effective_pt()
     let scale = f.effective_scale()
-    let face = ui.slab.effective_face(f, st)
+    let face = ui.engine.effective_face(f, st)
     let box = rsl_inner(w.slab.laid.target[i], st.pad)
     if !(pt > 0.0) || !(box.w > 0.0) || !(box.h > 0.0) { return }
     let high = rsl_line_h(sh, pt, scale, face, mut lay)
@@ -158,7 +158,7 @@ fn rsl_node(w: ui.slab.Window<Act>, sh: ui.WindowShell, i: u64, at: u64, len: u6
 /// spaces (set as gaps, or dropped where a line ends), what stands outside every run (a
 /// table's tabs, a picture's brackets) and the description of a picture drawn as itself. A
 /// text that is not found there ends the block: it and what follows it are not selected.
-fn rsl_block(w: ui.slab.Window<Act>, sh: ui.WindowShell, doc: paper.Document, b: paper.Block, g: u64, stop: u64, part: u8,
+fn rsl_block(w: ui.Scene<Act>, sh: ui.Window, doc: paper.Document, b: paper.Block, g: u64, stop: u64, part: u8,
     ox: f32, oy: f32, mut lay: RsLay) needs { ui.WindowHost } {
     if b.kind is .Rule { return }
     let c = b.start.to_u64()
@@ -167,7 +167,7 @@ fn rsl_block(w: ui.slab.Window<Act>, sh: ui.WindowShell, doc: paper.Document, b:
     let pre = b.kind is .Pre
     for i in (g + 1)..stop {
         let kind = w.slab.v.decl.kind[i]
-        if !(kind is ui.slab.Kind.Text) || rsl_marker(w, i) { continue }
+        if !(kind is ui.engine.Kind.Text) || rsl_marker(w, i) { continue }
         let n = w.slab.v.decl.text_len[i].to_u64()
         let ta = w.slab.v.decl.text_at[i].to_u64()
         if pre {
@@ -207,7 +207,7 @@ fn rsl_block(w: ui.slab.Window<Act>, sh: ui.WindowShell, doc: paper.Document, b:
 /// message's box `box`: the groups under the document's root are its blocks, in order, block
 /// `cut` the first of part 1. False when the frame holds neither the part's document nor
 /// its marks' group, whose corner the part's texts are measured from.
-fn rsl_part(s: Shell, w: ui.slab.Window<Act>, sh: ui.WindowShell, m: Metrics, index: u64, doc: paper.Document, box: u64, part: u64,
+fn rsl_part(s: Shell, w: ui.Scene<Act>, sh: ui.Window, m: Metrics, index: u64, doc: paper.Document, box: u64, part: u64,
     cut: u64, mut lay: RsLay) -> bool needs { ui.WindowHost } {
     let live = std.num.min<u64>(w.slab.v.decl.len(), std.num.min<u64>(w.slab.laid.target.len(), w.slab.laid.line.len()))
     if box >= live { return false }
@@ -237,7 +237,7 @@ fn rsl_part(s: Shell, w: ui.slab.Window<Act>, sh: ui.WindowShell, m: Metrics, in
 /// order. The document read is the one that is drawn: the find's marked copy while that
 /// stands for the message (`rd_text`). False, with nothing in `lay`, when the frame doesn't
 /// hold the document or none of its words can be placed.
-pub fn rs_build(s: Shell, w: ui.slab.Window<Act>, sh: ui.WindowShell, m: Metrics, index: u64, mut lay: RsLay) -> bool needs { ui.WindowHost } {
+pub fn rs_build(s: Shell, w: ui.Scene<Act>, sh: ui.Window, m: Metrics, index: u64, mut lay: RsLay) -> bool needs { ui.WindowHost } {
     rsl_clear(mut lay)
     if index >= s.reader.messages.len() { return false }
     let .Some(found) = w.slab.v.decl.find(rd_message_id(s, m, index)) else { return false }
@@ -264,7 +264,7 @@ pub fn rs_build(s: Shell, w: ui.slab.Window<Act>, sh: ui.WindowShell, m: Metrics
 /// to the lines its box is tall, so the measures made here are the ones the box was sized
 /// by; then as the host breaks them. They stand from the box's top, each as tall as a line.
 /// Where either can't be told the text is `RS_WHOLE` from here on.
-fn rsl_tell(sh: ui.WindowShell, text: str, k: u64, mut lay: RsLay) needs { ui.WindowHost } {
+fn rsl_tell(sh: ui.Window, text: str, k: u64, mut lay: RsLay) needs { ui.WindowHost } {
     if k >= lay.nodes.len() { return }
     let nd = lay.nodes[k]
     if nd.n > 0 || nd.kind == RS_WHOLE { return }
@@ -325,7 +325,7 @@ fn rsl_tell(sh: ui.WindowShell, text: str, k: u64, mut lay: RsLay) needs { ui.Wi
 /// are read (libs/scribe/layout.blood `lay_shape`): a stop at each character's edge, and
 /// where the host stands a caret there from the line's start. Where the host has no caret
 /// map they are what the line's words measure up to each stop.
-fn rsl_shape(sh: ui.WindowShell, text: str, at: u32, end: u32, pt: f32, scale: f32, face: u8, mut bytes: Vec<u8>,
+fn rsl_shape(sh: ui.Window, text: str, at: u32, end: u32, pt: f32, scale: f32, face: u8, mut bytes: Vec<u8>,
     mut c: RsCarets) needs { ui.WindowHost } {
     c.stops.clear()
     c.xs.clear()
@@ -358,7 +358,7 @@ fn rsl_shape(sh: ui.WindowShell, text: str, at: u32, end: u32, pt: f32, scale: f
 /// Brings the carets of line `li` of `lay.lines` into `lay.near` or `lay.far`: true when
 /// `lay.near` has them. A line neither holds takes the place of the one asked for longer
 /// ago, so the two ends of a selection keep theirs while one of them moves.
-fn rsl_carets(sh: ui.WindowShell, text: str, li: u64, mut lay: RsLay) -> bool needs { ui.WindowHost } {
+fn rsl_carets(sh: ui.Window, text: str, li: u64, mut lay: RsLay) -> bool needs { ui.WindowHost } {
     let want = li.to_u32()
     if lay.near.line == want {
         lay.turn = true
@@ -430,7 +430,7 @@ fn rsl_span(c: RsCarets, a: u64, b: u64, width: f32) -> (f32, f32) {
 /// whose lines can't be told it is one of the text's ends: the one that takes the whole
 /// text into a selection pinned at `pin`, or with no pin the nearer one. None when no word
 /// of the message is in the frame.
-pub fn rs_hit(s: Shell, w: ui.slab.Window<Act>, sh: ui.WindowShell, m: Metrics, index: u64, x: f32, y: f32, pin: Option<u32>,
+pub fn rs_hit(s: Shell, w: ui.Scene<Act>, sh: ui.Window, m: Metrics, index: u64, x: f32, y: f32, pin: Option<u32>,
     mut lay: RsLay) -> Option<u32> needs { ui.WindowHost } {
     if index >= s.reader.messages.len() || lay.nodes.len() == 0 { return .None }
     let seen0 = false
@@ -501,7 +501,7 @@ pub fn rs_hit(s: Shell, w: ui.slab.Window<Act>, sh: ui.WindowShell, m: Metrics, 
 /// line it holds part of between the carets at its ends, a line with no words by a sliver,
 /// and a text whose lines can't be told over its whole box, and only when the stretch holds
 /// all of it. No more than `RS_RECTS_MAX` are made.
-pub fn rs_rects(s: Shell, sh: ui.WindowShell, index: u64, from: u32, to: u32, mut lay: RsLay, mut rects: Vec<RsRect>) needs { ui.WindowHost } {
+pub fn rs_rects(s: Shell, sh: ui.Window, index: u64, from: u32, to: u32, mut lay: RsLay, mut rects: Vec<RsRect>) needs { ui.WindowHost } {
     if index >= s.reader.messages.len() || to <= from { return }
     for k in 0..lay.nodes.len() {
         if rects.len() >= RS_RECTS_MAX || lay.nodes[k].at >= to { return }

@@ -11,7 +11,6 @@ namespace crypt
 
 /// What is noted of a picture for longer than its bytes are kept: its size the way it stands, and
 /// digests of the `letter.picture_key`s of where it was redirected to.
-@derive(Clone)
 pub struct PhotoNote {
     key: str
     w: u32

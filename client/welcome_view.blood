@@ -61,7 +61,7 @@ fn welcome_file_h(w: f32) -> f32 {
 /// middle (pane.blood `pane_state`). What a short window has no room for is left out, the last
 /// first: what adding a file does, the file's sentence, the form's sentence, then the name.
 /// The address and its button stay.
-pub fn welcome_draw(mut v: ui.slab.View<Act>, s: Shell, k: Look) {
+pub fn welcome_draw(mut v: ui.View<Act>, s: Shell, k: Look) {
     let m = metrics(s)
     let w = welcome_width(m)
     let fit = welcome_measure(w)
@@ -76,11 +76,11 @@ pub fn welcome_draw(mut v: ui.slab.View<Act>, s: Shell, k: Look) {
     if filed { room -= WEL_OVER_FILE + welcome_file_h(w) }
     let explained = filed && room >= WEL_UNDER_FILE + setup_words_h(WEL_FILE_WHAT, fit)
 
-    let across = v.row("welcome", .Fill, .Hug, 0.0)
+    let across = v.open_row("welcome", ui.Box { w: .Fill, h: .Hug, gap: 0.0 })
     v.spacer("lead", .Fill, .Fixed(1.0))
-    let column = v.col("column", .Fixed(w), .Hug, 0.0)
+    let column = v.open_col("column", ui.Box { w: .Fixed(w), h: .Hug, gap: 0.0 })
     if named {
-        v.text_box("name", WEL_NAME, .Fill, .Hug, font(PT_TITLE, ui.FACE_SEMIBOLD))
+        v.text_box("name", WEL_NAME, .Fill, .Hug, v.style(ui.Style { font: font(PT_TITLE, ui.FACE_SEMIBOLD) }))
         ink(mut v, k.text)
         if told {
             v.spacer("under_name", .Fill, .Fixed(WEL_UNDER_NAME))
@@ -105,21 +105,21 @@ pub fn welcome_draw(mut v: ui.slab.View<Act>, s: Shell, k: Look) {
 /// The address, in a well cut into the tray: the field is the whole well, so a press anywhere
 /// in it types and the keys' ring follows the well's own corners. Drawn over it, the envelope
 /// at its start and, while it is empty and nothing types in it, the key that gives it the keys.
-fn welcome_address(mut v: ui.slab.View<Act>, s: Shell, k: Look) {
+fn welcome_address(mut v: ui.View<Act>, s: Shell, k: Look) {
     let empty = s.welcome.address.value.len() == 0
-    let well = v.stack("address", .Fill, .Fixed(SETUP_FIELD_H))
-    v.style(well_style(k, k.well_tray, R_KEY))
-    v.field_in("q", "Email address", .Fill, .Fill, font(PT_CONTROL, ui.FACE_REGULAR), s.welcome.address, on_welcome_address)
+    let well = v.open_stack("address", ui.Box { w: .Fill, h: .Fixed(SETUP_FIELD_H) })
+    paper.v_style(mut v, well_style(k, k.well_tray, R_KEY))
+    v.text_field("q", "Email address", s.welcome.address, ui.FieldSpec { w: .Fill, h: .Fill, font: .Some(font(PT_CONTROL, ui.FACE_REGULAR)) }, on_welcome_address)
     let fid = v.last_id()
     let y = (SETUP_FIELD_H - LH_CONTROL) / 2.0
-    v.style(ui.slab.Style {
-        fill_color: .Some(ui.Color.clear())
-        ink_color: .Some(if empty { k.faint } else { k.text })
+    paper.v_style(mut v, ui.Style {
+        bg: .Some(ui.Color.clear())
+        color: .Some(if empty { k.faint } else { k.text })
         pad: insets(WEL_FIELD_X, y, 12.0, y), radius: R_KEY, focus_for: fid
     })
-    let ends = v.aligned("ends", .Fill, .Fill, 0.0, .Center)
+    let ends = v.open_row("ends", ui.Box { w: .Fill, h: .Fill, gap: 0.0, align: .Center })
     v.decorative()
-    v.pad(insets(12.0, 0.0, 8.0, 0.0))
+    paper.v_pad(mut v, insets(12.0, 0.0, 8.0, 0.0))
     symbol(mut v, "glyph", "envelope", 16.0, 13.0, k.muted)
     v.spacer("gap", .Fill, .Fixed(1.0))
     if empty && !welcome_typing(s) { keycap(mut v, "return", "↩", k) }
@@ -130,9 +130,9 @@ fn welcome_address(mut v: ui.slab.View<Act>, s: Shell, k: Look) {
 /// The way to add a message file. Command-O is the host's key: it asks for a message file and
 /// adds that message, unread, to a mailbox kept on this device; nothing is fetched and nothing
 /// is sent. The key's caps stand in the sentence where it fits on one line.
-fn welcome_file(mut v: ui.slab.View<Act>, k: Look, w: f32, explained: bool) {
+fn welcome_file(mut v: ui.View<Act>, k: Look, w: f32, explained: bool) {
     if welcome_file_fits(w) {
-        let how = v.aligned("how", .Fill, .Fixed(WEL_FILE_H), 6.0, .Center)
+        let how = v.open_row("how", ui.Box { w: .Fill, h: .Fixed(WEL_FILE_H), gap: 6.0, align: .Center })
         label(mut v, "press", "Press", font(PT_CONTROL, ui.FACE_REGULAR), k.muted)
         keycap(mut v, "command", "⌘", k)
         keycap(mut v, "o", "O", k)

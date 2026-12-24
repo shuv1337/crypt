@@ -1,0 +1,25 @@
+/// `sqlite`: typed, linear SQLite handles over the system `libsqlite3`.
+Package {
+    name: "sqlite"
+    caps: []
+    test_caps: [.Clock, .Fs, .Env, .Stdio, .Process]
+    ffi: .Some { value: Ffi {
+        symbols: ["sqlite3_*", "blood_sqlite_*"]
+        common: Link {
+            c_sources: ["shim.c"]
+        }
+        macos: Link {
+            libs: ["sqlite3"]
+        }
+        linux: Link {
+            libs: ["sqlite3"]
+        }
+        windows: Link {
+            libs: ["winsqlite3"]
+        }
+    } }
+    batches: [
+        Batch { name: "sqlite", include: ["libs/sqlite/*.blood"], exclude: ["libs/sqlite/*tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["libs/sqlite/*.blood"] }
+    ]
+}

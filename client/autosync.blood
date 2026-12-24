@@ -70,17 +70,6 @@ pub fn autosync_backoff_ms(failures: u32) -> u64 {
     }
 }
 
-/// Serialize `Prefs.auto_sync` as an inline JSON fragment (matching `native_prefs_json`,
-/// omitting the default `true` so settings JSON stays minimal and never duplicates keys).
-pub fn autosync_prefs_json(p: Prefs) -> str {
-    if !p.auto_sync { ",\"auto_sync\":false" } else { "" }
-}
-
-/// Load `Prefs.auto_sync` from a decoded settings object (defaults to `true` when absent).
-pub fn autosync_prefs_load(mut p: Prefs, v: std.json.Value) {
-    if field(v, "auto_sync") is .Bool { value } { p.auto_sync = value }
-}
-
 /// Read `auto_sync` directly from the profile's settings file (`<db_path>.json`).
 /// Returns `true` when absent, unreadable, or in-memory.
 pub fn autosync_enabled_for_path(db_path: str) -> bool needs { std.sys.Fs } {
@@ -161,7 +150,8 @@ pub fn autosync_set_idle_active(mut sched: AutoSync, account: str, active: bool,
         if sched.paces[idx].next_sync_ms > cap { sched.paces[idx].next_sync_ms = cap }
     } else if !was && active && sched.paces[idx].failures == 0 && !sched.paces[idx].nudged &&
         sched.paces[idx].last_sync_ms != 0 {
-        sched.paces[idx].next_sync_ms = now_ms + AUTOSYNC_IDLE_FALLBACK_MS
+        let cur = sched.paces[idx].next_sync_ms
+        if cur == 0 || cur > now_ms + AUTOSYNC_RESUME_MS { sched.paces[idx].next_sync_ms = now_ms + AUTOSYNC_IDLE_FALLBACK_MS }
     }
 }
 
@@ -209,12 +199,12 @@ priv fn first_sync_open(mut db: sqlite.Db, login: SignIn) -> bool needs { sqlite
 /// `connected_request`, except that a manual `CheckNow` leaves a first sync to the scheduler, which was just told to
 /// try at once: done here it would take the whole mailbox in one go, and nothing else would be answered meanwhile.
 fn autosync_request(mut db: sqlite.Db, mut logins: Vec<SignIn>, sched: AutoSync, command: str) -> Option<str>
-    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time } fails { sqlite.SqliteError } {
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock } fails { sqlite.SqliteError } {
     let scan = std.json.Cursor.new(command)
     let check = if (scan.next_field() ?? .None) is .Some(f) { f.key_eq("CheckNow") } else { false }
     if !check || !sched.enabled { return connected_request(mut db, mut logins, command) }
-    let path = post.path_state(mut db)?
-    if path.path == "Offline" || path.limited() { return connected_request(mut db, mut logins, command) }
+    let path = post.path_state(db)
+    if path.offline() || path.limited() { return connected_request(mut db, mut logins, command) }
     let target = match field(json_value(command), "CheckNow") {
         .Str { value } => value.clone()
         _ => ""
@@ -341,7 +331,7 @@ pub fn autosync_upsert_login(mut logins: Vec<SignIn>, move login: SignIn) -> boo
 /// account IDs as retryable local holds (`inbox_trouble.kind = 'Keychain'`, emitted on the wire
 /// as `kind: "Other", reason: "keychainWouldAsk"`). Never clears queued sends or mutations.
 pub fn autosync_load_sessions(mut db: sqlite.Db, mut logins: Vec<SignIn>, profile_dir: str, demo: bool) -> Vec<str>
-    needs { NativeKeychain, sqlite.SqliteSys, std.sys.Time } fails { sqlite.SqliteError } {
+    needs { NativeKeychain, sqlite.SqliteSys, std.sys.Clock } fails { sqlite.SqliteError } {
     if demo || profile_dir == "" { return [] }
     let (loaded, blocked) = kc_load_all_sessions(mut db, profile_dir, demo)
     let now = wall_ms()
@@ -411,11 +401,18 @@ pub fn autosync_apply_sessions(mut s: Shell, online: bool, authorized: Vec<str>,
 /// Refresh an OAuth session silently when its `expires_ms` is within `AUTOSYNC_REFRESH_MARGIN_MS`
 /// (120s) via `kc_ensure_fresh` (preserving per-tenant Microsoft auth and legacy rotation safety).
 /// Returns `true` when the login is ready to use (not expiring or freshly renewed).
-pub fn kc_refresh_if_needed(mut db: sqlite.Db, mut login: SignIn, profile_dir: str, now_ms: u64) -> bool
-    needs { NativeKeychain, provider.MailWire, sqlite.SqliteSys, std.sys.Clock, std.sys.Time } {
-    if !login.oauth && !login.smtp_oauth { return true }
-    if kc_ensure_fresh(mut db, profile_dir, mut login, false) { return true }
-    login.secret != "" && login.expires_ms > now_ms
+pub fn kc_refresh_if_needed(mut db: sqlite.Db, mut login: SignIn, profile_dir: str, now_ms: u64) -> RefreshState
+    needs { NativeKeychain, provider.MailWire, sqlite.SqliteSys, std.sys.Clock } {
+    if !login.oauth && !login.smtp_oauth { return .Ready }
+    let state = kc_refresh_state(mut db, profile_dir, mut login, false)
+    if state == RefreshState.Ready || (login.secret != "" && login.expires_ms > now_ms) { .Ready } else { state }
+}
+
+priv fn autosync_refresh(mut db: sqlite.Db, mut login: SignIn, profile_dir: str, now_ms: u64) -> RefreshState
+    needs { NativeKeychain, provider.MailWire, sqlite.SqliteSys, std.sys.Clock } fails { sqlite.SqliteError } {
+    let state = kc_refresh_if_needed(mut db, mut login, profile_dir, now_ms)
+    if state == RefreshState.Revoked { post.sign_in_refused(mut db, login.account, now_ms)? }
+    state
 }
 
 priv fn account_blocked_trouble(mut db: sqlite.Db, account: str) -> bool
@@ -451,10 +448,8 @@ priv fn ripe_intent_count(mut db: sqlite.Db, account: str, now_ms: u64) -> u64
     if now_ms < AUTOSYNC_UNDO_GRACE_MS { return 0 }
     let cutoff = now_ms - AUTOSYNC_UNDO_GRACE_MS
     if is_mass_trash_held(mut db, account)? { return 0 }
-    let raw = post.find_int(mut db, "SELECT count(*) FROM intents
-        WHERE account=?1 AND state='queued' AND created_ms<=?2",
-        [.Text(account.clone()), .UInt(cutoff)])? ?? 0
-    if raw <= 0 { 0 } else { std.num.min<u64>(raw.to_u64(), AUTOSYNC_CHANGE_BATCH) }
+    let (count, _) = post.intents_ripe_summary(mut db, account, cutoff, AUTOSYNC_CHANGE_BATCH)?
+    count
 }
 
 priv fn min_nonzero(a: u64, b: u64) -> u64 {
@@ -489,7 +484,7 @@ priv fn record_flush_ok(mut sched: AutoSync, account: str) {
 
 priv fn autosync_send_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoSync,
                           profile_dir: str, now_ms: u64) -> (bool, bool)
-    needs { NativeKeychain, sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    needs { NativeKeychain, sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError } {
     for i in 0..logins.len() {
         if !logins[i].send { continue }
@@ -498,18 +493,15 @@ priv fn autosync_send_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched:
         if pace_find(sched, account) is .Some(p) && p.next_send_ms > now_ms { continue }
         if !post.transfer_rights(mut db, account)?.queue { continue }
         if !has_due_outbox(mut db, account, now_ms)? { continue }
-        if !kc_refresh_if_needed(mut db, mut logins[i], profile_dir, now_ms) {
-            post.sign_in_refused(mut db, account, now_ms)?
-            record_send_failure(mut sched, account, now_ms)
-            return (true, false)
-        }
+        let refresh = autosync_refresh(mut db, mut logins[i], profile_dir, now_ms)?
+        if refresh != RefreshState.Ready { record_send_failure(mut sched, account, now_ms); return (true, refresh == RefreshState.Revoked) }
         let login = logins[i].clone()
         let rev = post.revision(mut db)?
         let res = Transfer {}
         let ok = try {
             register_login(mut db, login, false)?
             if login.kind == "gmail" {
-                let link = provider.gmail_open(provider.GMAIL_API, provider.WireLimits {})?
+                let link = provider.gmail_open(provider.GMAIL_API, autosync_wire_limits())?
                 defer provider.GmailLink.close(move link)
                 let profile = link.profile(login.secret)?
                 if !profile.address.eq_ignore_ascii_case(login.address) { fail provider.ProviderError.Authorization }
@@ -537,7 +529,7 @@ priv fn autosync_send_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched:
 
 priv fn autosync_flush_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoSync,
                            profile_dir: str, limited: bool, now_ms: u64) -> (bool, bool)
-    needs { NativeKeychain, sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    needs { NativeKeychain, sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError } {
     for i in 0..logins.len() {
         if !logins[i].write { continue }
@@ -548,18 +540,16 @@ priv fn autosync_flush_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched
         let ripe = ripe_intent_count(mut db, account, now_ms)?
         let drafts_due = if limited { false } else { post.draft_jobs_due(mut db, account, now_ms)? }
         if ripe == 0 && !drafts_due { continue }
-        if !kc_refresh_if_needed(mut db, mut logins[i], profile_dir, now_ms) {
-            post.sign_in_refused(mut db, account, now_ms)?
-            record_flush_failure(mut sched, account, now_ms)
-            return (true, false)
-        }
+        let refresh = autosync_refresh(mut db, mut logins[i], profile_dir, now_ms)?
+        if refresh != RefreshState.Ready { record_flush_failure(mut sched, account, now_ms); return (true, refresh == RefreshState.Revoked) }
         let login = logins[i].clone()
         let rev = post.revision(mut db)?
-        let res = Transfer { change_limit: ripe }
+        let cutoff = if now_ms > AUTOSYNC_UNDO_GRACE_MS { now_ms - AUTOSYNC_UNDO_GRACE_MS } else { 1u64 }
+        let res = Transfer { change_limit: ripe, intent_cutoff_ms: cutoff }
         let ok = try {
             register_login(mut db, login, false)?
             if login.kind == "gmail" {
-                let link = provider.gmail_open(provider.GMAIL_API, provider.WireLimits {})?
+                let link = provider.gmail_open(provider.GMAIL_API, autosync_wire_limits())?
                 defer provider.GmailLink.close(move link)
                 let profile = link.profile(login.secret)?
                 if !profile.address.eq_ignore_ascii_case(login.address) { fail provider.ProviderError.Authorization }
@@ -568,7 +558,7 @@ priv fn autosync_flush_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched
             } else {
                 let server = provider.MailServer { host: login.host.clone(), port: login.port }
                 let auth = login_auth(login.username, login.secret, login.oauth)
-                let link = provider.imap_open(server, auth, provider.WireLimits {}, provider.ImapLimits {})?
+                let link = provider.imap_open(server, auth, autosync_wire_limits(), provider.ImapLimits {})?
                 defer provider.ImapLink.close(move link)
                 if ripe > 0 { apply_imap(mut db, mut link, login, mut res)? }
                 if drafts_due && res.unresolved == 0 { flush_imap_drafts(mut db, mut link, login, mut res, .All)? }
@@ -599,8 +589,8 @@ priv fn sync_due_at(sched: AutoSync, account: str) -> u64 {
 }
 
 pub fn autosync_pick_pull(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoSync,
-                          profile_dir: str, now_ms: u64) -> Option<SignIn>
-    needs { NativeKeychain, sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+                          profile_dir: str, now_ms: u64, mut revoked: bool) -> Option<SignIn>
+    needs { NativeKeychain, sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError } {
     if logins.len() == 0 { return .None }
     // Pass 0 prioritizes accounts nudged by IMAP IDLE; pass 1 runs round-robin polling.
@@ -623,11 +613,11 @@ pub fn autosync_pick_pull(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched:
             sched.cursor = (i + 1) % logins.len()
             let pre_idx = pace_index(mut sched, account)
             sched.paces[pre_idx].nudged = false
-            if !kc_refresh_if_needed(mut db, mut logins[i], profile_dir, now_ms) {
-                post.sign_in_refused(mut db, account, now_ms)?
-                let idx = pace_index(mut sched, account)
-                sched.paces[idx].failures += 1
-                sched.paces[idx].next_sync_ms = now_ms + autosync_backoff_ms(sched.paces[idx].failures)
+            let rstate = autosync_refresh(mut db, mut logins[i], profile_dir, now_ms)?
+            if rstate != RefreshState.Ready {
+                if rstate == RefreshState.Revoked { revoked = true }
+                sched.paces[pre_idx].failures += 1
+                sched.paces[pre_idx].next_sync_ms = now_ms + autosync_backoff_ms(sched.paces[pre_idx].failures)
                 return .None
             }
             let place = login_place(logins[i])
@@ -649,10 +639,11 @@ pub fn autosync_pick_pull(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched:
 
 priv fn autosync_pull_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoSync,
                           profile_dir: str, now_ms: u64) -> (bool, bool)
-    needs { NativeKeychain, sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    needs { NativeKeychain, sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError } {
-    let .Some(login) = autosync_pick_pull(mut db, mut logins, mut sched, profile_dir, now_ms)? else {
-        return (false, false)
+    let revoked = false
+    let .Some(login) = autosync_pick_pull(mut db, mut logins, mut sched, profile_dir, now_ms, mut revoked)? else {
+        return (revoked, revoked)
     }
     let account = login.account.clone()
     let kind = login.kind.clone()
@@ -679,11 +670,11 @@ priv fn autosync_pull_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched:
 /// Compute the next UTC millisecond timestamp when `autosync_tick` has work to run, combined
 /// with `base_due` (from `next_mail`). Clamped away from `now` so callers never busy-spin.
 pub fn autosync_next_wake(mut db: sqlite.Db, logins: Vec<SignIn>, sched: AutoSync, base_due: u64) -> u64
-    needs { sqlite.SqliteSys, std.sys.Time } fails { sqlite.SqliteError } {
+    needs { sqlite.SqliteSys, std.sys.Clock } fails { sqlite.SqliteError } {
     if !sched.enabled || logins.len() == 0 { return base_due }
     let now = wall_ms()
-    let path = post.path_state(mut db)?
-    if path.path == "Offline" { return base_due }
+    let path = post.path_state(db)
+    if path.offline() { return base_due }
     let at = base_due
     let limited = path.limited()
     for login in logins {
@@ -704,10 +695,9 @@ pub fn autosync_next_wake(mut db: sqlite.Db, logins: Vec<SignIn>, sched: AutoSyn
             }
         }
         if login.write && rights.write && !is_mass_trash_held(mut db, account)? {
-            let oldest = post.find_int(mut db, "SELECT min(created_ms) FROM intents WHERE account=?1 AND state='queued'",
-                [.Text(account.clone())])?
+            let (_, oldest) = post.intents_ripe_summary(mut db, account, 0, 1)?
             if oldest is .Some(ms) && ms > 0 {
-                let ripe_at = ms.to_u64() + AUTOSYNC_UNDO_GRACE_MS
+                let ripe_at = ms + AUTOSYNC_UNDO_GRACE_MS
                 let target = if flush_wait > ripe_at { flush_wait } else { ripe_at }
                 at = min_nonzero(at, target)
             }
@@ -730,13 +720,13 @@ pub fn autosync_next_wake(mut db: sqlite.Db, logins: Vec<SignIn>, sched: AutoSyn
 /// 3. Pull one page for at most one eligible account when the network is not limited.
 pub fn autosync_tick(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoSync,
                      profile_dir: str, now_ms: u64) -> AutoTurn
-    needs { NativeKeychain, sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    needs { NativeKeychain, sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError } {
     if !sched.enabled || logins.len() == 0 {
         return AutoTurn { next_ms: now_ms + sched.interval_ms }
     }
-    let path = post.path_state(mut db)?
-    if path.path == "Offline" {
+    let path = post.path_state(db)
+    if path.offline() {
         return AutoTurn { next_ms: now_ms + sched.interval_ms }
     }
     let limited = path.limited()
@@ -762,13 +752,13 @@ pub fn autosync_tick(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: Auto
 pub fn autosync_tick_interactive(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoSync,
                                  profile_dir: str, now_ms: u64, mut active: ActivePull, mut parked: ParkedPulls,
                                  rx: std.sync.Channel<Work>) -> AutoTurn
-    needs { NativeKeychain, sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    needs { NativeKeychain, sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError } {
     if !sched.enabled || logins.len() == 0 || rx.is_closed() {
         return AutoTurn { next_ms: now_ms + sched.interval_ms }
     }
-    let path = post.path_state(mut db)?
-    if path.path == "Offline" {
+    let path = post.path_state(db)
+    if path.offline() {
         return AutoTurn { next_ms: now_ms + sched.interval_ms }
     }
     let limited = path.limited()

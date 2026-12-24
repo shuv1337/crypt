@@ -75,24 +75,87 @@ pub fn backend(l: Launch) -> Option<Backend> needs { std.sys.Env, std.sys.Fs } {
 fn emit_mail(tx: std.sync.Sink<MailEvent>, host: u64, move event: MailEvent) -> bool needs { MailWake } {
     if tx.send(move event) is .Err(_) { return false }
     if host != 0 {
-        let _ = MailWake.post(host, ui.EV_TICK.to_u64(), 0, 0, 0)
+        let _ = MailWake.post(host, ui.engine.EV_TICK.to_u64(), 0, 0, 0)
     }
     true
 }
 
-pub fn local_command(mut db: sqlite.Db, cmd: str) -> str needs { sqlite.SqliteSys, std.sys.Time } {
-    try { post.run(mut db, cmd, wall_ms())? } catch {
-        sqlite.SqliteError { kind, .. } => match kind {
-            .Busy | .BusySnapshot | .Locked => "{\"err\":\"Busy\"}"
-            _ => "{\"err\":\"Storage\"}"
+fn bridge_is_busy(kind: sqlite.ErrorKind) -> bool {
+    kind is .Busy | .BusySnapshot | .Locked
+}
+
+/// Parsed top-level command tag for bridge-level side effects (never sniff raw JSON substrings).
+@derive(Copy, Eq)
+enum BridgeCmd {
+    Other
+    RequestKeychainAccess
+    AdoptClientNow
+    SetForeground { on: bool }
+    NetworkChanged
+}
+
+fn bridge_parse_cmd(json: str) -> BridgeCmd {
+    let scan = std.json.Cursor.new(json)
+    let .Some(f) = (scan.next_field() ?? .None) else { return .Other }
+    let kind: BridgeCmd = if f.key_eq("RequestKeychainAccess") { .RequestKeychainAccess }
+        else if f.key_eq("AdoptClientNow") { .AdoptClientNow }
+        else if f.key_eq("NetworkChanged") { .NetworkChanged }
+        else if f.key_eq("SetForeground") {
+            let on = try { f.value.as_bool()? } catch { std.json.Bad { .. } => return .Other }
+            .SetForeground { on }
+        } else { return .Other }
+    let more = try { scan.next_field()? is .Some(_) } catch { std.json.Bad { .. } => return .Other }
+    if more || !scan.at_end() { return .Other }
+    kind
+}
+
+priv const BRIDGE_BUSY_BACKOFF_MS: u64 = 1_000
+
+@derive(Copy, Eq)
+enum BridgeStep {
+    Ok
+    Busy
+    Closed
+}
+
+fn bridge_after_step(
+    mut db: sqlite.Db, logins: Vec<SignIn>, mut sched: AutoSync, mut age: InboxAge,
+    mut idle_state: IdleState, idle_ctl: std.sync.Sink<IdleCtl>, idle_ev: std.sync.Channel<IdleEvent>,
+    demo: bool, setup: bool, host: u64, tx: std.sync.Sink<MailEvent>,
+    mut due: u64, mut svc_rev: u64, update_rev: bool, wake_always: bool
+) -> BridgeStep needs { sqlite.SqliteSys, std.sys.Clock, MailWake } fails { sqlite.SqliteError } {
+    let _ = idle_drain(idle_ev, mut sched, wall_ms())
+    let hit_busy = false
+    let offline = try {
+        let end_path = post.path_state(db)
+        idle_reconcile(mut idle_state, idle_ctl, logins, sched.enabled && !demo && !setup && host != 0 && !end_path.offline() && !end_path.limited())
+        due = autosync_next_wake(mut db, logins, sched, next_mail(mut db, mut age)?)?
+        if update_rev { svc_rev = post.revision(mut db)? }
+        end_path.offline()
+    } catch {
+        err => {
+            if !bridge_is_busy(err.kind) { fail err }
+            hit_busy = true
+            due = wall_ms() + BRIDGE_BUSY_BACKOFF_MS
+            false
         }
+    }
+    if host != 0 && (wake_always || due != 0) {
+        if !emit_mail(tx, host, .WakeAt { at: sign_in_wake(logins, due, offline) }) { return .Closed }
+    }
+    if hit_busy { .Busy } else { .Ok }
+}
+
+pub fn local_command(mut db: sqlite.Db, cmd: str) -> str needs { sqlite.SqliteSys, std.sys.Clock } {
+    try { post.run(mut db, cmd, wall_ms())? } catch {
+        sqlite.SqliteError { kind, .. } => if bridge_is_busy(kind) { "{\"err\":\"Busy\"}" } else { "{\"err\":\"Storage\"}" }
     }
 }
 
 /// A question or a brief, answered by this process's own store and by nothing else: no
 /// session, no provider, no file, no link. What is not exactly one of the two read-only
 /// commands (local_answers_wire.blood `la_guard`) is refused unrun.
-fn local_answer(mut db: sqlite.Db, json: str) -> str needs { sqlite.SqliteSys, std.sys.Time } {
+fn local_answer(mut db: sqlite.Db, json: str) -> str needs { sqlite.SqliteSys, std.sys.Clock } {
     if !la_guard(json) { return "{\"err\":\"Invalid\"}" }
     local_command(mut db, json)
 }
@@ -104,6 +167,7 @@ struct InboxAge {
     checked: u64 = 0
     expires: u64 = 0
     revision: u64 = 0
+    pruned_at: u64 = 0
 }
 
 fn advance_age(mut db: sqlite.Db, mut age: InboxAge, now: u64) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
@@ -121,9 +185,13 @@ fn advance_age(mut db: sqlite.Db, mut age: InboxAge, now: u64) needs { sqlite.Sq
 
 /// Keep the cached deadline in the event loop: an idle client doesn't have to
 /// wake the database. A code reaches expiry after fifteen minutes.
-fn advance_mail(mut db: sqlite.Db, mut age: InboxAge, due: u64) needs { sqlite.SqliteSys, std.sys.Time } fails { sqlite.SqliteError } {
+fn advance_mail(mut db: sqlite.Db, mut age: InboxAge, due: u64) needs { sqlite.SqliteSys, std.sys.Clock } fails { sqlite.SqliteError } {
     let now = wall_ms()
     advance_age(mut db, mut age, now)?
+    if age.pruned_at == 0 || now < age.pruned_at || now - age.pruned_at >= post.PRUNE_INTERVAL_MS {
+        let _ = post.prune(mut db, now) catch { post.Fault { .. } => post.PruneReport {}, _ => ? }
+        age.pruned_at = now
+    }
     if due == 0 || due > now { return }
     if post.next_wake(mut db)? is .Some(at) && at <= now {
         let _ = post.run(mut db, "\"LaterNow\"", now)?
@@ -133,7 +201,7 @@ fn advance_mail(mut db: sqlite.Db, mut age: InboxAge, due: u64) needs { sqlite.S
     }
 }
 
-fn next_mail(mut db: sqlite.Db, mut age: InboxAge) -> u64 needs { sqlite.SqliteSys, std.sys.Time } fails { sqlite.SqliteError } {
+fn next_mail(mut db: sqlite.Db, mut age: InboxAge) -> u64 needs { sqlite.SqliteSys, std.sys.Clock } fails { sqlite.SqliteError } {
     let now = wall_ms()
     let at = post.next_wake(mut db)? ?? 0
     let revision = post.revision(mut db)?
@@ -154,15 +222,34 @@ fn next_mail(mut db: sqlite.Db, mut age: InboxAge) -> u64 needs { sqlite.SqliteS
 /// the worker can start another action. Check elapsed time and calendar time:
 /// sleep and a clock change must not give a grant a second lifetime.
 fn expire_sign_ins(mut db: sqlite.Db, profile_dir: str, mut logins: Vec<SignIn>, tx: std.sync.Sink<MailEvent>, host: u64) -> bool
-    needs { NativeKeychain, provider.MailWire, sqlite.SqliteSys, std.sys.Clock, std.sys.Time, MailWake } fails { sqlite.SqliteError } {
+    needs { NativeKeychain, provider.MailWire, sqlite.SqliteSys, std.sys.Clock, MailWake } fails { sqlite.SqliteError } {
     let now = wall_ms()
     let ticks = std.sys.Clock.now()
-    let offline = post.path_state(mut db)?.path == "Offline"
+    let offline = post.path_state(db).offline()
     let i: u64 = 0
     while i < logins.len() {
+        let transient_refresh = false
         if logins[i].window_ticket != 0 && logins[i].oauth && !offline && profile_dir != "" &&
             (logins[i].secret == "" || (logins[i].expires_ms != 0 && logins[i].expires_ms <= now + KC_REFRESH_WINDOW_MS)) {
-            let _ = kc_ensure_fresh(mut db, profile_dir, mut logins[i], false)
+            if logins[i].next_refresh_ms > now {
+                transient_refresh = true
+            } else {
+                match kc_refresh_state(mut db, profile_dir, mut logins[i], false) {
+                    .Ready => { logins[i].next_refresh_ms = 0 }
+                    .Transient => { logins[i].next_refresh_ms = now + 30_000; transient_refresh = true }
+                    .Revoked => { logins[i].next_refresh_ms = 0 }
+                }
+            }
+        }
+        if transient_refresh {
+            let expired_now = (logins[i].expires_ms != 0 && now >= logins[i].expires_ms)
+                || (logins[i].expires_ns != 0 && ticks >= logins[i].expires_ns)
+            if expired_now {
+                logins[i].secret = ""
+                if logins[i].smtp_oauth { logins[i].smtp_secret = "" }
+            }
+            i += 1
+            continue
         }
         if logins[i].window_ticket == 0 || logins[i].expires_ms == 0 ||
             (now < logins[i].expires_ms && (logins[i].expires_ns == 0 || ticks < logins[i].expires_ns)) ||
@@ -171,20 +258,29 @@ fn expire_sign_ins(mut db: sqlite.Db, profile_dir: str, mut logins: Vec<SignIn>,
             continue
         }
         let account = logins[i].account.clone()
-        let _ = try logins.remove(i)
-        try {
+        let busy = try {
             post.transfer_options(mut db, account, false, false)?
+            false
         } catch {
-            post.Fault { .. } => ()
+            post.Fault { kind: .Busy, .. } => true
+            post.Fault { .. } => false
             _ => ?
         }
-        post.sync_outcome(mut db, account, "SignIn", now)?
+        if busy { i += 1; continue }
+        let outcome_busy = try {
+            post.sync_outcome(mut db, account, "SignIn", now)?
+            false
+        } catch {
+            err => if bridge_is_busy(err.kind) { true } else { fail err }
+        }
+        if outcome_busy { i += 1; continue }
+        let _ = try logins.remove(i)
         if !emit_mail(tx, host, .Expired { account }) { return false }
     }
     true
 }
 
-fn sign_in_wake(sessions: Vec<SignIn>, next: u64, offline: bool) -> u64 needs { std.sys.Time } {
+fn sign_in_wake(sessions: Vec<SignIn>, next: u64, offline: bool) -> u64 needs { std.sys.Clock } {
     let at = next
     let now = wall_ms()
     for login in sessions {
@@ -200,7 +296,7 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
                    rx: std.sync.Channel<Work>, tx: std.sync.Sink<MailEvent>, host: u64,
                    idle_ctl: std.sync.Sink<IdleCtl>, idle_ev: std.sync.Channel<IdleEvent>,
                    embed_svc: bool, svc_replies: std.sync.Sink<depot.Reply>)
-    needs { NativeKeychain, provider.NativeMail, provider.MailWire, std.sys.Clock, sqlite.SqliteSys, std.sys.Time, std.sys.Fs, MailWake, std.sys.Net, std.sys.Poll, std.sys.Random } fails { sqlite.SqliteError } {
+    needs { NativeKeychain, provider.NativeMail, provider.MailWire, std.sys.Clock, sqlite.SqliteSys, std.sys.Fs, MailWake, std.sys.Net, std.sys.Poll, std.sys.Random } fails { sqlite.SqliteError } {
     defer svc_replies.close()
     let db = sqlite.Db.open(path, .ReadWrite { create: true })?
     defer { sqlite.Db.close(move db) ?? () }
@@ -218,8 +314,8 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
     } else { [] }
     let sched = autosync_start(path, wall_ms())
     let idle_state = IdleState {}
-    let init_path = post.path_state(mut db)?
-    idle_reconcile(mut idle_state, idle_ctl, logins, sched.enabled && !demo && !setup && host != 0 && init_path.path != "Offline" && !init_path.limited())
+    let init_path = post.path_state(db)
+    idle_reconcile(mut idle_state, idle_ctl, logins, sched.enabled && !demo && !setup && host != 0 && !init_path.offline() && !init_path.limited())
     let age = InboxAge {}
     advance_mail(mut db, mut age, 1)?
     let images = host != 0 && !demo && !setup
@@ -230,11 +326,16 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
         if !emit_mail(tx, host, autosync_sessions_event(logins, blocked)) { return }
     }
     if host != 0 && due != 0 {
-        let _ = emit_mail(tx, host, .WakeAt { at: sign_in_wake(logins, due, init_path.path == "Offline") })
+        let _ = emit_mail(tx, host, .WakeAt { at: sign_in_wake(logins, due, init_path.offline()) })
     }
     let svc_open = false
     let svc_run = ServiceCheck {}
-    let svc_probe = provider.gmail_open(provider.GMAIL_API, provider.WireLimits { total_ms: 10000 }) catch { _ => return }
+    let svc_probe = provider.gmail_open(provider.GMAIL_API, provider.WireLimits { total_ms: 10000 }) catch {
+        _ => {
+            let _ = emit_mail(tx, host, .Stopped { fault: "Storage" })
+            return
+        }
+    }
     defer provider.GmailLink.close(move svc_probe)
     let svc_rev = post.revision(mut db)?
     if embed_svc {
@@ -253,17 +354,29 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
     loop {
         if !(active is .None) && rx.len() == 0 && !rx.is_closed() {
             let step_now = wall_ms()
+            let _ = idle_drain(idle_ev, mut sched, step_now)
             let other_due = autosync_other_due(logins, sched, active_pull_account(active), step_now)
-            let step = active_pull_step(mut db, mut active, mut sched, step_now, rx, other_due)?
+            let pull_acct = active_pull_account(active)
+            let step = try { active_pull_step(mut db, mut active, mut sched, step_now, rx, other_due)? } catch {
+                err => {
+                    if !bridge_is_busy(err.kind) { fail err }
+                    let now_err = wall_ms()
+                    due = now_err + BRIDGE_BUSY_BACKOFF_MS
+                    if pull_acct != "" { pull_record_err(mut sched, pull_acct, now_err) }
+                    if host != 0 {
+                        if !emit_mail(tx, host, .Notice { frame: "{\"type\":\"refresh_required\"}" }) { break }
+                        if !emit_mail(tx, host, .WakeAt { at: sign_in_wake(logins, due, false) }) { break }
+                    }
+                    continue
+                }
+            }
             if step.committed {
-                svc_rev = post.revision(mut db)?
+                svc_rev = try { post.revision(mut db)? } catch { err => if bridge_is_busy(err.kind) { svc_rev } else { fail err } }
                 if host != 0 && !emit_mail(tx, host, .Notice { frame: "{\"type\":\"refresh_required\"}" }) { break }
             }
             if step.parked { active_pull_park(mut active, mut parked) }
             if step.done {
-                let end_path = post.path_state(mut db)?
-                due = autosync_next_wake(mut db, logins, sched, next_mail(mut db, mut age)?)?
-                if host != 0 && tx.send(.WakeAt { at: sign_in_wake(logins, due, end_path.path == "Offline") }) is .Err(_) { break }
+                if bridge_after_step(mut db, logins, mut sched, mut age, mut idle_state, idle_ctl, idle_ev, demo, setup, host, tx, mut due, mut svc_rev, false, true)? is .Closed { break }
             }
             continue
         }
@@ -271,27 +384,53 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
         if active_pull_conflicts(active, parked, work) {
             active_pull_flush_and_drop(mut db, mut active)
             active_pull_unpark(mut parked)
-            svc_rev = post.revision(mut db)?
+            svc_rev = try { post.revision(mut db)? } catch { err => if bridge_is_busy(err.kind) { svc_rev } else { fail err } }
         }
         let _ = idle_drain(idle_ev, mut sched, wall_ms())
-        advance_mail(mut db, mut age, due)?
-        if !expire_sign_ins(mut db, profile_dir, mut logins, tx, host)? { return }
-        let online_now = post.path_state(mut db)?.path != "Offline"
+        try { advance_mail(mut db, mut age, due)? } catch {
+            err => if !bridge_is_busy(err.kind) { fail err }
+        }
+        let before_logins = logins.len()
+        let before_live: u64 = 0
+        for l in logins { if l.secret != "" { before_live += 1 } }
+        let keep_going = try { expire_sign_ins(mut db, profile_dir, mut logins, tx, host)? } catch {
+            err => if bridge_is_busy(err.kind) { true } else { fail err }
+        }
+        if !keep_going { return }
+        let after_live: u64 = 0
+        for l in logins { if l.secret != "" { after_live += 1 } }
+        if (logins.len() != before_logins || after_live < before_live) && (!(active is .None) || !parked.empty()) {
+            active_pull_flush_and_drop(mut db, mut active)
+            active_pull_unpark(mut parked)
+            svc_rev = try { post.revision(mut db)? } catch { err => if bridge_is_busy(err.kind) { svc_rev } else { fail err } }
+        }
+        let online_now = !post.path_state(db).offline()
         let result = match move work {
             .Reconnect => continue
             .ResumeDraft { owner, id } => place_draft(mut db, owner, id)
             .CheckIncoming => {
+                let prev_rev = svc_rev
+                let turn_busy = false
                 let checked = if demo { "{\"ok\":\"Idle\",\"next\":0}" }
                 else {
                     sched.enabled = true
-                    autosync_turn_json(autosync_tick_interactive(mut db, mut logins, mut sched, profile_dir, wall_ms(), mut active, mut parked, rx)?)
+                    try {
+                        autosync_turn_json(autosync_tick_interactive(mut db, mut logins, mut sched, profile_dir, wall_ms(), mut active, mut parked, rx)?)
+                    } catch {
+                        err => {
+                            if !bridge_is_busy(err.kind) { fail err }
+                            turn_busy = true
+                            ""
+                        }
+                    }
                 }
-                let _ = idle_drain(idle_ev, mut sched, wall_ms())
-                let end_path = post.path_state(mut db)?
-                idle_reconcile(mut idle_state, idle_ctl, logins, sched.enabled && !demo && !setup && host != 0 && end_path.path != "Offline" && !end_path.limited())
-                due = autosync_next_wake(mut db, logins, sched, next_mail(mut db, mut age)?)?
-                svc_rev = post.revision(mut db)?
-                if host != 0 && tx.send(.WakeAt { at: sign_in_wake(logins, due, end_path.path == "Offline") }) is .Err(_) { break }
+                let post_step = bridge_after_step(mut db, logins, mut sched, mut age, mut idle_state, idle_ctl, idle_ev, demo, setup, host, tx, mut due, mut svc_rev, true, true)?
+                if post_step is .Closed { break }
+                if turn_busy {
+                    let retry_at = std.num.max<u64>(due, wall_ms() + BRIDGE_BUSY_BACKOFF_MS)
+                    let tag = if svc_rev != prev_rev || post_step is .Busy { "Changed" } else { "Idle" }
+                    checked = "{\"ok\":\"${tag}\",\"next\":${retry_at}}"
+                }
                 if !emit_mail(tx, host, .Checked { result: checked }) { break }
                 if images { photo_arrivals(mut db, mut seen, tx, host) }
                 continue
@@ -328,7 +467,8 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
                 let compat = if booked is .None && prepared is .None {
                     api_compat_command(mut db, mut logins, mut sched, mut compat_state, profile_dir, demo, json)
                 } else { Option<str>.None }
-                if compat is .Some(cv) && host != 0 && (logins.len() != prev_len || (cv == "{\"ok\":\"Configured\"}" && (json.contains("\"RequestKeychainAccess\"") || json.contains("\"AdoptClientNow\"")))) {
+                let cmd_kind = bridge_parse_cmd(json)
+                if compat is .Some(cv) && host != 0 && (logins.len() != prev_len || (cv == "{\"ok\":\"Configured\"}" && (cmd_kind is .RequestKeychainAccess | .AdoptClientNow))) {
                     let _ = emit_mail(tx, host, autosync_sessions_event(logins, []))
                 }
                 if booked is .None && prepared is .None && compat is .None { autosync_note_command(mut sched, json) }
@@ -336,15 +476,22 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
                     else if prepared is .Some(v) { v.clone() }
                     else if compat is .Some(v) { v.clone() }
                     else {
-                        let first = autosync_request(mut db, mut logins, sched, json)? ?? local_request(mut db, json)
+                        let first = try { autosync_request(mut db, mut logins, sched, json)? ?? local_request(mut db, json) } catch {
+                            err => if bridge_is_busy(err.kind) { "{\"err\":\"Busy\"}" } else { fail err }
+                        }
                         if !demo && online_now && profile_dir != "" && kc_is_auth_error(first) &&
                             kc_command_is_read(json) && kc_refresh_any_oauth(mut db, profile_dir, mut logins) {
-                            autosync_request(mut db, mut logins, sched, json)? ?? first.clone()
+                            try { autosync_request(mut db, mut logins, sched, json)? ?? first.clone() } catch {
+                                err => if bridge_is_busy(err.kind) { "{\"err\":\"Busy\"}" } else { fail err }
+                            }
                         } else { first }
                     }
-                if answer == "{\"ok\":\"Configured\"}" && (json.contains("\"SetForeground\":true") || json.contains("\"NetworkChanged\"")) {
-                    let min_age: u64 = if json.contains("\"NetworkChanged\"") { 0 } else { 15_000 }
-                    autosync_nudge_ready(mut sched, logins, wall_ms(), min_age)
+                if answer == "{\"ok\":\"Configured\"}" {
+                    match cmd_kind {
+                        .NetworkChanged => autosync_nudge_ready(mut sched, logins, wall_ms(), 0)
+                        .SetForeground { on: true } => autosync_nudge_ready(mut sched, logins, wall_ms(), 15_000)
+                        _ => ()
+                    }
                 }
                 kc_on_command_done(mut db, profile_dir, json, answer)
                 answer
@@ -377,27 +524,26 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
                 if !svc_open { continue }
                 let prev_len = logins.len()
                 let cmd_text = ask.command.clone()
+                let ask_resume = ask.resume
                 let reply = if ask.hook is .Some(_) {
                     depot.Reply { http_status: 404, result: "{\"err\":\"NotFound\"}" }
                 } else {
-                    service_result(mut db, mut logins, mut sched, mut compat_state, profile_dir, demo, mut svc_run, mut svc_probe, ask)?
+                    try {
+                        service_result(mut db, mut logins, mut sched, mut compat_state, profile_dir, demo, mut svc_run, mut svc_probe, ask)?
+                    } catch {
+                        err => if bridge_is_busy(err.kind) { depot.Reply { result: "{\"err\":\"Busy\"}" } } else { fail err }
+                    }
                 }
                 if !demo && cmd_text.len() > 0 { kc_on_command_done(mut db, profile_dir, cmd_text, reply.result) }
-                if host != 0 && (logins.len() != prev_len || (reply.result == "{\"ok\":\"Configured\"}" && (cmd_text.contains("\"RequestKeychainAccess\"") || cmd_text.contains("\"AdoptClientNow\"")))) {
+                let svc_cmd = bridge_parse_cmd(cmd_text)
+                if host != 0 && (logins.len() != prev_len || (reply.result == "{\"ok\":\"Configured\"}" && (svc_cmd is .RequestKeychainAccess | .AdoptClientNow))) {
                     let _ = emit_mail(tx, host, autosync_sessions_event(logins, []))
                 }
-                let _ = idle_drain(idle_ev, mut sched, wall_ms())
-                let end_path = post.path_state(mut db)?
-                idle_reconcile(mut idle_state, idle_ctl, logins, sched.enabled && !demo && !setup && host != 0 && end_path.path != "Offline" && !end_path.limited())
-                due = autosync_next_wake(mut db, logins, sched, next_mail(mut db, mut age)?)?
-                let latest = post.revision(mut db)?
-                let changed = latest != svc_rev || reply.changed
-                svc_rev = latest
+                let prev_rev = svc_rev
+                let svc_step = bridge_after_step(mut db, logins, mut sched, mut age, mut idle_state, idle_ctl, idle_ev, demo, setup, host, tx, mut due, mut svc_rev, true, false)?
+                let changed = svc_rev != prev_rev || reply.changed || (svc_step is .Busy && (cmd_text.len() > 0 || ask_resume != 0))
                 reply.changed = changed
                 reply.wake_at = due
-                if host != 0 && due != 0 {
-                    let _ = emit_mail(tx, host, .WakeAt { at: sign_in_wake(logins, due, end_path.path == "Offline") })
-                }
                 if changed && host != 0 {
                     let _ = emit_mail(tx, host, .Notice { frame: "{\"type\":\"refresh_required\"}" })
                 }
@@ -405,11 +551,7 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
                 continue
             }
         }
-        let _ = idle_drain(idle_ev, mut sched, wall_ms())
-        let end_path = post.path_state(mut db)?
-        idle_reconcile(mut idle_state, idle_ctl, logins, sched.enabled && !demo && !setup && host != 0 && end_path.path != "Offline" && !end_path.limited())
-        due = autosync_next_wake(mut db, logins, sched, next_mail(mut db, mut age)?)?
-        if host != 0 && tx.send(.WakeAt { at: sign_in_wake(logins, due, end_path.path == "Offline") }) is .Err(_) { break }
+        if bridge_after_step(mut db, logins, mut sched, mut age, mut idle_state, idle_ctl, idle_ev, demo, setup, host, tx, mut due, mut svc_rev, false, true)? is .Closed { break }
         if !emit_mail(tx, host, .Answer { result }) { break }
         if images { photo_arrivals(mut db, mut seen, tx, host) }
     }
@@ -419,7 +561,7 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
 /// engine may already have committed it. Keep forwarding notices while waiting.
 priv fn remote_answer(mut link: relay.Link, cmd: str, rx: std.sync.Channel<Work>,
                       tx: std.sync.Sink<MailEvent>, host: u64) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, MailWake } fails { ws.WsError } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, MailWake } fails { relay.WsError } {
     let submitted = relay.submit(mut link, cmd)?
     let id = match move submitted {
         .Ok(n) => n
@@ -435,8 +577,8 @@ priv fn remote_answer(mut link: relay.Link, cmd: str, rx: std.sync.Channel<Work>
 }
 
 priv fn service_loop(endpoint: str, grant: str, rx: std.sync.Channel<Work>, tx: std.sync.Sink<MailEvent>, host: u64)
-    needs { NativeKeychain, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Dns, std.sys.Fs, MailWake }
-    fails { ws.WsError } {
+    needs { NativeKeychain, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, MailWake }
+    fails { relay.WsError } {
     let link = relay.connect(endpoint, grant)?
     defer relay.close(move link)
     if !emit_mail(tx, host, .Ready) { return }
@@ -455,7 +597,8 @@ priv fn service_loop(endpoint: str, grant: str, rx: std.sync.Channel<Work>, tx: 
             .Ok(.CheckIncoming) => {
                 if !emit_mail(tx, host, .Checked { result: "{\"ok\":\"Idle\",\"next\":0}" }) { break }
             }
-            .Ok(.LocalAnswer { .. }) | .Ok(.SignInApps { .. }) | .Ok(.ResumeDraft { .. }) | .Ok(.FolderRead { .. }) | .Ok(.MailboxChanges { .. }) | .Ok(.UploadDraft { .. }) | .Ok(.Release { .. }) | .Ok(.ImapSettings { .. }) | .Ok(.SignInMicrosoft { .. }) | .Ok(.MicrosoftDecision { .. }) | .Ok(.SignInGoogle { .. }) | .Ok(.GoogleDecision { .. }) | .Ok(.SignInImap { .. }) | .Ok(.Import { .. }) => {
+            .Ok(.MicrosoftDecision { .. }) | .Ok(.GoogleDecision { .. }) => continue
+            .Ok(.LocalAnswer { .. }) | .Ok(.SignInApps { .. }) | .Ok(.ResumeDraft { .. }) | .Ok(.FolderRead { .. }) | .Ok(.MailboxChanges { .. }) | .Ok(.UploadDraft { .. }) | .Ok(.Release { .. }) | .Ok(.ImapSettings { .. }) | .Ok(.SignInMicrosoft { .. }) | .Ok(.SignInGoogle { .. }) | .Ok(.SignInImap { .. }) | .Ok(.Import { .. }) => {
                 if !emit_mail(tx, host, .Answer { result: "{\"err\":\"Invalid\"}" }) { break }
             }
             .Ok(.Command { json: cmd }) => {
@@ -481,12 +624,10 @@ priv fn service_loop(endpoint: str, grant: str, rx: std.sync.Channel<Work>, tx: 
 /// must not run migrations, recover queued work, or advance scheduled mail.
 /// SQLite enforces the same read-only boundary as the bridge's tool list.
 priv fn read_mail(path: str, rx: std.sync.Channel<Work>, tx: std.sync.Sink<MailEvent>)
-    needs { sqlite.SqliteSys, std.sys.Time, MailWake } fails { sqlite.SqliteError } {
+    needs { sqlite.SqliteSys, std.sys.Clock, MailWake } fails { sqlite.SqliteError } {
     let db = sqlite.Db.open_readonly(path)?
     defer { sqlite.Db.close(move db) ?? () }
     post.require_current(mut db)?
-    // Directory reads this connection’s TEMP-only network policy.
-    post.init_path(mut db)?
     if !emit_mail(tx, 0, .Ready) { return }
     loop {
         let work = try { rx.recv()? } catch { std.sync.ChannelClosed {} => break }
@@ -502,14 +643,13 @@ priv fn read_mail(path: str, rx: std.sync.Channel<Work>, tx: std.sync.Sink<MailE
 /// forwards to `fallback` if the read-only handle cannot be opened.
 pub fn serve_read_snapshot(path: str, rx: std.sync.Channel<Work>, tx: std.sync.Sink<MailEvent>,
                            fallback: std.sync.Sink<Work>, host: u64)
-    needs { sqlite.SqliteSys, std.sys.Time, MailWake } {
+    needs { sqlite.SqliteSys, std.sys.Clock, MailWake } {
     let first = try { rx.recv()? } catch { std.sync.ChannelClosed {} => return }
     let .Command { json: first_json } = move first else { return }
     let opened: Option<sqlite.Db> = try {
         let d = sqlite.Db.open_readonly(path)?
         errdefer { sqlite.Db.close(move d) ?? () }
         post.require_current(mut d)?
-        post.init_path(mut d)?
         .Some(move d)
     } catch { _ => .None }
     let .Some(db) = move opened else {
@@ -532,7 +672,7 @@ pub fn serve_read_snapshot(path: str, rx: std.sync.Channel<Work>, tx: std.sync.S
 }
 
 pub fn serve_mail(b: Backend, logins: Vec<SignIn>, auto_online: bool, rx: std.sync.Channel<Work>, tx: std.sync.Sink<MailEvent>, host: u64, mode: RunMode, read_only: bool)
-    needs { NativeKeychain, provider.NativeMail, provider.MailWire, sqlite.SqliteSys, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Dns, MailWake } {
+    needs { NativeKeychain, provider.NativeMail, provider.MailWire, sqlite.SqliteSys, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, MailWake } {
     let dummy_ctl = std.sync.Channel.new<IdleCtl>(1)
     let dummy_ev = std.sync.Channel.new<IdleEvent>(1)
     let dummy_svc = std.sync.Channel.new<depot.Reply>(1)
@@ -552,7 +692,7 @@ pub fn serve_mail(b: Backend, logins: Vec<SignIn>, auto_online: bool, rx: std.sy
 pub fn serve_mail_with_idle(b: Backend, logins: Vec<SignIn>, auto_online: bool, rx: std.sync.Channel<Work>, tx: std.sync.Sink<MailEvent>, host: u64, mode: RunMode, read_only: bool,
                             idle_ctl: std.sync.Sink<IdleCtl>, idle_ev: std.sync.Channel<IdleEvent>,
                             embed_svc: bool, svc_replies: std.sync.Sink<depot.Reply>)
-    needs { NativeKeychain, provider.NativeMail, provider.MailWire, sqlite.SqliteSys, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Dns, MailWake } {
+    needs { NativeKeychain, provider.NativeMail, provider.MailWire, sqlite.SqliteSys, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, MailWake } {
     defer tx.close()
     defer rx.close()
     defer svc_replies.close()
@@ -568,7 +708,7 @@ pub fn serve_mail_with_idle(b: Backend, logins: Vec<SignIn>, auto_online: bool, 
                 service_loop(endpoint, grant, rx, tx, host)?
                 break
             } catch {
-                ws.WsError.Handshake { status: 401, .. } | ws.WsError.Handshake { status: 403, .. } => "AuthRequired"
+                relay.WsError.Handshake { status: 401, .. } | relay.WsError.Handshake { status: 403, .. } => "AuthRequired"
                 _ => "Offline"
             }
             if !emit_mail(tx, host, .Stopped { fault: fault.clone() }) || host == 0 || fault != "Offline" { break }

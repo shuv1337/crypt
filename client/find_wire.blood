@@ -137,7 +137,10 @@ fn find_prefs_id_ok(id: str, kept: Vec<SavedSearch>) -> bool {
 /// only sound entries are kept: an id of its own, words the service would read, the same
 /// words once, and no more than a profile keeps.
 pub fn find_prefs_saved(json: str) -> Vec<SavedSearch> {
-    let root = std.json.decode_value_bytes(json, 16) ?? std.json.Value.Null
+    find_prefs_saved_value(std.json.decode_value_bytes(json, 16) ?? std.json.Value.Null)
+}
+
+pub fn find_prefs_saved_value(root: std.json.Value) -> Vec<SavedSearch> {
     let searches = field(root, "searches")
     let out: Vec<SavedSearch> = []
     for i in 0..length(searches) {

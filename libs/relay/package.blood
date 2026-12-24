@@ -1,8 +1,9 @@
 Package {
     name: "relay"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     ffi: .Some { value: Ffi {} }
     deps: [
-        Dep { name: "ws", allow_ffi: true }
-        Dep { name: "tls", allow_ffi: true }
+        Dep { name: "http", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", allow_ffi: true, caps: [.Fs] }
     ]
 }

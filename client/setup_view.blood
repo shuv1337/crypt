@@ -116,7 +116,7 @@ fn setup_tallest() -> f32 {
 
 /// The form, a sheet layer directly under the root stack. A press outside it does nothing:
 /// what was typed is only put away by Escape or Cancel.
-pub fn draw_setup(s: Shell, mut v: ui.slab.View<Act>) {
+pub fn draw_setup(s: Shell, mut v: ui.View<Act>) {
     // One sheet at a time, as Settings: the renderer sets every word of the overlay layer over
     // every fill on it.
     if s.palette.open { return }
@@ -129,22 +129,22 @@ pub fn draw_setup(s: Shell, mut v: ui.slab.View<Act>) {
     let height = setup_height(s, inner)
     let tall = height > room
     let top: f32 = if tall { 24.0 } else { std.num.max<f32>(24.0, (s.vh - std.num.max<f32>(height, setup_tallest())) / 2.0) }
-    let high: ui.slab.Len = if tall { .Fixed(room) } else { .Hug }
+    let high: ui.Sizing = if tall { .Fixed(room) } else { .Hug }
     let layer = sheet_layer(mut v, "setup", k)
-    let place = v.col("place", .Fill, .Fill, 0.0)
-    v.pad(insets(side, top, side, 24.0))
-    let sheet = v.col("sheet", .Fill, high, 0.0)
-    v.style(sheet_style(k))
+    let place = v.open_col("place", ui.Box { w: .Fill, h: .Fill, gap: 0.0 })
+    paper.v_pad(mut v, insets(side, top, side, 24.0))
+    let sheet = v.open_col("sheet", ui.Box { w: .Fill, h: high, gap: 0.0 })
+    paper.v_style(mut v, sheet_style(k))
     v.describe_dialog()
     v.describe(0, setup_title(s))
     if tall {
-        let body = v.scroll("all", .Fill, .Fill, 0.0)
-        v.pad(ui.slab.Insets.all(SETUP_PAD))
+        let body = v.open_scroll("all", ui.Box { w: .Fill, h: .Fill, gap: 0.0 })
+        paper.v_pad(mut v, ui.Insets.all(SETUP_PAD))
         setup_content(s, k, inner, mut v)
         v.end(move body)
     } else {
-        let body = v.col("all", .Fill, .Hug, 0.0)
-        v.pad(ui.slab.Insets.all(SETUP_PAD))
+        let body = v.open_col("all", ui.Box { w: .Fill, h: .Hug, gap: 0.0 })
+        paper.v_pad(mut v, ui.Insets.all(SETUP_PAD))
         setup_content(s, k, inner, mut v)
         v.end(move body)
     }
@@ -154,8 +154,8 @@ pub fn draw_setup(s: Shell, mut v: ui.slab.View<Act>) {
 }
 
 /// Everything the form holds, in the order Tab walks it.
-fn setup_content(s: Shell, k: Look, inner: f32, mut v: ui.slab.View<Act>) {
-    let title = v.aligned("title", .Fill, .Fixed(SETUP_TITLE_H), 8.0, .Center)
+fn setup_content(s: Shell, k: Look, inner: f32, mut v: ui.View<Act>) {
+    let title = v.open_row("title", ui.Box { w: .Fill, h: .Fixed(SETUP_TITLE_H), gap: 8.0, align: .Center })
     label(mut v, "name", setup_title(s), font(17.0, ui.FACE_SEMIBOLD), k.text)
     v.spacer("gap", .Fill, .Fixed(1.0))
     keycap(mut v, "esc", "Esc", k)
@@ -165,7 +165,7 @@ fn setup_content(s: Shell, k: Look, inner: f32, mut v: ui.slab.View<Act>) {
         setup_words(mut v, "about", setup_sentence(s), inner, k.muted)
         v.spacer("over_fields", .Fill, .Fixed(SETUP_OVER_FIELDS))
         let well = setup_well(k, "address", .Fill, mut v)
-        v.field_in("q", "Email address", .Fill, .Fill, font(PT_CONTROL, ui.FACE_REGULAR), s.setup.address, on_setup_address)
+        v.text_field("q", "Email address", s.setup.address, ui.FieldSpec { w: .Fill, h: .Fill, font: .Some(font(PT_CONTROL, ui.FACE_REGULAR)) }, on_setup_address)
         setup_well_end(k, s.setup.address, mut v, move well)
     } else {
         setup_who(s, k, inner, mut v)
@@ -176,7 +176,7 @@ fn setup_content(s: Shell, k: Look, inner: f32, mut v: ui.slab.View<Act>) {
     }
     v.spacer("over_status", .Fill, .Fixed(SETUP_OVER_STATUS))
     if setup_help(s) != "" {
-        let row = v.aligned("app_password", .Fill, .Fixed(SETUP_LINK_H), 0.0, .Center)
+        let row = v.open_row("app_password", ui.Box { w: .Fill, h: .Fixed(SETUP_LINK_H), gap: 0.0, align: .Center })
         v.spacer("before", .Fill, .Fixed(1.0))
         setup_link(s, k, "visit", "Get an app password…", "Open ${s.setup.guide.name}’s app password settings in your browser",
             .SetupHelp { address: s.setup.address.value.clone() }, mut v)
@@ -193,30 +193,30 @@ fn setup_content(s: Shell, k: Look, inner: f32, mut v: ui.slab.View<Act>) {
 
 /// A sentence in the small type, in a cell as tall as the lines it takes: nothing under it
 /// moves when its words change, and an empty one keeps its line.
-fn setup_words(mut v: ui.slab.View<Act>, key: str, text: str, inner: f32, color: ui.Color) {
-    let cell = v.col(key, .Fill, .Fixed(setup_words_h(text, inner)), 0.0)
-    v.style(ui.slab.Style { clip_children: true })
-    v.text_box("t", text, .Fill, .Hug, font(PT_META, ui.FACE_REGULAR))
+fn setup_words(mut v: ui.View<Act>, key: str, text: str, inner: f32, color: ui.Color) {
+    let cell = v.open_col(key, ui.Box { w: .Fill, h: .Fixed(setup_words_h(text, inner)), gap: 0.0 })
+    paper.v_style(mut v, ui.Style { clip_children: true })
+    v.text_box("t", text, .Fill, .Hug, v.style(ui.Style { font: font(PT_META, ui.FACE_REGULAR) }))
     ink(mut v, color)
     v.end(move cell)
 }
 
 /// A well cut into the sheet for the field declared next: the whole well types.
-fn setup_well(k: Look, key: str, w: ui.slab.Len, mut v: ui.slab.View<Act>) -> ui.slab.Group {
-    let well = v.stack(key, w, .Fixed(SETUP_FIELD_H))
-    v.style(well_style(k, k.well_sheet, R_KEY))
+fn setup_well(k: Look, key: str, w: ui.Sizing, mut v: ui.View<Act>) -> ui.Group {
+    let well = v.open_stack(key, ui.Box { w: w, h: .Fixed(SETUP_FIELD_H) })
+    paper.v_style(mut v, well_style(k, k.well_sheet, R_KEY))
     well
 }
 
 /// The field just declared in its well: no box of its own, its words on one centred line, a
 /// tone back while they are only its name or stand still, and the keys' ring on the well's
 /// own corners.
-fn setup_well_end(k: Look, f: ui.TextField, mut v: ui.slab.View<Act>, move well: ui.slab.Group) {
+fn setup_well_end(k: Look, f: ui.TextField, mut v: ui.View<Act>, move well: ui.Group) {
     let id = v.last_id()
     let y = (SETUP_FIELD_H - LH_CONTROL) / 2.0
-    v.style(ui.slab.Style {
-        fill_color: .Some(ui.Color.clear())
-        ink_color: .Some(if f.value.len() == 0 { k.faint } else if f.read_only { k.muted } else { k.text })
+    paper.v_style(mut v, ui.Style {
+        bg: .Some(ui.Color.clear())
+        color: .Some(if f.value.len() == 0 { k.faint } else if f.read_only { k.muted } else { k.text })
         pad: insets(12.0, y, 12.0, y), radius: R_KEY, focus_for: id
     })
     v.end(move well)
@@ -224,12 +224,12 @@ fn setup_well_end(k: Look, f: ui.TextField, mut v: ui.slab.View<Act>, move well:
 
 /// The address being added, its middle left out where it is longer than its line, and Change
 /// while it can still be changed.
-fn setup_who(s: Shell, k: Look, inner: f32, mut v: ui.slab.View<Act>) {
+fn setup_who(s: Shell, k: Look, inner: f32, mut v: ui.View<Act>) {
     let changing = s.setup.step is .Server && !s.setup.smtp
     let link: f32 = if changing { 72.0 } else { 0.0 }
     let room = ui.nonneg_f32(inner - link) * 0.94
     let address = middle_fit(s.setup.address.value, lnk_wide(s.setup.address.value, PT_CONTROL, true), room)
-    let row = v.aligned("who", .Fill, .Fixed(SETUP_TITLE_H), 8.0, .Center)
+    let row = v.open_row("who", ui.Box { w: .Fill, h: .Fixed(SETUP_TITLE_H), gap: 8.0, align: .Center })
     line(mut v, "address", address, .Fill, PANE_WORDS_LH, font(PT_CONTROL, ui.FACE_MEDIUM), k.text)
     if changing { setup_link(s, k, "change", "Change", "Change the address", Act.SetupBack, mut v) }
     v.end(move row)
@@ -237,27 +237,27 @@ fn setup_who(s: Shell, k: Look, inner: f32, mut v: ui.slab.View<Act>) {
 
 /// The server's fields, each a row with its name before it: the server, its port, the user
 /// name. They stand still (and a tone back) once they are submitted.
-fn setup_server(s: Shell, k: Look, inner: f32, mut v: ui.slab.View<Act>) {
+fn setup_server(s: Shell, k: Look, inner: f32, mut v: ui.View<Act>) {
     let names: f32 = if inner < 300.0 { 84.0 } else { 104.0 }
-    let rows = v.col("fields", .Fill, .Hug, SETUP_ROW_GAP)
+    let rows = v.open_col("fields", ui.Box { w: .Fill, h: .Hug, gap: SETUP_ROW_GAP })
 
     let server = if s.setup.smtp { "SMTP server" } else { "IMAP server" }
     let host = setup_row(k, "host", server, names, mut v)
     let host_well = setup_well(k, "well", .Fill, mut v)
-    v.field_in("q", server, .Fill, .Fill, font(PT_CONTROL, ui.FACE_REGULAR), s.setup.host, on_setup_host)
+    v.text_field("q", server, s.setup.host, ui.FieldSpec { w: .Fill, h: .Fill, font: .Some(font(PT_CONTROL, ui.FACE_REGULAR)) }, on_setup_host)
     setup_well_end(k, s.setup.host, mut v, move host_well)
     v.end(move host)
 
     let port = setup_row(k, "port", "Port", names, mut v)
     let port_well = setup_well(k, "well", .Fixed(96.0), mut v)
-    v.field_in("q", "Port", .Fill, .Fill, font(PT_CONTROL, ui.FACE_REGULAR), s.setup.port, on_setup_port)
+    v.text_field("q", "Port", s.setup.port, ui.FieldSpec { w: .Fill, h: .Fill, font: .Some(font(PT_CONTROL, ui.FACE_REGULAR)) }, on_setup_port)
     setup_well_end(k, s.setup.port, mut v, move port_well)
     v.spacer("rest", .Fill, .Fixed(1.0))
     v.end(move port)
 
     let user = setup_row(k, "user", "Username", names, mut v)
     let user_well = setup_well(k, "well", .Fill, mut v)
-    v.field_in("q", "Username", .Fill, .Fill, font(PT_CONTROL, ui.FACE_REGULAR), s.setup.user, on_setup_user)
+    v.text_field("q", "Username", s.setup.user, ui.FieldSpec { w: .Fill, h: .Fill, font: .Some(font(PT_CONTROL, ui.FACE_REGULAR)) }, on_setup_user)
     setup_well_end(k, s.setup.user, mut v, move user_well)
     v.end(move user)
 
@@ -265,48 +265,48 @@ fn setup_server(s: Shell, k: Look, inner: f32, mut v: ui.slab.View<Act>) {
 }
 
 /// A field's row: its name in the names' column, then (declared by the caller) its well.
-fn setup_row(k: Look, key: str, name: str, names: f32, mut v: ui.slab.View<Act>) -> ui.slab.Group {
-    let row = v.aligned(key, .Fill, .Fixed(SETUP_FIELD_H), 0.0, .Center)
-    v.text_box("name", name, .Fixed(names), .Hug, font(PT_CONTROL, ui.FACE_REGULAR))
+fn setup_row(k: Look, key: str, name: str, names: f32, mut v: ui.View<Act>) -> ui.Group {
+    let row = v.open_row(key, ui.Box { w: .Fill, h: .Fixed(SETUP_FIELD_H), gap: 0.0, align: .Center })
+    v.text_box("name", name, .Fixed(names), .Hug, v.style(ui.Style { font: font(PT_CONTROL, ui.FACE_REGULAR) }))
     ink(mut v, k.muted)
     row
 }
 
 /// The form's one solid action, its whole width. While a password is asked for or a sign-in
 /// waits there is nothing to press: it lies flat and says what is waited for.
-fn setup_go(s: Shell, k: Look, mut v: ui.slab.View<Act>) {
+fn setup_go(s: Shell, k: Look, mut v: ui.View<Act>) {
     let live = s.setup.step is .Address | .Server
     if live {
         let _ = setup_solid(mut v, "go", setup_go_words(s), .Fill, SETUP_KEY_H, s, k, Act.SetupNext)
         return
     }
-    v.button_box("go", setup_go_words(s), .Fill, .Fixed(SETUP_KEY_H), font_mid(PT_CONTROL, ui.FACE_MEDIUM), Act.Noop)
+    v.button_box("go", setup_go_words(s), .Fill, .Fixed(SETUP_KEY_H), v.style(ui.Style { font: font_mid(PT_CONTROL, ui.FACE_MEDIUM) }), Act.Noop)
     let y = (SETUP_KEY_H - LH_CONTROL) / 2.0
     let flat = well_style(k, k.well_sheet, R_KEY)
-    v.style(ui.slab.Style { ink_color: .Some(k.faint), pad: insets(18.0, y, 18.0, y), ..flat })
-    v.describe(ui.slab.DISABLED, "")
+    paper.v_style(mut v, ui.Style { color: .Some(k.faint), pad: insets(18.0, y, 18.0, y), ..flat })
+    v.describe(ui.DISABLED, "")
 }
 
 /// A surface's one solid action (Detent's primary), `h` tall, its words on one centred line.
-fn setup_solid(mut v: ui.slab.View<Act>, key: str, words: str, w: ui.slab.Len, h: f32, s: Shell, k: Look,
+fn setup_solid(mut v: ui.View<Act>, key: str, words: str, w: ui.Sizing, h: f32, s: Shell, k: Look,
     move msg: Act) -> ui.Id {
-    v.button_box(key, words, w, .Fixed(h), font_mid(PT_CONTROL, ui.FACE_SEMIBOLD), move msg)
+    v.button_box(key, words, w, .Fixed(h), v.style(ui.Style { font: font_mid(PT_CONTROL, ui.FACE_SEMIBOLD) }), move msg)
     let id = v.last_id()
     let y = ui.nonneg_f32((h - LH_CONTROL) / 2.0)
     let solid = primary_style(k, id == s.hover, R_KEY)
-    v.style(ui.slab.Style { pad: insets(18.0, y, 18.0, y), focus_for: id, ..solid })
+    paper.v_style(mut v, ui.Style { pad: insets(18.0, y, 18.0, y), focus_for: id, ..solid })
     id
 }
 
 /// Plain words that are pressed, quiet until the pointer is on them. `said` is what a screen
 /// reader says where the words alone would not do.
-fn setup_link(s: Shell, k: Look, key: str, words: str, said: str, move msg: Act, mut v: ui.slab.View<Act>) {
-    v.button_box(key, words, .Hug, .Fixed(SETUP_LINK_H), font_mid(PT_META, ui.FACE_MEDIUM), move msg)
+fn setup_link(s: Shell, k: Look, key: str, words: str, said: str, move msg: Act, mut v: ui.View<Act>) {
+    v.button_box(key, words, .Hug, .Fixed(SETUP_LINK_H), v.style(ui.Style { font: font_mid(PT_META, ui.FACE_MEDIUM) }), move msg)
     let id = v.last_id()
     let y = ui.nonneg_f32((SETUP_LINK_H - LH_ROW) / 2.0)
-    v.style(ui.slab.Style {
-        fill_color: .Some(if id == s.hover { k.sheet_lift } else { ui.Color.clear() })
-        ink_color: .Some(if id == s.hover { k.text } else { k.muted })
+    paper.v_style(mut v, ui.Style {
+        bg: .Some(if id == s.hover { k.sheet_lift } else { ui.Color.clear() })
+        color: .Some(if id == s.hover { k.text } else { k.muted })
         radius: R_ROW, pad: insets(8.0, y, 8.0, y), focus_for: id
     })
     if said != "" { v.describe(0, said) }
@@ -314,10 +314,10 @@ fn setup_link(s: Shell, k: Look, key: str, words: str, said: str, move msg: Act,
 
 /// Cancel, under the button: it puts the form away, or lets go of a sign-in that is being
 /// asked for or waiting and returns to the server's fields.
-fn setup_links(s: Shell, k: Look, inner: f32, mut v: ui.slab.View<Act>) {
+fn setup_links(s: Shell, k: Look, inner: f32, mut v: ui.View<Act>) {
     let compact = inner < 408.0
     let waiting = s.setup.step is .Asking | .Held | .Connecting
-    let row = v.aligned("links", .Fill, .Fixed(SETUP_LINK_H), 0.0, .Center)
+    let row = v.open_row("links", ui.Box { w: .Fill, h: .Fixed(SETUP_LINK_H), gap: 0.0, align: .Center })
     v.spacer("lead", .Fill, .Fixed(1.0))
     if secure_input() && s.setup.step is .Server && !s.setup.smtp && s.setup.rejoin == "" && !s.setup.microsoft.active {
         let method = if s.setup.google.active && setup_method(s.setup) is .Gmail { "Use an app password" }
@@ -337,12 +337,12 @@ fn setup_links(s: Shell, k: Look, inner: f32, mut v: ui.slab.View<Act>) {
 
 /// Settings' accounts end with the way to add one, a row like theirs: its glyph and its words,
 /// lifted under the pointer.
-pub fn setup_entry_row(s: Shell, k: Look, mut v: ui.slab.View<Act>) {
-    let cell = v.col("add_account", .Fill, .Fixed(PRF_ACCOUNT_H), 0.0)
-    let box = v.stack("row", .Fill, .Fill)
+pub fn setup_entry_row(s: Shell, k: Look, mut v: ui.View<Act>) {
+    let cell = v.open_col("add_account", ui.Box { w: .Fill, h: .Fixed(PRF_ACCOUNT_H), gap: 0.0 })
+    let box = v.open_stack("row", ui.Box { w: .Fill, h: .Fill })
     let id = hit(mut v, "open", "Add account", ui.Color.clear(), k.sheet_lift, s.hover, R_SHEET_ROW, Act.SetupOpen)
     let tone = if id == s.hover { k.text } else { k.muted }
-    let words = v.aligned("words", .Fill, .Fill, 8.0, .Center)
+    let words = v.open_row("words", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center })
     v.decorative()
     symbol(mut v, "glyph", "plus", 16.0, 13.0, tone)
     line(mut v, "name", "Add account", .Fill, LH_CONTROL, font(PT_CONTROL, ui.FACE_MEDIUM), tone)
@@ -353,8 +353,8 @@ pub fn setup_entry_row(s: Shell, k: Look, mut v: ui.slab.View<Act>) {
 
 /// A mailbox with no mail in it offers the same as its one solid action, centred in the
 /// open column.
-pub fn setup_entry_key(mut v: ui.slab.View<Act>, s: Shell, k: Look) {
-    let row = v.row("add_account", .Fill, .Hug, 0.0)
+pub fn setup_entry_key(mut v: ui.View<Act>, s: Shell, k: Look) {
+    let row = v.open_row("add_account", ui.Box { w: .Fill, h: .Hug, gap: 0.0 })
     v.spacer("lead", .Fill, .Fixed(1.0))
     let _ = setup_solid(mut v, "open", "Add account", .Hug, 34.0, s, k, Act.SetupOpen)
     v.spacer("trail", .Fill, .Fixed(1.0))

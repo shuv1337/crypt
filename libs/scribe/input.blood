@@ -125,14 +125,14 @@ fn in_commit_marked(mut e: Editor, now_ns: u64) -> (bool, bool) {
 }
 
 /// Commits an open IME composition and resets the host's IME state when one was active.
-fn in_end_compose(mut e: Editor, mut sh: ui.WindowShell, now_ns: u64) -> bool needs { ui.WindowHost } {
+fn in_end_compose(mut e: Editor, mut sh: ui.Window, now_ns: u64) -> bool needs { ui.WindowHost } {
     let (had, changed) = in_commit_marked(mut e, now_ns)
     if had { ime_reset(mut e, mut sh) }
     changed
 }
 
 /// Re-wraps against the shell before an operation that reads lines if the cache is stale.
-fn in_prep_lines(mut e: Editor, mut sh: ui.WindowShell, keep_scroll: bool) needs { ui.WindowHost } {
+fn in_prep_lines(mut e: Editor, mut sh: ui.Window, keep_scroll: bool) needs { ui.WindowHost } {
     if !laid(e) {
         if keep_scroll { e.reveal = false }
         relayout(mut e, mut sh)
@@ -226,14 +226,14 @@ fn in_delete(mut e: Editor, unit: ui.CaretUnit, dir: InDir, now_ns: u64) {
         let to = in_step(e, caret, dir, .Grapheme)
         if to != caret {
             let kind = if right { EditKind.Delete } else { EditKind.Backspace }
-            let _ = replace(mut e, ui_doc.Selection { anchor: caret, caret: to }, "", kind, now_ns)
+            let _ = replace(mut e, ui.doc.Selection { anchor: caret, caret: to }, "", kind, now_ns)
         }
         return
     }
     if unit is .Word {
         let to = in_step(e, caret, dir, .Word)
         if to != caret {
-            let _ = replace(mut e, ui_doc.Selection { anchor: caret, caret: to }, "", .Separate, now_ns)
+            let _ = replace(mut e, ui.doc.Selection { anchor: caret, caret: to }, "", .Separate, now_ns)
         }
         return
     }
@@ -244,7 +244,7 @@ fn in_delete(mut e: Editor, unit: ui.CaretUnit, dir: InDir, now_ns: u64) {
     let edge = to_doc(e, if right { l.end } else { l.start })
     let to = if caret != edge { edge } else { in_step(e, caret, dir, .Grapheme) }
     if to != caret {
-        let _ = replace(mut e, ui_doc.Selection { anchor: caret, caret: to }, "", .Separate, now_ns)
+        let _ = replace(mut e, ui.doc.Selection { anchor: caret, caret: to }, "", .Separate, now_ns)
     }
 }
 
@@ -324,13 +324,13 @@ fn in_preedit(mut e: Editor, raw: str, a: i32, b: i32) {
     }
     let anchor: u64 = if a < 0 { 0 } else { a.to_u64() }
     let caret: u64 = if b < 0 { 0 } else { b.to_u64() }
-    set_marked(mut e, clean, ui_doc.Selection { anchor, caret })
+    set_marked(mut e, clean, ui.doc.Selection { anchor, caret })
     e.ended_preedit = false
 }
 
 /// Commits IME or typed text over the committed selection with undo grouping for plain single clusters.
 fn in_commit(mut e: Editor, raw: str, mods: u32, now_ns: u64) {
-    let composed = (mods & ui.COMMIT_COMPOSED) != 0u32 || composing(e) || e.ended_preedit
+    let composed = (mods & ui.engine.COMMIT_COMPOSED) != 0u32 || composing(e) || e.ended_preedit
     e.ended_preedit = false
     let clean = normalize(raw)
     if clean.len() == 0 {
@@ -469,10 +469,10 @@ fn in_release(mut e: Editor) -> bool {
 }
 
 /// Decodes and applies `EV_KEY` chords; returns false untouched for app-level and unknown chords.
-fn in_key(mut e: Editor, mut sh: ui.WindowShell, ev: ui.HostEvent) -> bool needs { ui.WindowHost } {
+fn in_key(mut e: Editor, mut sh: ui.Window, ev: ui.engine.HostEvent) -> bool needs { ui.WindowHost } {
     if ev.a <= 0 { return false }
-    let key = ui.mac_key(ev.a)
-    let mods = ui.mac_mods(ev.mods)
+    let key = ui.engine.mac_key(ev.a)
+    let mods = ui.engine.mac_mods(ev.mods)
     if key is .Tab || key is .Escape { return false }
     if (key is .Enter) && mods.cmd { return false }
     if key is .Enter {
@@ -588,7 +588,7 @@ fn in_key(mut e: Editor, mut sh: ui.WindowShell, ev: ui.HostEvent) -> bool needs
             }
             if std.os.macos() && mods.ctrl && !mods.cmd && !mods.opt {
                 let ch: u32 = match key {
-                    ui.slab.KeyIn.Char { ch } => if ch >= 'A' && ch <= 'Z' { ch + 32u32 } else { ch }
+                    ui.KeyIn.Char { ch } => if ch >= 'A' && ch <= 'Z' { ch + 32u32 } else { ch }
                     _ => 0u32
                 }
                 if ch == 'n' || ch == 'p' {
@@ -604,14 +604,14 @@ fn in_key(mut e: Editor, mut sh: ui.WindowShell, ev: ui.HostEvent) -> bool needs
     }
 }
 
-pub fn input(mut e: Editor, mut sh: ui.WindowShell, ev: ui.HostEvent) -> bool needs { ui.WindowHost } {
-    if ev.kind == ui.EV_KEY {
+pub fn input(mut e: Editor, mut sh: ui.Window, ev: ui.engine.HostEvent) -> bool needs { ui.WindowHost } {
+    if ev.kind == ui.engine.EV_KEY {
         if !in_key(mut e, mut sh, ev) { return false }
         relayout(mut e, mut sh)
         return true
     }
-    if ev.kind == ui.EV_TEXT {
-        let mods = ui.mac_mods(ev.mods)
+    if ev.kind == ui.engine.EV_TEXT {
+        let mods = ui.engine.mac_mods(ev.mods)
         if mods.cmd || mods.ctrl || !in_valid_scalar(ev.b) { return false }
         e.focused = true
         let _ = in_end_compose(mut e, mut sh, ev.t_ns)
@@ -619,7 +619,7 @@ pub fn input(mut e: Editor, mut sh: ui.WindowShell, ev: ui.HostEvent) -> bool ne
         relayout(mut e, mut sh)
         return true
     }
-    if ev.kind == ui.EV_PREEDIT {
+    if ev.kind == ui.engine.EV_PREEDIT {
         e.focused = true
         let raw = ui.field_ime_text(sh.host_handle(), ev)
         in_preedit(mut e, raw, ev.a, ev.b)
@@ -627,7 +627,7 @@ pub fn input(mut e: Editor, mut sh: ui.WindowShell, ev: ui.HostEvent) -> bool ne
         relayout(mut e, mut sh)
         return true
     }
-    if ev.kind == ui.EV_COMMIT {
+    if ev.kind == ui.engine.EV_COMMIT {
         e.focused = true
         let raw = ui.field_ime_text(sh.host_handle(), ev)
         if sh.host_handle() == 0 && raw.len() == 0 && in_valid_scalar(ev.b) {
@@ -637,18 +637,18 @@ pub fn input(mut e: Editor, mut sh: ui.WindowShell, ev: ui.HostEvent) -> bool ne
         relayout(mut e, mut sh)
         return true
     }
-    if ev.kind == ui.EV_DOWN {
+    if ev.kind == ui.engine.EV_DOWN {
         let px = ev.a.to_f32() / 16.0
         let py = ev.b.to_f32() / 16.0
         if !e.view.contains(px, py) { return false }
         e.focused = true
         let _ = in_end_compose(mut e, mut sh, ev.t_ns)
         in_prep_lines(mut e, mut sh, true)
-        in_press(mut e, px, py, ui.mac_mods(ev.mods).shift, ev.t_ns)
+        in_press(mut e, px, py, ui.engine.mac_mods(ev.mods).shift, ev.t_ns)
         relayout(mut e, mut sh)
         return true
     }
-    if ev.kind == ui.EV_MOVE {
+    if ev.kind == ui.engine.EV_MOVE {
         // (-1, -1) is the host's word for a pointer that left the window: there is nothing to
         // hit, and a drag in progress keeps the selection it has.
         if ev.a == -16 && ev.b == -16 {
@@ -663,12 +663,12 @@ pub fn input(mut e: Editor, mut sh: ui.WindowShell, ev: ui.HostEvent) -> bool ne
         relayout(mut e, mut sh)
         return true
     }
-    if ev.kind == ui.EV_UP {
+    if ev.kind == ui.engine.EV_UP {
         if !in_release(mut e) { return false }
         relayout(mut e, mut sh)
         return true
     }
-    if ev.kind == ui.EV_SCROLL {
+    if ev.kind == ui.engine.EV_SCROLL {
         if !e.view.contains(e.pointer.last_x, e.pointer.last_y) { return false }
         in_prep_lines(mut e, mut sh, true)
         let dy = -(ev.b.to_f32() / 16.0)
@@ -677,7 +677,7 @@ pub fn input(mut e: Editor, mut sh: ui.WindowShell, ev: ui.HostEvent) -> bool ne
         relayout(mut e, mut sh)
         return true
     }
-    if ev.kind == ui.EV_BLUR {
+    if ev.kind == ui.engine.EV_BLUR {
         e.pointer.grip = .Idle
         let _ = in_end_compose(mut e, mut sh, ev.t_ns)
         relayout(mut e, mut sh)
@@ -686,24 +686,24 @@ pub fn input(mut e: Editor, mut sh: ui.WindowShell, ev: ui.HostEvent) -> bool ne
     false
 }
 
-pub fn focus(mut e: Editor, mut sh: ui.WindowShell) needs { ui.WindowHost } {
+pub fn focus(mut e: Editor, mut sh: ui.Window) needs { ui.WindowHost } {
     e.focused = true
     touch(mut e)
     relayout(mut e, mut sh)
 }
 
-pub fn blur(mut e: Editor, mut sh: ui.WindowShell) needs { ui.WindowHost } {
+pub fn blur(mut e: Editor, mut sh: ui.Window) needs { ui.WindowHost } {
     let _ = in_end_compose(mut e, mut sh, 0)
     e.pointer = Pointer { last_x: e.pointer.last_x, last_y: e.pointer.last_y }
     e.focused = false
     relayout(mut e, mut sh)
 }
 
-pub fn contains(e: Editor, ev: ui.HostEvent) -> bool {
+pub fn contains(e: Editor, ev: ui.engine.HostEvent) -> bool {
     e.view.contains(ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0)
 }
 
-pub fn paste(mut e: Editor, mut sh: ui.WindowShell, text: str) -> bool needs { ui.WindowHost } {
+pub fn paste(mut e: Editor, mut sh: ui.Window, text: str) -> bool needs { ui.WindowHost } {
     let committed = in_end_compose(mut e, mut sh, 0)
     let changed = in_paste_raw(mut e, text, 0)
     relayout(mut e, mut sh)

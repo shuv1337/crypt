@@ -1,0 +1,1683 @@
+/// Tests for pkg/sqlite: memory and file databases, WAL, read-only refusal, exact text/blob
+/// lengths, integer limits, strict column types, extended constraint codes, transactions,
+/// savepoints, FTS5, migrations, and a differential check against the system `sqlite3` CLI.
+namespace sqlite;
+
+priv fn no_params() -> std.Vec<Value> {
+    let none: std.Vec<Value> = [];
+    none
+}
+
+priv fn expect_read_only(err: SqliteError) -> bool {
+    err.kind == ErrorKind.ReadOnly || err.kind == ErrorKind.Sql { primary: 8u32 }
+}
+
+/// Whether the system SQLite was compiled with URI filename support (`SQLITE_USE_URI`).
+priv fn sqlite_use_uri() -> bool needs { SqliteSys } fails { SqliteError } {
+    let db = Db.open_memory()?
+    defer { Db.close(move db) ?? () }
+    db.query_int("SELECT sqlite_compileoption_used('USE_URI')", no_params())? == 1i64
+}
+
+/// Opens `path` in `mode` and checks its journal mode (plus `synchronous = NORMAL` and a write when writable), closing through `defer`.
+priv fn check_open_mode(path: str, mode: OpenMode, journal: str) -> bool needs { SqliteSys } fails { SqliteError } {
+    let db = Db.open(path, mode)?
+    defer { Db.close(move db) ?? () }
+    let journal_ok: bool = db.query_text("PRAGMA journal_mode", no_params())? == journal
+    if !(mode is OpenMode.ReadOnly) {
+        db.exec("CREATE TABLE t (v INTEGER); INSERT INTO t VALUES (1)")?
+        journal_ok && db.query_int("PRAGMA synchronous", no_params())? == 1i64 && db.query_int("SELECT COUNT(*) FROM t", no_params())? == 1i64
+    } else {
+        journal_ok
+    }
+}
+
+/// Asserts `refused` is a WAL refusal naming the returned mode, mentioning the pragma, and not echoing `path`.
+priv fn expect_wal_refusal(refused: Option<SqliteError>, mode: str, path: str) -> () fails { SqliteError } {
+    let Option.Some { value: err } = refused else { fail own_error(ErrorKind.Sql { primary: 1u32 }, "a WAL-declining file was accepted") }
+    assert err.kind == ErrorKind.Sql { primary: 1u32 } && err.message.contains("PRAGMA journal_mode = WAL")
+    assert err.message.contains("`${mode}`") && !err.message.contains(path)
+}
+
+/// Asserts `refused` is a WAL refusal mentioning the pragma and not echoing `path`, leaving the
+/// rollback journal spelling SQLite reports for an immutable file platform-dependent.
+priv fn expect_wal_refusal_mode_free(refused: Option<SqliteError>, path: str) -> () fails { SqliteError } {
+    let Option.Some { value: err } = refused else { fail own_error(ErrorKind.Sql { primary: 1u32 }, "a WAL-declining file was accepted") }
+    assert err.kind == ErrorKind.Sql { primary: 1u32 } && err.message.contains("PRAGMA journal_mode = WAL")
+    assert err.message.contains("returned `") && err.message.contains("not `wal`") && !err.message.contains(path)
+}
+
+test "memory database executes, binds every value kind, and reads typed rows" {
+    provide { SqliteSys } {
+        let db = Db.open_memory()?
+        let failed: Option<SqliteError> = try {
+            db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT NOT NULL, score REAL, ok BOOLEAN)")?
+            let p1: std.Vec<Value> = [Value.Int { value: 1i64 }, Value.Text { value: "one" }, Value.Real { value: 1.5 }, Value.Bool { value: true }]
+            db.exec_params("INSERT INTO t VALUES (?1, ?2, ?3, ?4)", p1)?
+            let p2: std.Vec<Value> = [Value.Int { value: 2i64 }, Value.Text { value: "two" }, Value.Real { value: -0.25 }, Value.Bool { value: false }]
+            db.exec_params("INSERT INTO t VALUES (?1, ?2, ?3, ?4)", p2)?
+            let p3: std.Vec<Value> = [Value.Null, Value.Text { value: "none" }, Value.Null, Value.Null]
+            db.exec_params("INSERT INTO t VALUES (?1, ?2, ?3, ?4)", p3)?
+            assert db.changes() == 1i64
+            assert db.last_insert_rowid() == 3i64
+            let ins = db.prepare("INSERT INTO t VALUES (?1, ?2, ?3, ?4)")?
+            defer { Stmt.close(move ins) ?? () }
+            Stmt.bind_null(mut ins, 1u32)?
+            Stmt.bind_text(mut ins, 2u32, "bound-t")?
+            Stmt.bind_real(mut ins, 3u32, 3.25)?
+            Stmt.bind_bool(mut ins, 4u32, true)?
+            assert !Stmt.step(mut ins)?
+            assert db.last_insert_rowid() == 4i64
+            Stmt.reset(mut ins)?
+            Stmt.bind_null(mut ins, 1u32)?
+            Stmt.bind_text(mut ins, 2u32, "bound-f")?
+            Stmt.bind_real(mut ins, 3u32, -7.5)?
+            Stmt.bind_bool(mut ins, 4u32, false)?
+            assert !Stmt.step(mut ins)?
+            assert db.last_insert_rowid() == 5i64
+            assert db.query_int("SELECT COUNT(*) FROM t", no_params())? == 5i64
+            let p4: std.Vec<Value> = [Value.Int { value: 2i64 }]
+            assert db.query_text("SELECT name FROM t WHERE id = ?1", p4)? == "two"
+            let st = db.prepare("SELECT id, name, score, ok FROM t ORDER BY id")?
+            let st_failed: Option<SqliteError> = try {
+                assert st.col_count() == 4u32
+                assert Stmt.step(mut st)?
+                assert st.col_name(1)? == "name"
+                assert st.int(0)? == 1i64
+                assert st.text(1)? == "one"
+                assert st.real(2)? == 1.5
+                assert st.bool(3)?
+                assert !st.is_null(1)?
+                assert Stmt.step(mut st)?
+                assert st.real(2)? == -0.25
+                assert !st.bool(3)?
+                assert Stmt.step(mut st)?
+                assert st.int(0)? == 3i64 && st.is_null(2)? && st.is_null(3)?
+                assert st.text(1)? == "none"
+                assert Stmt.step(mut st)?
+                assert st.int(0)? == 4i64 && st.text(1)? == "bound-t" && st.real(2)? == 3.25 && st.bool(3)?
+                assert Stmt.step(mut st)?
+                assert st.int(0)? == 5i64 && st.text(1)? == "bound-f" && st.real(2)? == -7.5 && !st.bool(3)?
+                assert !Stmt.step(mut st)?
+                Option.None
+            } catch { err => Option.Some { value: err } }
+            Stmt.close(move st)?
+            if st_failed is Option.Some { value } { fail value }
+            Option.None
+        } catch { err => Option.Some { value: err } }
+        Db.close(move db)?
+        if failed is Option.Some { value } { fail value }
+    }
+}
+
+/// Whether none of the three files an accidental `:memory:` disk database leaves behind exists.
+priv fn no_memory_files() -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let plain: bool = !std.sys.Fs.exists(":memory:")?
+    let wal: bool = !std.sys.Fs.exists(":memory:-wal")?
+    let shm: bool = !std.sys.Fs.exists(":memory:-shm")?
+    plain && wal && shm
+}
+
+/// `:memory:` is a database, not a filename: opening, writing and closing it leaves no
+/// `:memory:`, `:memory:-wal` or `:memory:-shm` in the working directory, for every mode.
+test ":memory: opens no disk file whatever mode asks for it" {
+    provide { std.sys.SystemFs, SqliteSys } {
+        assert no_memory_files()?
+        let a = Db.open_memory()?
+        let a_failed: Option<SqliteError> = try {
+            assert a.query_text("PRAGMA journal_mode", no_params())? == "memory"
+            assert a.query_int("PRAGMA synchronous", no_params())? == 1i64
+            a.exec("CREATE TABLE t (v INTEGER)")?
+            Option.None
+        } catch { err => Option.Some { value: err } }
+        Db.close(move a)?
+        if a_failed is Option.Some { value } { fail value }
+        let b = Db.open(":memory:", OpenMode.ReadWrite { create: true })?
+        let b_failed: Option<SqliteError> = try {
+            b.exec("PRAGMA journal_mode = WAL")?
+            b.exec("CREATE TABLE t (v INTEGER)")?
+            Option.None
+        } catch { err => Option.Some { value: err } }
+        Db.close(move b)?
+        if b_failed is Option.Some { value } { fail value }
+        let c = Db.open(":memory:", OpenMode.ReadOnly)?
+        Db.close(move c)?
+        assert no_memory_files()?
+    }
+}
+
+/// A symlinked parent (macOS `/tmp` -> `/private/tmp`, Windows junction, or any link on the way)
+/// is resolved before `NOFOLLOW`, so it opens like the real directory; a symbolic link standing at
+/// the database path itself is still refused, exactly as `std.sys.Fs.write` refuses one.
+test "a symlinked parent directory opens and only the database's own link is refused" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, SqliteSys } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("b2_sqlite_link")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let real: str = td.join("real")?
+        std.sys.Fs.make_dir_all(real)?
+        let dir_link: str = td.join("link")?
+        std.r#test.make_dir_link(dir_link.clone(), real.clone())?
+        let through: str = std.path.join(dir_link, "through.db")
+        let db = Db.open(through, OpenMode.ReadWrite { create: true })?
+        let built: Option<SqliteError> = try {
+            db.exec("CREATE TABLE t (v INTEGER)")?
+            let p: std.Vec<Value> = [Value.Int { value: 1i64 }]
+            db.exec_params("INSERT INTO t VALUES (?1)", p)?
+            Option.None
+        } catch { err => Option.Some { value: err } }
+        Db.close(move db)?
+        if built is Option.Some { value } { fail value }
+        let real_db: str = std.path.join(real, "through.db")
+        assert std.sys.Fs.exists(real_db)?
+        let alias: str = td.join("alias.db")?
+        if std.r#test.try_make_file_link(alias.clone(), real_db)? {
+            let open_error: Option<SqliteError> = try {
+                let bad = Db.open(alias, OpenMode.ReadWrite { create: false })?
+                Db.close(move bad)?
+                Option.None
+            } catch { err => Option.Some { value: err } }
+            if open_error is Option.None { fail own_error(ErrorKind.Sql { primary: 1u32 }, "a symlinked database path opened") }
+        }
+    }
+}
+
+/// A backup is one real file under the directory the caller named: `Db.vacuum_into` resolves a
+/// symlinked parent (macOS `/tmp`, or any link on the way) and doubles a `'` in the path, so a
+/// name that would end a quoted SQL literal early still names the file the caller meant. The copy
+/// is the database as it stood when the backup ran, not whatever the live file holds later.
+test "vacuum_into writes a readable backup through a symlinked directory and a quoted path" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, SqliteSys } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("b2_sqlite_vacuum")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let real: str = td.join("real")?
+        std.sys.Fs.make_dir_all(real)?
+        let link: str = td.join("link")?
+        std.r#test.make_dir_link(link.clone(), real.clone())?
+        let live: str = td.join("live.db")?
+        let dest: str = std.path.join(link, "don't-stop.db")
+        let db = Db.open(live, OpenMode.ReadWrite { create: true })?
+        let wrote: Option<SqliteError> = try {
+            db.exec("CREATE TABLE note (body TEXT)")?
+            let p: std.Vec<Value> = [Value.Text { value: "kept" }]
+            db.exec_params("INSERT INTO note VALUES (?1)", p)?
+            db.vacuum_into(dest)?
+            db.exec("DELETE FROM note")?
+            Option.None
+        } catch { err => Option.Some { value: err } }
+        Db.close(move db)?
+        if wrote is Option.Some { value } { fail value }
+        // Remove the link: the backup names a file under the real directory, so it stays readable.
+        std.sys.Fs.remove(link)?
+        let backup: str = std.path.join(real, "don't-stop.db")
+        assert std.sys.Fs.exists(backup)?
+        let copy = Db.open_readonly(backup)?
+        let read: Option<SqliteError> = try {
+            assert copy.query_int("SELECT COUNT(*) FROM note", no_params())? == 1i64
+            assert copy.query_text("SELECT body FROM note", no_params())? == "kept"
+            Option.None
+        } catch { err => Option.Some { value: err } }
+        Db.close(move copy)?
+        if read is Option.Some { value } { fail value }
+    }
+}
+
+/// `VACUUM INTO` never overwrites, so a second backup to the same name fails and leaves the first
+/// one intact; an empty path and `:memory:` (a database, never a file) are refused before SQL runs.
+test "vacuum_into refuses an existing backup, an empty path, and :memory:" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, SqliteSys } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("b2_sqlite_vacuum_refuse")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let dest: str = td.join("once.db")?
+        let live: str = td.join("live.db")?
+        let db = Db.open(live, OpenMode.ReadWrite { create: true })?
+        let checked: Option<SqliteError> = try {
+            db.exec("CREATE TABLE t (v INTEGER)")?
+            db.exec("INSERT INTO t VALUES (1)")?
+            db.vacuum_into(dest)?
+            db.exec("INSERT INTO t VALUES (2)")?
+            let again: Option<SqliteError> = try {
+                db.vacuum_into(dest)?
+                Option.None
+            } catch { err => Option.Some { value: err } }
+            assert again is Option.Some { .. }
+            let copy = Db.open_readonly(dest)?
+            let read: Option<SqliteError> = try {
+                assert copy.query_int("SELECT COUNT(*) FROM t", no_params())? == 1i64
+                Option.None
+            } catch { err => Option.Some { value: err } }
+            Db.close(move copy)?
+            if read is Option.Some { value } { fail value }
+            let empty: Option<SqliteError> = try {
+                db.vacuum_into("")?
+                Option.None
+            } catch { err => Option.Some { value: err } }
+            assert empty is Option.Some { .. }
+            let memory: Option<SqliteError> = try {
+                db.vacuum_into(":memory:")?
+                Option.None
+            } catch { err => Option.Some { value: err } }
+            assert memory is Option.Some { .. }
+            Option.None
+        } catch { err => Option.Some { value: err } }
+        Db.close(move db)?
+        if checked is Option.Some { value } { fail value }
+    }
+}
+
+/// `SQLITE_OPEN_MEMORY` makes `VACUUM INTO` step to DONE and write no file at all, so a connection
+/// with no file of its own is refused by name and leaves the destination absent rather than
+/// reporting a backup that does not exist.
+test "vacuum_into refuses a memory database instead of writing nothing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, SqliteSys } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("b2_sqlite_vacuum_mem")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let dest: str = td.join("never.db")?
+        let db = Db.open_memory()?
+        let refused: Option<SqliteError> = try {
+            db.exec("CREATE TABLE t (v INTEGER)")?
+            db.vacuum_into(dest)?
+            Option.None
+        } catch { err => Option.Some { value: err } }
+        Db.close(move db)?
+        if refused is Option.None { fail own_error(ErrorKind.Sql { primary: 1u32 }, "a memory database reported a backup") }
+        assert !std.sys.Fs.exists(dest)?
+    }
+}
+
+/// `VACUUM INTO` opens its destination without `NOFOLLOW` or `O_EXCL` and reads a dangling link
+/// as "no file yet", so a backup could create a file at the link's target outside the backup
+/// directory. The leaf is probed before any SQL runs: a link standing at `dest` fails and the
+/// file it names is never created.
+test "vacuum_into refuses a dangling symlink at the destination and writes nothing through it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, SqliteSys } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("b2_sqlite_vacuum_dangling")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let backup_dir: str = td.join("backup")?
+        std.sys.Fs.make_dir_all(backup_dir)?
+        let outside: str = td.join("outside.db")?
+        let dest: str = std.path.join(backup_dir, "escape.db")
+        if std.r#test.try_make_file_link(dest.clone(), outside.clone())? {
+            let live: str = td.join("live.db")?
+            let db = Db.open(live, OpenMode.ReadWrite { create: true })?
+            let refused: Option<SqliteError> = try {
+                db.exec("CREATE TABLE t (v INTEGER)")?
+                db.exec("INSERT INTO t VALUES (1)")?
+                db.vacuum_into(dest)?
+                Option.None
+            } catch { err => Option.Some { value: err } }
+            Db.close(move db)?
+            if refused is Option.Some { value } {
+                assert value.kind == ErrorKind.Sql { primary: 14u32 }
+            } else {
+                fail own_error(ErrorKind.Sql { primary: 1u32 }, "a dangling symlink at the destination was followed")
+            }
+            assert !std.sys.Fs.exists(outside)?
+            let _: str = std.sys.Fs.read_link(dest)?
+        }
+    }
+}
+
+/// `VACUUM INTO` treats a 0-byte file at the destination as absent and truncates it, so a backup
+/// could destroy a file the caller meant to keep. The leaf probe refuses any existing entry before
+/// SQL runs, and the 0-byte file survives untouched.
+test "vacuum_into refuses a 0-byte destination and leaves it empty" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, SqliteSys } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("b2_sqlite_vacuum_zero")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let dest: str = td.join("empty.db")?
+        let empty: std.Vec<u8> = []
+        std.sys.Fs.write(dest.clone(), empty)?
+        let before: std.Vec<u8> = std.sys.Fs.read(dest.clone())?
+        assert before.len() == 0u64
+        let live: str = td.join("live.db")?
+        let db = Db.open(live, OpenMode.ReadWrite { create: true })?
+        let refused: Option<SqliteError> = try {
+            db.exec("CREATE TABLE t (v INTEGER)")?
+            db.exec("INSERT INTO t VALUES (1)")?
+            db.vacuum_into(dest)?
+            Option.None
+        } catch { err => Option.Some { value: err } }
+        Db.close(move db)?
+        if refused is Option.Some { value } {
+            assert value.kind == ErrorKind.Sql { primary: 1u32 }
+        } else {
+            fail own_error(ErrorKind.Sql { primary: 1u32 }, "a 0-byte destination was overwritten")
+        }
+        let after: std.Vec<u8> = std.sys.Fs.read(dest)?
+        assert after.len() == 0u64
+    }
+}
+
+test "a file database enables WAL and keeps committed rows across reopen" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, SqliteSys } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("b2_sqlite_wal")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let path: str = td.join("wal.db")?
+        let db = Db.open(path, OpenMode.ReadWrite { create: true })?
+        let first: Option<SqliteError> = try {
+            assert std.text.lower(db.query_text("PRAGMA journal_mode", no_params())?) == "wal"
+            assert db.query_int("PRAGMA synchronous", no_params())? == 1i64
+            db.exec("CREATE TABLE k (id INTEGER PRIMARY KEY, v TEXT)")?
+            let p5: std.Vec<Value> = [Value.Int { value: 7i64 }, Value.Text { value: "seven" }]
+            db.exec_params("INSERT INTO k VALUES (?1, ?2)", p5)?
+            Option.None
+        } catch { err => Option.Some { value: err } }
+        Db.close(move db)?
+        if first is Option.Some { value } { fail value }
+        let again = Db.open(path, OpenMode.ReadWrite { create: false })?
+        let second: Option<SqliteError> = try {
+            assert again.query_int("SELECT COUNT(*) FROM k", no_params())? == 1i64
+            assert again.query_text("SELECT v FROM k WHERE id = 7", no_params())? == "seven"
+            Option.None
+        } catch { err => Option.Some { value: err } }
+        Db.close(move again)?
+        if second is Option.Some { value } { fail value }
+    }
+}
+
+/// Memory databases in every spelling (including SQLite URI names when the system library
+/// enables `SQLITE_USE_URI`), SQLite's empty-path temporary database, and read-only connections
+/// keep SQLite's native journal mode; writable ones still set `synchronous = NORMAL`.
+test "memory, temporary, and read-only connections keep native journal modes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, SqliteSys } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("b2_sqlite_modes")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let named: str = td.join("named-memory.db")?
+        let ro_path: str = td.join("delete-mode.db")?
+        assert check_open_mode(":memory:", OpenMode.ReadWrite { create: true }, "memory")?
+        assert check_open_mode(":memory:", OpenMode.Memory, "memory")?
+        assert check_open_mode(":memory:", OpenMode.ReadOnly, "memory")?
+        assert check_open_mode(named.clone(), OpenMode.Memory, "memory")?
+        assert check_open_mode("", OpenMode.ReadWrite { create: true }, "delete")?
+        assert !std.sys.Fs.exists(named.clone())?
+        assert !std.sys.Fs.exists("${named}-wal")?
+        assert !std.sys.Fs.exists("${named}-shm")?
+        if sqlite_use_uri()? {
+            assert check_open_mode("file::memory:", OpenMode.ReadWrite { create: true }, "memory")?
+            assert check_open_mode("file::memory:?cache=shared", OpenMode.ReadWrite { create: true }, "memory")?
+            assert check_open_mode("file:name?mode=memory&cache=shared", OpenMode.ReadWrite { create: true }, "memory")?
+            assert check_open_mode("file:", OpenMode.ReadWrite { create: true }, "delete")?
+            assert check_open_mode("file::memory:", OpenMode.ReadOnly, "memory")?
+        }
+
+        {
+            let w = Db.open(ro_path.clone(), OpenMode.ReadWrite { create: true })?
+            defer { Db.close(move w) ?? () }
+            w.exec("PRAGMA journal_mode = DELETE; CREATE TABLE r (v INTEGER); INSERT INTO r VALUES (5)")?
+        }
+        let ro = Db.open_readonly(ro_path)?
+        defer { Db.close(move ro) ?? () }
+        assert ro.query_text("PRAGMA journal_mode", no_params())? == "delete"
+        assert ro.query_int("SELECT v FROM r", no_params())? == 5i64
+    }
+}
+
+/// A real file database whose SQLite URI declines WAL (`immutable=1`) must fail closed: the
+/// error names the returned mode and never echoes the path. Builds without URI filenames test
+/// the focused validation helper over the same returned mode and file decision.
+test "a WAL-declining file fails closed naming the returned mode without echoing its path" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, SqliteSys } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("b2_sqlite_decline")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let path: str = td.join("declines.db")?
+        check_wal_result("wal", path.clone())?
+        check_wal_result("memory", "")?
+        check_wal_result("delete", "")?
+        let pure_refusal: Option<SqliteError> = try {
+            check_wal_result("delete", path.clone())?
+            Option.None
+        } catch { err => Option.Some { value: err } }
+        expect_wal_refusal(pure_refusal, "delete", path.clone())?
+        if sqlite_use_uri()? {
+            {
+                let w = Db.open(path.clone(), OpenMode.ReadWrite { create: true })?
+                defer { Db.close(move w) ?? () }
+                w.exec("CREATE TABLE declines (v INTEGER); INSERT INTO declines VALUES (1); PRAGMA journal_mode = DELETE")?
+                assert w.query_text("PRAGMA journal_mode", no_params())? == "delete"
+            }
+            let real_refusal: Option<SqliteError> = try {
+                let db = Db.open("file:${path}?immutable=1", OpenMode.ReadWrite { create: false })?
+                defer { Db.close(move db) ?? () }
+                Option.None
+            } catch { err => Option.Some { value: err } }
+            expect_wal_refusal_mode_free(real_refusal, path.clone())?
+        }
+    }
+}
+
+/// An ordinary table named `pragma_database_list` carrying a misleading empty `main` file row
+/// must not decide whether a writable connection is file-backed; `PRAGMA database_list` does.
+test "an ordinary pragma_database_list relation cannot mask the real main database file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, SqliteSys } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("b2_sqlite_shadow")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let path: str = td.join("shadow.db")?
+        if sqlite_use_uri()? {
+            {
+                let w = Db.open(path.clone(), OpenMode.ReadWrite { create: true })?
+                defer { Db.close(move w) ?? () }
+                w.exec("CREATE TABLE pragma_database_list (seq INTEGER, name TEXT, file TEXT); INSERT INTO pragma_database_list VALUES (0, 'main', '')")?
+                assert w.query_int("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'pragma_database_list'", no_params())? == 1i64
+                assert w.query_text("SELECT file FROM pragma_database_list WHERE name = 'main'", no_params())? == ""
+                w.exec("PRAGMA journal_mode = DELETE")?
+                assert w.query_text("PRAGMA journal_mode", no_params())? == "delete"
+            }
+            let real_refusal: Option<SqliteError> = try {
+                let db = Db.open("file:${path}?immutable=1", OpenMode.ReadWrite { create: false })?
+                defer { Db.close(move db) ?? () }
+                Option.None
+            } catch { err => Option.Some { value: err } }
+            expect_wal_refusal_mode_free(real_refusal, path.clone())?
+        }
+    }
+}
+
+test "open_readonly refuses writes, sees foreign keys on, and leaves the file untouched" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, SqliteSys } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("b2_sqlite_ro")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let path: str = td.join("ro.db")?
+        let writer = Db.open(path, OpenMode.ReadWrite { create: true })?
+        let made: Option<SqliteError> = try {
+            writer.exec("CREATE TABLE p (id INTEGER PRIMARY KEY)")?
+            let p6: std.Vec<Value> = [Value.Int { value: 1i64 }]
+            writer.exec_params("INSERT INTO p VALUES (?1)", p6)?
+            Option.None
+        } catch { err => Option.Some { value: err } }
+        Db.close(move writer)?
+        if made is Option.Some { value } { fail value }
+        let ro = Db.open_readonly(path)?
+        let checked: Option<SqliteError> = try {
+            assert ro.query_int("PRAGMA foreign_keys", no_params())? == 1i64
+            assert ro.query_int("SELECT COUNT(*) FROM p", no_params())? == 1i64
+            let refused: bool = try { ro.exec("INSERT INTO p VALUES (2)")?; false } catch { err => expect_read_only(err) }
+            assert refused
+            let p7: std.Vec<Value> = [Value.Int { value: 3i64 }]
+            let refused_param: bool = try { ro.exec_params("INSERT INTO p VALUES (?1)", p7)?; false } catch { err => expect_read_only(err) }
+            assert refused_param
+            Option.None
+        } catch { err => Option.Some { value: err } }
+        Db.close(move ro)?
+        if checked is Option.Some { value } { fail value }
+    }
+}
+
+test "text binds keep an interior NUL and blobs keep arbitrary bytes" {
+    provide { SqliteSys } {
+        let db = Db.open_memory()?
+        let failed: Option<SqliteError> = try {
+            db.exec("CREATE TABLE b (id INTEGER PRIMARY KEY, t TEXT, raw BLOB)")?
+            let text: str = "a\0b"
+            let blob: std.Vec<u8> = [0u8, 1u8, 0u8, 255u8]
+            let ins = db.prepare("INSERT INTO b VALUES (?1, ?2, ?3)")?
+            let ins_failed: Option<SqliteError> = try {
+                Stmt.bind_int(mut ins, 1u32, 1i64)?
+                Stmt.bind_text(mut ins, 2u32, text)?
+                Stmt.bind_blob(mut ins, 3u32, blob.view_of())?
+                assert !Stmt.step(mut ins)?
+                Option.None
+            } catch { err => Option.Some { value: err } }
+            Stmt.close(move ins)?
+            if ins_failed is Option.Some { value } { fail value }
+            let sel = db.prepare("SELECT t, raw FROM b")?
+            let sel_failed: Option<SqliteError> = try {
+                assert Stmt.step(mut sel)?
+                let got: str = sel.text(0)?
+                assert got.len == 3u64 && got.byte(0) == 97u8 && got.byte(1) == 0u8 && got.byte(2) == 98u8
+                let bytes: std.Vec<u8> = sel.blob(1)?
+                assert bytes.len() == 4u64 && bytes[0] == 0u8 && bytes[1] == 1u8 && bytes[2] == 0u8 && bytes[3] == 255u8
+                Option.None
+            } catch { err => Option.Some { value: err } }
+            Stmt.close(move sel)?
+            if sel_failed is Option.Some { value } { fail value }
+            Option.None
+        } catch { err => Option.Some { value: err } }
+        Db.close(move db)?
+        if failed is Option.Some { value } { fail value }
+    }
+}
+
+test "i64 limits round-trip and a u64 above i64.MAX fails RangeOverflow" {
+    provide { SqliteSys } {
+        let db = Db.open_memory()?
+        let failed: Option<SqliteError> = try {
+            db.exec("CREATE TABLE n (v INTEGER NOT NULL)")?
+            let ins = db.prepare("INSERT INTO n VALUES (?1)")?
+            let ins_failed: Option<SqliteError> = try {
+                Stmt.bind_int(mut ins, 1u32, std.i64.MIN)?
+                assert !Stmt.step(mut ins)?
+                Stmt.reset(mut ins)?
+                Stmt.bind_int(mut ins, 1u32, std.i64.MAX)?
+                assert !Stmt.step(mut ins)?
+                Stmt.reset(mut ins)?
+                let too_big: bool = try { Stmt.bind_u64(mut ins, 1u32, std.i64.MAX.to_u64() + 1u64)?; false } catch { err => err.kind == ErrorKind.RangeOverflow }
+                assert too_big
+                Stmt.bind_u64(mut ins, 1u32, 42u64)?
+                assert !Stmt.step(mut ins)?
+                Option.None
+            } catch { err => Option.Some { value: err } }
+            Stmt.close(move ins)?
+            if ins_failed is Option.Some { value } { fail value }
+            let sel = db.prepare("SELECT v FROM n ORDER BY rowid")?
+            let sel_failed: Option<SqliteError> = try {
+                assert Stmt.step(mut sel)?
+                assert sel.int(0)? == std.i64.MIN
+                assert Stmt.step(mut sel)?
+                assert sel.int(0)? == std.i64.MAX
+                assert Stmt.step(mut sel)?
+                assert sel.u64(0)? == 42u64
+                Option.None
+            } catch { err => Option.Some { value: err } }
+            Stmt.close(move sel)?
+            if sel_failed is Option.Some { value } { fail value }
+            Option.None
+        } catch { err => Option.Some { value: err } }
+        Db.close(move db)?
+        if failed is Option.Some { value } { fail value }
+    }
+}
+
+test "strict getters reject a column of another SQLite type" {
+    provide { SqliteSys } {
+        let db = Db.open_memory()?
+        let failed: Option<SqliteError> = try {
+            db.exec("CREATE TABLE t (i INTEGER, s TEXT)")?
+            let p8: std.Vec<Value> = [Value.Int { value: 5i64 }, Value.Text { value: "five" }]
+            db.exec_params("INSERT INTO t VALUES (?1, ?2)", p8)?
+            let st = db.prepare("SELECT i, s FROM t")?
+            let st_failed: Option<SqliteError> = try {
+                assert Stmt.step(mut st)?
+                let int_as_text: bool = try { let _ = st.text(0)?; false } catch { err => err.kind == ErrorKind.ColumnType }
+                assert int_as_text
+                let text_as_int: bool = try { let _ = st.int(1)?; false } catch { err => err.kind == ErrorKind.ColumnType }
+                assert text_as_int
+                let text_as_real: bool = try { let _ = st.real(1)?; false } catch { err => err.kind == ErrorKind.ColumnType }
+                assert text_as_real
+                Option.None
+            } catch { err => Option.Some { value: err } }
+            Stmt.close(move st)?
+            if st_failed is Option.Some { value } { fail value }
+            Option.None
+        } catch { err => Option.Some { value: err } }
+        Db.close(move db)?
+        if failed is Option.Some { value } { fail value }
+    }
+}
+
+test "unique and foreign-key violations carry their extended constraint kinds" {
+    provide { SqliteSys } {
+        let db = Db.open_memory()?
+        let failed: Option<SqliteError> = try {
+            db.exec("CREATE TABLE parent (id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE)")?
+            db.exec("CREATE TABLE child (id INTEGER PRIMARY KEY, parent_id INTEGER NOT NULL REFERENCES parent(id))")?
+            let p9b: std.Vec<Value> = [Value.Int { value: 1i64 }, Value.Text { value: "a@b" }]
+            db.exec_params("INSERT INTO parent (id, email) VALUES (?1, ?2)", p9b)?
+            let p10: std.Vec<Value> = [Value.Int { value: 2i64 }, Value.Text { value: "a@b" }]
+            let unique: bool = try { db.exec_params("INSERT INTO parent (id, email) VALUES (?1, ?2)", p10)?; false } catch { err => err.kind == ErrorKind.ConstraintUnique }
+            assert unique
+            let p11: std.Vec<Value> = [Value.Int { value: 1i64 }, Value.Int { value: 99i64 }]
+            let foreign: bool = try { db.exec_params("INSERT INTO child VALUES (?1, ?2)", p11)?; false } catch { err => { assert err.extended == 787u32; err.kind == ErrorKind.ConstraintForeignKey } }
+            assert foreign
+            assert db.query_int("SELECT COUNT(*) FROM child", no_params())? == 0i64
+            Option.None
+        } catch { err => Option.Some { value: err } }
+        Db.close(move db)?
+        if failed is Option.Some { value } { fail value }
+    }
+}
+
+test "a duplicate primary key reports ConstraintUnique" {
+    provide { SqliteSys } {
+        let db = Db.open_memory()?
+        let failed: Option<SqliteError> = try {
+            db.exec("CREATE TABLE k (id INTEGER PRIMARY KEY)")?
+            let first: std.Vec<Value> = [Value.Int { value: 1i64 }]
+            db.exec_params("INSERT INTO k VALUES (?1)", first)?
+            let second: std.Vec<Value> = [Value.Int { value: 1i64 }]
+            let duplicated: bool = try { db.exec_params("INSERT INTO k VALUES (?1)", second)?; false } catch { err => err.kind == ErrorKind.ConstraintUnique }
+            assert duplicated
+            Option.None
+        } catch { err => Option.Some { value: err } }
+        Db.close(move db)?
+        if failed is Option.Some { value } { fail value }
+    }
+}
+
+test "write_tx rolls back a failed body and commits a successful one" {
+    provide { SqliteSys } {
+        let db = Db.open_memory()?
+        let failed: Option<SqliteError> = try {
+            db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY)")?
+            let rolled: bool = try {
+                let _: i64 = db.write_tx(|mut tx| {
+                    let inner: std.Result<i64, SqliteError> = try {
+                        tx.exec("INSERT INTO t VALUES (1)")?
+                        tx.exec("THIS IS NOT SQL")?
+                        std.Result.Ok { value: 1i64 }
+                    } catch { err => std.Result.Err { error: err } };
+                    inner
+                })?
+                false
+            } catch { SqliteError { .. } => true }
+            assert rolled
+            assert db.query_int("SELECT COUNT(*) FROM t", no_params())? == 0i64
+            let committed: i64 = db.write_tx(|mut tx| {
+                let inner: std.Result<i64, SqliteError> = try {
+                    tx.exec("INSERT INTO t VALUES (2)")?
+                    tx.exec("INSERT INTO t VALUES (3)")?
+                    std.Result.Ok { value: 5i64 }
+                } catch { err => std.Result.Err { error: err } };
+                inner
+            })?
+            assert committed == 5i64
+            assert db.query_int("SELECT COUNT(*) FROM t", no_params())? == 2i64
+            Option.None
+        } catch { err => Option.Some { value: err } }
+        Db.close(move db)?
+        if failed is Option.Some { value } { fail value }
+    }
+}
+
+test "read_tx sees a consistent snapshot and savepoints roll back or release" {
+    provide { SqliteSys } {
+        let db = Db.open_memory()?
+        let failed: Option<SqliteError> = try {
+            db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY)")?
+            db.exec("INSERT INTO t VALUES (1)")?
+            let count: i64 = db.read_tx(|mut tx| {
+                let inner: std.Result<i64, SqliteError> = try {
+                    std.Result.Ok { value: tx.query_int("SELECT COUNT(*) FROM t", no_params())? }
+                } catch { err => std.Result.Err { error: err } };
+                inner
+            })?
+            assert count == 1i64
+            let _: i64 = db.write_tx(|mut tx| {
+                let inner: std.Result<i64, SqliteError> = try {
+                    tx.exec("INSERT INTO t VALUES (2)")?
+                    let rolled = try {
+                        let _: i64 = tx.savepoint("123", |mut inner| try {
+                            inner.exec("INSERT INTO t VALUES (3)")?
+                            std.Result.Err { error: own_error(ErrorKind.Sql { primary: 1u32 }, "rollback") }
+                        } catch { err => std.Result.Err { error: err } })?
+                        false
+                    } catch { SqliteError { .. } => true }
+                    assert rolled
+                    let _: i64 = tx.savepoint("select", |mut inner| try {
+                        inner.exec("INSERT INTO t VALUES (4)")?
+                        std.Result.Ok { value: 1i64 }
+                    } catch { err => std.Result.Err { error: err } })?
+                    std.Result.Ok { value: 1i64 }
+                } catch { err => std.Result.Err { error: err } };
+                inner
+            })?
+            assert db.query_int("SELECT COUNT(*) FROM t", no_params())? == 3i64
+            assert db.query_int("SELECT COUNT(*) FROM t WHERE id = 2", no_params())? == 1i64
+            assert db.query_int("SELECT COUNT(*) FROM t WHERE id = 3", no_params())? == 0i64
+            assert db.query_int("SELECT COUNT(*) FROM t WHERE id = 4", no_params())? == 1i64
+            Option.None
+        } catch { err => Option.Some { value: err } }
+        Db.close(move db)?
+        if failed is Option.Some { value } { fail value }
+    }
+}
+
+test "FTS5 is available and a MATCH query ranks the expected row" {
+    provide { SqliteSys } {
+        let db = Db.open_memory()?
+        let failed: Option<SqliteError> = try {
+            db.exec("CREATE VIRTUAL TABLE docs USING fts5(body)")?
+            let p12: std.Vec<Value> = [Value.Text { value: "the quick brown fox" }]
+            db.exec_params("INSERT INTO docs(body) VALUES (?1)", p12)?
+            let p13: std.Vec<Value> = [Value.Text { value: "a slow green turtle" }]
+            db.exec_params("INSERT INTO docs(body) VALUES (?1)", p13)?
+            let p14: std.Vec<Value> = [Value.Text { value: "quick" }]
+            let hits: i64 = db.query_int("SELECT COUNT(*) FROM docs WHERE docs MATCH ?1", p14)?
+            assert hits == 1i64
+            let p15: std.Vec<Value> = [Value.Text { value: "turtle" }]
+            let best: str = db.query_text("SELECT body FROM docs WHERE docs MATCH ?1 ORDER BY bm25(docs) LIMIT 1", p15)?
+            assert best == "a slow green turtle"
+            Option.None
+        } catch { err => Option.Some { value: err } }
+        Db.close(move db)?
+        if failed is Option.Some { value } { fail value }
+    }
+}
+
+test "migrate applies each step once and is idempotent" {
+    provide { SqliteSys } {
+        let db = Db.open_memory()?
+        let steps: std.Vec<Migration> = [
+            Migration { id: 1u32, name: "users", up_sql: "CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE)" },
+            Migration { id: 2u32, name: "posts", up_sql: "CREATE TABLE posts (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id))" },
+        ]
+        let failed: Option<SqliteError> = try {
+            migrate(mut db, steps.view_of())?
+            migrate(mut db, steps.view_of())?
+            assert db.query_int("SELECT COUNT(*) FROM blood_migrations", no_params())? == 2i64
+            let p16: std.Vec<Value> = [Value.Int { value: 1i64 }, Value.Text { value: "a@b" }]
+            db.exec_params("INSERT INTO users VALUES (?1, ?2)", p16)?
+            assert db.query_int("SELECT COUNT(*) FROM users", no_params())? == 1i64
+            Option.None
+        } catch { err => Option.Some { value: err } }
+        Db.close(move db)?
+        if failed is Option.Some { value } { fail value }
+    }
+}
+
+/// Strips `\r` before `\n` so Windows `sqlite3.exe` CRLF output compares identically to POSIX.
+priv fn normalize_crlf(s: str) -> str {
+    let out: std.Vec<u8> = std.Vec.with_capacity<u8>(s.len)
+    for i: u64 in 0u64..s.len {
+        let b: u8 = s.byte(i)
+        if b == 13u8 && i + 1u64 < s.len && s.byte(i + 1u64) == 10u8 { continue }
+        out.push(b)
+    }
+    std.text.from_utf8_slice(out.view_of()) ?? s.clone()
+}
+
+/// Locates the system `sqlite3` CLI: `/usr/bin/sqlite3` on POSIX, else `std.sys.which("sqlite3", .BinaryOnly)`.
+priv fn find_sqlite3_cli() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.os.target_os() < 2u8 {
+        let fixed: bool = try { std.sys.Fs.exists("/usr/bin/sqlite3")? } catch { std.sys.IoError { .. } => false }
+        if fixed { return Option.Some { value: "/usr/bin/sqlite3" } }
+    }
+    std.sys.which("sqlite3", std.sys.WhichMode.BinaryOnly)
+}
+
+test "differential: files written here read the same through system sqlite3 CLI and back" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, SqliteSys, std.sys.SystemProcess } {
+        let cli_opt: Option<str> = find_sqlite3_cli()
+        if std.os.target_os() < 2u8 {
+            assert cli_opt is Option.Some
+        }
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("b2_sqlite_diff")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let path: str = td.join("diff.db")?
+        let db = Db.open(path, OpenMode.ReadWrite { create: true })?
+        let made: Option<SqliteError> = try {
+            db.exec("CREATE TABLE p (id INTEGER PRIMARY KEY, name TEXT NOT NULL)")?
+            let p17: std.Vec<Value> = [Value.Int { value: 1i64 }, Value.Text { value: "one" }]
+            db.exec_params("INSERT INTO p VALUES (?1, ?2)", p17)?
+            let p18: std.Vec<Value> = [Value.Int { value: 2i64 }, Value.Text { value: "two" }]
+            db.exec_params("INSERT INTO p VALUES (?1, ?2)", p18)?
+            Option.None
+        } catch { err => Option.Some { value: err } }
+        Db.close(move db)?
+        if made is Option.Some { value } { fail value }
+        let expect_count: i64 = 2i64
+        let expect_id: i64 = 2i64
+        let expect_name: str = "two"
+        if cli_opt is Option.Some { value: cli } {
+            let q1: std.sys.Command = std.sys.command(cli.clone())
+            std.sys.arg(mut q1, "-noheader")
+            std.sys.arg(mut q1, path)
+            std.sys.arg(mut q1, "SELECT id || ':' || name FROM p ORDER BY id")
+            let ran: bool = try {
+                let out: std.sys.Output = std.sys.Process.run_status(q1)?
+                out.status == std.sys.Exit.Code { code: 0 } && std.text.trim(normalize_crlf(out.stdout)) == "1:one\n2:two"
+            } catch { std.sys.IoError { .. } => false }
+            assert ran
+            let q2: std.sys.Command = std.sys.command(cli)
+            std.sys.arg(mut q2, path)
+            std.sys.arg(mut q2, "INSERT INTO p VALUES (3, 'three')")
+            let wrote: bool = try {
+                let out: std.sys.Output = std.sys.Process.run_status(q2)?
+                out.status == std.sys.Exit.Code { code: 0 }
+            } catch { std.sys.IoError { .. } => false }
+            assert wrote
+            expect_count = 3i64
+            expect_id = 3i64
+            expect_name = "three"
+        }
+        let back = Db.open_readonly(path)?
+        let read: Option<SqliteError> = try {
+            assert back.query_int("SELECT COUNT(*) FROM p", no_params())? == expect_count
+            let q_id: std.Vec<Value> = [Value.Int { value: expect_id }]
+            assert back.query_text("SELECT name FROM p WHERE id = ?1", q_id)? == expect_name
+            Option.None
+        } catch { err => Option.Some { value: err } }
+        Db.close(move back)?
+        if read is Option.Some { value } { fail value }
+    }
+}
+
+test "exec runs every statement in a multi-statement SQL script" {
+    provide { SqliteSys } {
+        let db = Db.open_memory()?
+        let failed: Option<SqliteError> = try {
+            db.exec("CREATE TABLE multi (id INTEGER PRIMARY KEY); INSERT INTO multi VALUES (1); INSERT INTO multi VALUES (2); INSERT INTO multi VALUES (3);")?
+            assert db.query_int("SELECT COUNT(*) FROM multi", no_params())? == 3i64
+            Option.None
+        } catch { err => Option.Some { value: err } }
+        Db.close(move db)?
+        if failed is Option.Some { value } { fail value }
+    }
+}
+
+test "adversarial result codes retain misuse and too big" {
+    provide { SqliteSys } {
+        let db = Db.open_memory()?
+        defer { Db.close(move db) ?? () }
+        assert error_of(db.raw, 21i32).extended == 21u32
+        assert error_of(db.raw, 18i32).extended == 18u32
+        assert error_of(db.raw, 21i32).message != "not an error"
+    }
+}
+
+test "adversarial empty parameter SQL is refused inside write transaction" {
+    provide { SqliteSys } {
+        let db = Db.open_memory()?
+        defer { Db.close(move db) ?? () }
+        let refused = try {
+            let _: i64 = db.write_tx(|mut tx| try {
+                tx.exec_params("", no_params())?
+                std.Result.Ok { value: 0i64 }
+            } catch { err => std.Result.Err { error: err } })?
+            false
+        } catch { SqliteError { .. } => true }
+        assert refused
+    }
+}
+
+test "adversarial read transaction refuses insert" {
+    provide { SqliteSys } {
+        let db = Db.open_memory()?
+        defer { Db.close(move db) ?? () }
+        db.exec("CREATE TABLE t (id INTEGER)")?
+        let refused = try {
+            let _: i64 = db.read_tx(|mut rx| try {
+                let st = rx.prepare("INSERT INTO t VALUES (1)")?
+                let result = try { let _ = st.step()?; Option<SqliteError>.None } catch { err => Option.Some { value: err } }
+                let _ = Stmt.close(move st) ?? ()
+                if result is Option.Some { value } { fail value }
+                std.Result.Ok { value: 0i64 }
+            } catch { err => std.Result.Err { error: err } })?
+            false
+        } catch { SqliteError { .. } => true }
+        assert refused
+        assert db.query_int("SELECT COUNT(*) FROM t", no_params())? == 0i64
+    }
+}
+
+test "adversarial failed commit rolls back before next transaction" {
+    provide { SqliteSys } {
+        let db = Db.open_memory()?
+        defer { Db.close(move db) ?? () }
+        db.exec("CREATE TABLE p (id INTEGER PRIMARY KEY); CREATE TABLE c (pid REFERENCES p(id) DEFERRABLE INITIALLY DEFERRED)")?
+        let refused = try {
+            let _: i64 = db.write_tx(|mut tx| try {
+                tx.exec("INSERT INTO c VALUES (99)")?
+                std.Result.Ok { value: 0i64 }
+            } catch { err => std.Result.Err { error: err } })?
+            false
+        } catch { err => { assert err.extended == 787u32; err.kind == ErrorKind.ConstraintForeignKey } }
+        assert refused
+        let count: i64 = db.write_tx(|mut tx| try {
+            std.Result.Ok { value: tx.query_int("SELECT COUNT(*) FROM c", no_params())? }
+        } catch { err => std.Result.Err { error: err } })?
+        assert count == 0i64
+    }
+}
+
+
+
+
+
+
+test "adversarial getters require a row before step after done and after reset" {
+    provide { SqliteSys } {
+        let db = Db.open_memory()?
+        defer { Db.close(move db) ?? () }
+        let st = db.prepare("SELECT 7 AS n, 'text', x'00', NULL")?
+        defer { Stmt.close(move st) ?? () }
+        assert try { let _ = st.int(0)?; false } catch { SqliteError { .. } => true }
+        assert try { let _ = st.text(1)?; false } catch { SqliteError { .. } => true }
+        assert try { let _ = st.blob(2)?; false } catch { SqliteError { .. } => true }
+        assert try { let _ = st.is_null(3)?; false } catch { SqliteError { .. } => true }
+        assert try { let _ = st.col_name(0)?; false } catch { SqliteError { .. } => true }
+        assert st.step()?
+        assert st.int(0)? == 7i64
+        assert st.text(1)? == "text"
+        assert st.is_null(3)?
+        assert try { let _ = st.int(std.u32.MAX)?; false } catch { err => err.kind == ErrorKind.RangeOverflow }
+        assert try { let _ = st.is_null(4)?; false } catch { err => err.kind == ErrorKind.RangeOverflow }
+        assert !st.step()?
+        assert try { let _ = st.text(1)?; false } catch { SqliteError { .. } => true }
+        st.reset()?
+        assert try { let _ = st.int(0)?; false } catch { SqliteError { .. } => true }
+        assert st.step()?
+        assert st.int(0)? == 7i64
+    }
+}
+
+test "adversarial step failure clears the row and retains too big" {
+    provide { SqliteSys } {
+        let db = Db.open_memory()?
+        defer { Db.close(move db) ?? () }
+        let st = db.prepare("SELECT 'ok' UNION ALL SELECT zeroblob(2147483647)")?
+        defer { Stmt.close(move st) ?? () }
+        assert st.step()?
+        assert st.text(0)? == "ok"
+        assert try { let _ = st.step()?; false } catch { err => err.extended == 18u32 && err.message != "not an error" }
+        assert try { let _ = st.text(0)?; false } catch { SqliteError { .. } => true }
+    }
+}
+
+test "adversarial deferred close keeps statements alive through the final finalize" {
+    provide { SqliteSys } {
+        let db = Db.open_memory()?
+        let st = try { db.prepare("SELECT 'still alive'")? } catch { err => { Db.close(move db)?; fail err } }
+        let other = try { db.prepare("SELECT abs(-9223372036854775808)")? } catch { err => { let _ = Stmt.close(move st) ?? (); Db.close(move db)?; fail err } }
+        defer { Stmt.close(move st) ?? () }
+        defer { Stmt.close(move other) ?? () }
+        Db.close(move db)?
+        assert st.step()?
+        assert st.text(0)? == "still alive"
+        assert try { let _ = other.step()?; false } catch { err => err.extended != 0u32 }
+    }
+}
+
+test "adversarial empty comments and trailing SQL cannot create an invalid statement" {
+    provide { SqliteSys } {
+        let db = Db.open_memory()?
+        defer { Db.close(move db) ?? () }
+        for sql in ["", " -- only a comment", "SELECT 1; SELECT 2"] {
+            assert try {
+                let st = db.prepare(sql)?
+                Stmt.close(move st)?
+                false
+            } catch { err => err.extended == 21u32 && err.message != "not an error" }
+        }
+        db.exec("")?
+        let st = db.prepare("SELECT 1; -- trailing comment")?
+        defer { Stmt.close(move st) ?? () }
+        assert st.step()?
+        assert st.int(0)? == 1i64
+        assert try { db.exec_params("SELECT abs(-9223372036854775808)", no_params())?; false } catch { SqliteError { .. } => true }
+        assert try {
+            let _: i64 = db.write_tx(|mut tx| try {
+                tx.exec_params("SELECT abs(-9223372036854775808)", no_params())?
+                std.Result.Ok { value: 0i64 }
+            } catch { err => std.Result.Err { error: err } })?
+            false
+        } catch { SqliteError { .. } => true }
+    }
+}
+
+test "adversarial read guard cannot be disabled by SQL and writable mode is restored" {
+    provide { SqliteSys } {
+        let db = Db.open_memory()?
+        defer { Db.close(move db) ?? () }
+        db.exec("CREATE TABLE t (v INTEGER)")?
+        let _: i64 = db.read_tx(|mut rx| try {
+            assert rx.query_int("SELECT 1", no_params())? == 1i64
+            for sql in ["PRAGMA query_only = OFF", "COMMIT", "ROLLBACK", "ATTACH ':memory:' AS other"] {
+                let blocked = try {
+                    let st = rx.prepare(sql)?
+                    let code = try { let _ = st.step()?; false } catch { SqliteError { .. } => true }
+                    let _ = Stmt.close(move st) ?? ()
+                    code
+                } catch { SqliteError { .. } => true }
+                assert blocked
+            }
+            std.Result.Ok { value: 0i64 }
+        } catch { err => std.Result.Err { error: err } })?
+        assert db.query_int("PRAGMA query_only", no_params())? == 0i64
+        db.exec("INSERT INTO t VALUES (1)")?
+        assert try {
+            let _: i64 = db.read_tx(|mut rx| try {
+                let _ = rx.query_int("THIS IS NOT SQL", no_params())?
+                std.Result.Ok { value: 0i64 }
+            } catch { err => std.Result.Err { error: err } })?
+            false
+        } catch { SqliteError { .. } => true }
+        db.exec("INSERT INTO t VALUES (2)")?
+        assert db.query_int("SELECT COUNT(*) FROM t", no_params())? == 2i64
+    }
+}
+
+test "read transaction allows only reads and refuses DDL and DML at prepare" {
+    provide { SqliteSys } {
+        let db = Db.open_memory()?
+        defer { Db.close(move db) ?? () }
+        db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT); CREATE VIRTUAL TABLE docs USING fts5(body); INSERT INTO docs(body) VALUES ('the quick brown fox')")?
+        let _: i64 = db.read_tx(|mut rx| try {
+            let sel = rx.prepare("SELECT id FROM t")?
+            let _ = Stmt.close(move sel) ?? ()
+            assert rx.query_int("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 5) SELECT COUNT(*) FROM n", no_params())? == 5i64
+            let p1: std.Vec<Value> = [Value.Text { value: "quick" }]
+            assert rx.query_int("SELECT COUNT(*) FROM docs WHERE docs MATCH ?1", p1)? == 1i64
+            let p2: std.Vec<Value> = [Value.Text { value: "turtle" }]
+            assert rx.query_int("SELECT COUNT(*) FROM docs WHERE docs MATCH ?1", p2)? == 0i64
+            for sql in ["INSERT INTO t VALUES (1)", "UPDATE t SET id = 2", "DELETE FROM t", "CREATE TABLE u (x)", "CREATE INDEX i ON t (body)", "DROP TABLE t", "ALTER TABLE t ADD COLUMN y", "PRAGMA query_only = OFF", "ATTACH ':memory:' AS other", "DETACH ':memory'", "BEGIN", "COMMIT", "SAVEPOINT s"] {
+                let refused = try {
+                    let st = rx.prepare(sql)?
+                    let _ = Stmt.close(move st) ?? ()
+                    false
+                } catch { SqliteError { .. } => true }
+                assert refused
+            }
+            std.Result.Ok { value: 0i64 }
+        } catch { err => std.Result.Err { error: err } })?
+    }
+}
+
+test "read transaction restores a prior query_only setting" {
+    provide { SqliteSys } {
+        let db = Db.open_memory()?
+        let failed: Option<SqliteError> = try {
+            db.exec("CREATE TABLE t (v INTEGER)")?
+            db.exec("PRAGMA query_only = ON")?
+            assert db.query_int("PRAGMA query_only", no_params())? == 1i64
+            let _: i64 = db.read_tx(|mut rx| try {
+                std.Result.Ok { value: rx.query_int("SELECT COUNT(*) FROM t", no_params())? }
+            } catch { err => std.Result.Err { error: err } })?
+            assert db.query_int("PRAGMA query_only", no_params())? == 1i64
+            Option.None
+        } catch { err => Option.Some { value: err } }
+        Db.close(move db)?
+        if failed is Option.Some { value } { fail value }
+    }
+}
+
+test "adversarial trailing syntax error keeps its message" {
+    provide { SqliteSys } {
+        let db = Db.open_memory()?
+        defer { Db.close(move db) ?? () }
+        let kept = try {
+            let st = db.prepare("SELECT 1; SELEKT 2")?
+            let _ = Stmt.close(move st) ?? ()
+            false
+        } catch { err => err.kind == ErrorKind.Sql { primary: 1u32 } && err.message != "not an error" }
+        assert kept
+        assert try {
+            let st = db.prepare("SELECT 1; SELECT 2")?
+            let _ = Stmt.close(move st) ?? ()
+            false
+        } catch { err => err.extended == 21u32 && err.message != "not an error" }
+    }
+}
+
+test "adversarial owned transactions return the database on begin and commit failure" {
+    provide { SqliteSys } {
+        let db = Db.open_memory()?
+        let ready = try {
+            db.exec("CREATE TABLE p (id PRIMARY KEY); CREATE TABLE c (pid REFERENCES p(id) DEFERRABLE INITIALLY DEFERRED)")?
+            true
+        } catch { SqliteError { .. } => false }
+        let tx = match Db.begin_immediate(move db) {
+            std.Result.Ok { value } => value,
+            std.Result.Err { error: DbFailed { db, error } } => { Db.close(move db)?; fail error },
+        }
+        let inserted = try { tx.exec("INSERT INTO c VALUES (99)")?; true } catch { SqliteError { .. } => false }
+        let DbOutcome { db, result } = Tx.commit(move tx)
+        defer { Db.close(move db) ?? () }
+        assert ready && inserted
+        assert match result { std.Result.Err { error } => error.kind == ErrorKind.ConstraintForeignKey, std.Result.Ok { .. } => false }
+        let _: i64 = db.write_tx(|mut tx| try {
+            std.Result.Ok { value: tx.query_int("SELECT COUNT(*) FROM c", no_params())? }
+        } catch { err => std.Result.Err { error: err } })?
+    }
+}
+
+test "adversarial explicit read close returns a writable database" {
+    provide { SqliteSys } {
+        let db = Db.open_memory()?
+        let rx = match Db.begin_deferred(move db) {
+            std.Result.Ok { value } => value,
+            std.Result.Err { error: DbFailed { db, error } } => { Db.close(move db)?; fail error },
+        }
+        let n = rx.query_int("SELECT 42", no_params()) ?? -1i64
+        let DbOutcome { db, result } = ReadTx.close(move rx)
+        defer { Db.close(move db) ?? () }
+        outcome(move result)?
+        assert n == 42i64
+        db.exec("CREATE TABLE t (v INTEGER)")?
+        db.exec("INSERT INTO t VALUES (1)")?
+        assert db.query_int("SELECT COUNT(*) FROM t", no_params())? == 1i64
+    }
+}
+
+test "adversarial helpers reject absent rows and wrong scalar types" {
+    provide { SqliteSys } {
+        let db = Db.open_memory()?
+        defer { Db.close(move db) ?? () }
+        assert try { let _ = db.query_int("SELECT 1 WHERE 0", no_params())?; false } catch { SqliteError { .. } => true }
+        assert try { let _ = db.query_text("SELECT 'x' WHERE 0", no_params())?; false } catch { SqliteError { .. } => true }
+        assert try { let _ = db.query_int("SELECT '1'", no_params())?; false } catch { err => err.kind == ErrorKind.ColumnType }
+        assert try { let _ = db.query_text("SELECT 1", no_params())?; false } catch { err => err.kind == ErrorKind.ColumnType }
+    }
+}
+
+
+
+test "adversarial connection is serialized and deferred close releases all memory" {
+    provide { SqliteSys } {
+        let before = SqliteSys.memory_used()
+        let db = Db.open_memory()?
+        assert SqliteSys.serialized(db.raw) != 0i32
+        let st = try { db.prepare("SELECT 'retained until finalize'")? } catch { err => { Db.close(move db)?; fail err } }
+        let after_open = SqliteSys.memory_used()
+        Db.close(move db) ?? ()
+        // Apple's system libsqlite3 is compiled with -DSQLITE_DEFAULT_MEMSTATUS=0, so
+        // sqlite3_memory_used() always returns 0 on macOS. Keep the strict check on Linux
+        // and whenever SQLite reports memory accounting.
+        if std.os.linux() || before != 0i64 || after_open != 0i64 {
+            assert SqliteSys.memory_used() > before
+        }
+        Stmt.close(move st)?
+        assert SqliteSys.memory_used() == before
+    }
+}
+
+test "adversarial failed begin returns ownership rather than dropping the connection" {
+    provide { SqliteSys } {
+        let db = Db.open_memory()?
+        let begun = try { db.exec("BEGIN")?; true } catch { SqliteError { .. } => false }
+        assert begun
+        match Db.begin_immediate(move db) {
+            std.Result.Ok { value } => {
+                let DbOutcome { db, result: _ } = Tx.rollback(move value)
+                Db.close(move db)?
+                assert false
+            },
+            std.Result.Err { error: DbFailed { db, error } } => {
+                defer { Db.close(move db) ?? () }
+                assert error.extended != 0u32
+                db.exec("ROLLBACK")?
+                let _: i64 = db.write_tx(|mut tx| try {
+                    std.Result.Ok { value: tx.query_int("SELECT 1", no_params())? }
+                } catch { err => std.Result.Err { error: err } })?
+            },
+        }
+    }
+}
+
+
+test "adversarial failed read begin leaves an existing transaction intact" {
+    provide { SqliteSys } {
+        let db = Db.open_memory()?
+        let started = try {
+            db.exec("CREATE TABLE t (v INTEGER); BEGIN; INSERT INTO t VALUES (7)")?
+            true
+        } catch { SqliteError { .. } => false }
+        match Db.begin_deferred(move db) {
+            std.Result.Ok { value } => {
+                let DbOutcome { db, result: _ } = ReadTx.close(move value)
+                Db.close(move db)?
+                assert false
+            },
+            std.Result.Err { error: DbFailed { db, error } } => {
+                defer { Db.close(move db) ?? () }
+                assert started
+                assert error.extended != 0u32
+                assert db.query_int("PRAGMA query_only", no_params())? == 0i64
+                assert db.query_int("SELECT COUNT(*) FROM t", no_params())? == 1i64
+                db.exec("ROLLBACK")?
+                assert db.query_int("SELECT COUNT(*) FROM t", no_params())? == 0i64
+            },
+        }
+    }
+}
+
+test "empty text and blob round-trip as non-null across fast paths" {
+    provide { SqliteSys } {
+        let db = Db.open_memory()?
+        defer { Db.close(move db) ?? () }
+        db.exec("CREATE TABLE e (t TEXT NOT NULL, b BLOB NOT NULL)")?
+        let ins = db.prepare("INSERT INTO e VALUES (?1, ?2)")?
+        defer { Stmt.close(move ins) ?? () }
+        let empty_blob: std.Vec<u8> = []
+        Stmt.bind_text(mut ins, 1u32, "")?
+        Stmt.bind_blob(mut ins, 2u32, empty_blob.view_of())?
+        assert !Stmt.step(mut ins)?
+        let sel = db.prepare("SELECT t, b FROM e")?
+        defer { Stmt.close(move sel) ?? () }
+        assert Stmt.step(mut sel)?
+        assert !sel.is_null(0u32)? && !sel.is_null(1u32)?
+        assert sel.text(0u32)? == ""
+        assert sel.blob(1u32)?.len() == 0u64
+    }
+}
+
+test "text and blob round-trip across cstr threshold and multibyte utf8" {
+    provide { SqliteSys } {
+        let db = Db.open_memory()?
+        defer { Db.close(move db) ?? () }
+        db.exec("CREATE TABLE s (id INTEGER PRIMARY KEY, t TEXT NOT NULL, b BLOB NOT NULL)")?
+        let s128: str = std.text.with_capacity(128u64)
+        for _: u64 in 0..16u64 { s128.push("01234567") }
+        let s129: str = "${s128}!"
+        let s_long_utf8: str = std.text.with_capacity(320u64)
+        for _: u64 in 0..16u64 { s_long_utf8.push("café-λ-🔥-ok;") }
+        let short_utf8: str = "café λ 🔥"
+        let b_long: std.Vec<u8> = std.Vec.filled<u8>(300u64, 0xABu8)
+        let ins = db.prepare("INSERT INTO s VALUES (?1, ?2, ?3)")?
+        defer { Stmt.close(move ins) ?? () }
+        let cases: std.Vec<str> = [short_utf8, s128, s129, s_long_utf8]
+        for i: u64 in 0..cases.len() {
+            Stmt.bind_int(mut ins, 1u32, i.to_i64())?
+            Stmt.bind_text(mut ins, 2u32, cases[i])?
+            Stmt.bind_blob(mut ins, 3u32, b_long.view_of())?
+            assert !Stmt.step(mut ins)?
+            Stmt.reset(mut ins)?
+        }
+        let sel = db.prepare("SELECT t AS \"t_λ\", b FROM s ORDER BY id")?
+        defer { Stmt.close(move sel) ?? () }
+        for i: u64 in 0..cases.len() {
+            assert Stmt.step(mut sel)?
+            if i == 0u64 { assert sel.col_name(0u32)? == "t_λ" }
+            assert sel.text(0u32)? == cases[i]
+            let got_b = sel.blob(1u32)?
+            assert got_b.len() == 300u64 && got_b[0u64] == 0xABu8 && got_b[299u64] == 0xABu8
+        }
+    }
+}
+
+test "adversarial malformed utf8 fails cleanly on short long and interior-nul text" {
+    provide { SqliteSys } {
+        let db = Db.open_memory()?
+        defer { Db.close(move db) ?? () }
+        let bad_queries: std.Vec<str> = [
+            "SELECT CAST(x'fffe' AS TEXT)",
+            "SELECT CAST(x'eda080' AS TEXT)",
+            "SELECT CAST(x'e282' AS TEXT)",
+            "SELECT CAST(x'6100ff' AS TEXT)",
+            "SELECT CAST(x'61ff00' AS TEXT)",
+            "SELECT replace(hex(zeroblob(100)), '00', 'aa') || CAST(x'ff' AS TEXT)",
+        ]
+        for sql in bad_queries {
+            let st = db.prepare(sql)?
+            defer { Stmt.close(move st) ?? () }
+            assert Stmt.step(mut st)?
+            let refused: bool = try {
+                let _ = st.text(0u32)?
+                false
+            } catch {
+                err => err.kind == ErrorKind.MalformedUtf8,
+            }
+            assert refused
+        }
+    }
+}
+
+test "adversarial bind bounds trailing whitespace read-pragma arg and zero-handle guards" {
+    provide { SqliteSys } {
+        let db = Db.open_memory()?
+        defer { Db.close(move db) ?? () }
+        let st = db.prepare("SELECT ?1;  \t\r\n ")?
+        defer { Stmt.close(move st) ?? () }
+        assert try { Stmt.bind_int(mut st, 0u32, 1i64)?; false } catch { err => err.kind == ErrorKind.RangeOverflow && err.message == "bind parameter index is out of range" }
+        assert try { Stmt.bind_int(mut st, std.u32.MAX, 1i64)?; false } catch { err => err.kind == ErrorKind.RangeOverflow && err.message == "bind parameter index is out of range" }
+        assert try { Stmt.bind_text(mut st, 2u32, "x")?; false } catch { err => err.kind == ErrorKind.RangeOverflow && err.message == "bind parameter index is out of range" }
+        assert try {
+            let bad = db.prepare("SELECT 1;  \n SELECT 2")?
+            Stmt.close(move bad)?
+            false
+        } catch { err => err.extended == 21u32 }
+        let _: () = db.read_tx(|mut rx| {
+            let denied: bool = try {
+                let ps = rx.prepare("PRAGMA data_version = 1")?
+                Stmt.close(move ps)?
+                false
+            } catch { err => err.extended != 0u32 }
+            assert denied
+            std.Result.Ok { value: () }
+        })?
+        // Raw zero-handle C shim guards fail cleanly without dereferencing NULL.
+        assert SqliteSys.close(0u64) == 21i32
+        assert SqliteSys.finalize(0u64) == 21i32
+        let base: u32 = 0u32
+        assert SqliteSys.exec(0u64, "SELECT 1", mut base) == 21i32
+        let rc: i32 = 0i32
+        assert SqliteSys.prepare(0u64, "SELECT 1", mut rc, mut base) == 0u64 && rc == 21i32
+        assert SqliteSys.harden(0u64) == 21i32
+        assert SqliteSys.read_guard(0u64, 1i32) == 21i32
+        assert SqliteSys.busy_timeout(0u64, 100i32) == 21i32
+        assert SqliteSys.extended_result_codes(0u64, 1i32) == 21i32
+        assert SqliteSys.bind_text(0u64, 1i32, "x") == 21i32
+        assert SqliteSys.bind_blob(0u64, 1i32, "x") == 21i32
+        assert SqliteSys.col_is_null(0u64, 0u32) == COL_NO_ROW
+        let iv: i64 = 0i64
+        assert SqliteSys.col_int64(0u64, 0u32, mut iv) == COL_NO_ROW
+        let fv: f64 = 0.0
+        assert SqliteSys.col_double(0u64, 0u32, mut fv) == COL_NO_ROW
+        let cs: i32 = 0i32
+        assert SqliteSys.col_text_cstr(0u64, 0u32, mut cs) is Option.None && cs == COL_NO_ROW
+        assert SqliteSys.col_name_cstr(0u64, 0u32, mut cs) is Option.None && cs == COL_NO_ROW
+        assert SqliteSys.col_blob_len(0u64, 0u32) == COL_NO_ROW
+        assert SqliteSys.changes(0u64) == 0i64
+        assert SqliteSys.last_insert_rowid(0u64) == 0i64
+        assert SqliteSys.serialized(0u64) == 0i32
+        assert SqliteSys.error_offset(0u64) == -1i32
+        assert SqliteSys.extended_errcode(0u64) == 0i32
+    }
+}
+
+test "C shim exec and prepare reject embedded NUL bytes instead of truncating" {
+    provide { SqliteSys } {
+        let db: Db = Db.open_memory()?
+        defer { Db.close(move db) ?? () }
+        let exec_buf = std.bytes.Bytes.new()
+        exec_buf.push_str("CREATE TABLE nul_t(x INT);")
+        exec_buf.push_byte(0u8)
+        exec_buf.push_str("INSERT INTO nul_t VALUES(99);")
+        let prep_buf = std.bytes.Bytes.new()
+        prep_buf.push_str("SELECT 1;")
+        prep_buf.push_byte(0u8)
+        prep_buf.push_str("DROP TABLE nul_t;")
+        {
+            let base: u32 = 0u32
+            assert SqliteSys.exec(db.raw, exec_buf.view_of(), mut base) == 21i32
+            let rc: i32 = 0i32
+            let st: u64 = SqliteSys.prepare(db.raw, prep_buf.view_of(), mut rc, mut base)
+            assert st == 0u64 && rc == 21i32
+        }
+        // Confirm the prefix CREATE TABLE did not execute before rejecting.
+        assert db.query_int("SELECT COUNT(*) FROM sqlite_master WHERE name = 'nul_t'", [])? == 0i64
+    }
+}
+
+test "ReadTx rejects VACUUM and VACUUM INTO at prepare time" {
+    provide { SqliteSys } {
+        let db: Db = Db.open_memory()?
+        defer { Db.close(move db) ?? () }
+        let _: () = db.read_tx(|mut rx| {
+            for sql in ["VACUUM", "VACUUM INTO ':memory:'"] {
+                let kind: Option<ErrorKind> = try {
+                    let st = rx.prepare(sql)?
+                    let _ = Stmt.close(move st) ?? ()
+                    Option.None
+                } catch { SqliteError { kind, .. } => Option.Some { value: kind } }
+                assert kind is Option.Some { value: ErrorKind.ReadOnly }
+            }
+            let qkind: Option<ErrorKind> = try {
+                let _ = rx.query_int("VACUUM", no_params())?
+                Option.None
+            } catch { SqliteError { kind, .. } => Option.Some { value: kind } }
+            assert qkind is Option.Some { value: ErrorKind.ReadOnly }
+            std.Result.Ok { value: () }
+        })?
+    }
+}
+
+test "multi-statement exec and trailing prepare report offset relative to full SQL" {
+    provide { SqliteSys } {
+        let db: Db = Db.open_memory()?
+        defer { Db.close(move db) ?? () }
+        let sql: str = "SELECT 1; SELECT FROM"
+        let prep_off: Option<u32> = try {
+            let st = db.prepare(sql)?
+            let _ = Stmt.close(move st) ?? ()
+            Option.None
+        } catch { SqliteError { offset, .. } => offset }
+        assert prep_off is Option.Some { value: 17u32 }
+        let exec_off: Option<u32> = try {
+            db.exec(sql)?
+            Option.None
+        } catch { SqliteError { offset, .. } => offset }
+        assert exec_off is Option.Some { value: 17u32 }
+    }
+}
+
+test "kind_of maps SQLITE_NOTADB to Corrupt and SQLITE_CONSTRAINT_ROWID to ConstraintUnique" {
+    assert kind_of(26i32) == ErrorKind.Corrupt
+    assert kind_of(2579i32) == ErrorKind.ConstraintUnique
+    provide { SqliteSys } {
+        let db: Db = Db.open_memory()?
+        defer { Db.close(move db) ?? () }
+        db.exec("CREATE TABLE r (v TEXT); INSERT INTO r(rowid, v) VALUES (1, 'a')")?
+        let dup: Option<ErrorKind> = try {
+            db.exec("INSERT INTO r(rowid, v) VALUES (1, 'b')")?
+            Option.None
+        } catch { SqliteError { kind, .. } => Option.Some { value: kind } }
+        assert dup is Option.Some { value: ErrorKind.ConstraintUnique }
+        // SQLITE_DBCONFIG_DEFENSIVE prevents writable_schema tampering.
+        db.exec("PRAGMA writable_schema = ON")?
+        let tamper_blocked: bool = try {
+            db.exec("DELETE FROM sqlite_schema WHERE name = 'r'")?
+            false
+        } catch { SqliteError { .. } => true }
+        assert tamper_blocked
+    }
+}
+
+test "hostile NUL bytes rejected across open, exec, prepare, tx, read_tx, savepoint, and migrate" {
+    provide { SqliteSys } {
+        assert try {
+            let db = Db.open("/tmp/bad\0path.db", OpenMode.ReadOnly)?
+            let _ = Db.close(move db) ?? ()
+            false
+        } catch { SqliteError { kind: ErrorKind.Sql { primary: 21u32 }, .. } => true, SqliteError { .. } => false }
+
+        let db: Db = Db.open_memory()?
+        defer { Db.close(move db) ?? () }
+        db.exec("CREATE TABLE n (v INTEGER)")?
+
+        assert try { db.exec("INSERT INTO n VALUES (1);\0DROP TABLE n")?; false } catch { SqliteError { .. } => true }
+        assert try {
+            let st = db.prepare("SELECT 1\0; SELECT 2")?
+            let _ = Stmt.close(move st) ?? ()
+            false
+        } catch { SqliteError { .. } => true }
+        assert try { db.exec_params("INSERT INTO n VALUES (?1)\0", [Value.Int { value: 1i64 }])?; false } catch { SqliteError { .. } => true }
+        assert try { let _ = db.query_int("SELECT 1\0", no_params())?; false } catch { SqliteError { .. } => true }
+        assert try { let _ = db.query_text("SELECT 'a'\0", no_params())?; false } catch { SqliteError { .. } => true }
+
+        // Tx, savepoint validation, and ReadTx reject NUL and unsafe savepoint names.
+        let _: () = db.write_tx(|mut tx| {
+            assert try { tx.exec("INSERT INTO n VALUES (2)\0")?; false } catch { SqliteError { .. } => true }
+            for bad_sp: str in ["", "a\0b", "a\"b", "a;DROP TABLE n", "a b", "a-b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"] {
+                let refused: bool = try {
+                    let _: () = tx.savepoint(bad_sp, |mut _inner| std.Result.Ok { value: () })?
+                    false
+                } catch { SqliteError { .. } => true }
+                assert refused
+            }
+            std.Result.Ok { value: () }
+        })?
+
+        let _: () = db.read_tx(|mut rx| {
+            assert try {
+                let st = rx.prepare("SELECT 1\0")?
+                let _ = Stmt.close(move st) ?? ()
+                false
+            } catch { SqliteError { .. } => true }
+            assert try { let _ = rx.query_int("SELECT 1\0", no_params())?; false } catch { SqliteError { .. } => true }
+            std.Result.Ok { value: () }
+        })?
+
+        assert try {
+            migrate(mut db, [Migration { id: 1u32, name: "nul", up_sql: "CREATE TABLE m(x INT);\0BAD" }])?
+            false
+        } catch { SqliteError { .. } => true }
+        assert db.query_int("SELECT COUNT(*) FROM n", no_params())? == 0i64
+    }
+}
+
+test "hostile blob bounds, undersized copy buffer, NaN/Inf reals, and col_name error paths" {
+    provide { SqliteSys } {
+        let db: Db = Db.open_memory()?
+        defer { Db.close(move db) ?? () }
+        db.exec("CREATE TABLE b (id INTEGER PRIMARY KEY, raw BLOB, num REAL, txt TEXT)")?
+
+        // 64 KiB binary blob covering all 256 byte values 0x00..=0xFF.
+        let big: std.Vec<u8> = std.Vec.with_capacity(65536u64)
+        for i: u64 in 0..65536u64 { big.push((i & 255u64).to_u8()) }
+        let ins = db.prepare("INSERT INTO b VALUES (?1, ?2, ?3, ?4)")?
+        defer { Stmt.close(move ins) ?? () }
+        Stmt.bind_int(mut ins, 1u32, 1i64)?
+        Stmt.bind_blob(mut ins, 2u32, big.view_of())?
+        Stmt.bind_real(mut ins, 3u32, 0.0 / 0.0)? // SQLite converts NaN to NULL
+        Stmt.bind_text(mut ins, 4u32, "0123456789abcdef")?
+        assert !Stmt.step(mut ins)?
+        Stmt.reset(mut ins)?
+        Stmt.bind_int(mut ins, 1u32, 2i64)?
+        Stmt.bind_null(mut ins, 2u32)?
+        Stmt.bind_real(mut ins, 3u32, 1.0 / 0.0)?
+        Stmt.bind_text(mut ins, 4u32, "inf")?
+        assert !Stmt.step(mut ins)?
+
+        let sel = db.prepare("SELECT raw, num, txt FROM b ORDER BY id")?
+        defer { Stmt.close(move sel) ?? () }
+        // Before first step: blob and col_name refuse cleanly with no active row.
+        assert try { let _ = sel.blob(0u32)?; false } catch { SqliteError { kind: ErrorKind.Sql { primary: 21u32 }, .. } => true, SqliteError { .. } => false }
+        assert try { let _ = sel.col_name(0u32)?; false } catch { SqliteError { kind: ErrorKind.Sql { primary: 21u32 }, .. } => true, SqliteError { .. } => false }
+
+        assert Stmt.step(mut sel)?
+        let got: std.Vec<u8> = sel.blob(0u32)?
+        assert got.len() == 65536u64 && got[0u64] == 0u8 && got[255u64] == 255u8 && got[65535u64] == 255u8
+        // NaN stored as NULL: is_null is true, real() fails ColumnType.
+        assert sel.is_null(1u32)?
+        assert try { let _ = sel.real(1u32)?; false } catch { SqliteError { kind: ErrorKind.ColumnType, .. } => true, SqliteError { .. } => false }
+        // Wrong type & out-of-range column bounds on blob() and col_name().
+        assert try { let _ = sel.blob(1u32)?; false } catch { SqliteError { kind: ErrorKind.ColumnType, .. } => true, SqliteError { .. } => false }
+        assert try { let _ = sel.blob(2u32)?; false } catch { SqliteError { kind: ErrorKind.ColumnType, .. } => true, SqliteError { .. } => false }
+        assert try { let _ = sel.blob(3u32)?; false } catch { SqliteError { kind: ErrorKind.RangeOverflow, .. } => true, SqliteError { .. } => false }
+        assert try { let _ = sel.blob(std.u32.MAX)?; false } catch { SqliteError { kind: ErrorKind.RangeOverflow, .. } => true, SqliteError { .. } => false }
+        assert try { let _ = sel.col_name(3u32)?; false } catch { SqliteError { kind: ErrorKind.RangeOverflow, .. } => true, SqliteError { .. } => false }
+        assert try { let _ = sel.col_name(std.u32.MAX)?; false } catch { SqliteError { kind: ErrorKind.RangeOverflow, .. } => true, SqliteError { .. } => false }
+
+        // Direct C-shim undersized buffer returns COL_CORRUPT (-5) without overflowing.
+        let tiny: std.bytes.Bytes = std.bytes.Bytes.zeroed(4u64)
+        let b_rc: i32 = {
+            let dst: [u8] = tiny.slice_mut(0u64, 4u64)
+            SqliteSys.col_blob_copy(sel.raw, 0u32, mut dst)
+        }
+        let t_rc: i32 = {
+            let dst: [u8] = tiny.slice_mut(0u64, 4u64)
+            SqliteSys.col_text_copy(sel.raw, 2u32, mut dst)
+        }
+        assert b_rc == -5i32 && t_rc == -5i32
+
+        // Row 2: NULL blob -> ColumnType, +Inf round-trips.
+        assert Stmt.step(mut sel)?
+        assert try { let _ = sel.blob(0u32)?; false } catch { SqliteError { kind: ErrorKind.ColumnType, .. } => true, SqliteError { .. } => false }
+        assert sel.real(1u32)? == 1.0 / 0.0
+        assert !Stmt.step(mut sel)?
+        assert try { let _ = sel.blob(0u32)?; false } catch { SqliteError { kind: ErrorKind.Sql { primary: 21u32 }, .. } => true, SqliteError { .. } => false }
+    }
+}
+
+test "A16-P2-3: configure fails closed when connection lacks per-handle mutex (SQLITE_OPEN_NOMUTEX / SQLITE_THREADSAFE=0)" {
+    provide { SqliteSys } {
+        let open_nomutex: i32 = 0x00008000i32
+        let flags: i32 = OPEN_READWRITE | OPEN_CREATE | OPEN_MEMORY | OPEN_EXRESCODE | open_nomutex
+        let before: i64 = SqliteSys.memory_used()
+
+        let rc: i32 = SQLITE_OK
+        let raw: u64 = provide { std.mem.Arena } {
+            let cpath: std.ffi.CStr = std.ffi.CStr.from_str(":memory:")?
+            SqliteSys.open(cpath, flags, mut rc)
+        }
+        assert rc == SQLITE_OK && raw != 0u64
+        assert SqliteSys.serialized(raw) == 0i32
+        let direct_rejected: bool = try {
+            configure(raw, OpenMode.Memory)?
+            false
+        } catch {
+            SqliteError { kind: ErrorKind.Sql { primary: 21u32 }, message, .. } => message.contains("SQLITE_THREADSAFE"),
+            SqliteError { .. } => false,
+        }
+        assert SqliteSys.close(raw) == SQLITE_OK
+        assert direct_rejected
+
+        let inner_rejected: bool = try {
+            let db: Db = open_inner(":memory:", flags, OpenMode.Memory)?
+            let _ = Db.close(move db) ?? ()
+            false
+        } catch {
+            SqliteError { kind: ErrorKind.Sql { primary: 21u32 }, message, .. } => message.contains("SQLITE_THREADSAFE"),
+            SqliteError { .. } => false,
+        }
+        assert inner_rejected
+        if std.os.linux() || before != 0i64 {
+            assert SqliteSys.memory_used() == before
+        }
+    }
+}
+
+/// A refusal this shim decides itself must not borrow the connection's last statement error: with
+/// a failed query behind it, "the destination already exists" used to report `no such table`. The
+/// atomic publish also leaves no staging sibling behind on either outcome.
+test "vacuum_into names its own refusal instead of the last failed statement" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, SqliteSys } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("b2_sqlite_vacuum_stale")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let dest: str = td.join("taken.db")?
+        let occupied: Vec<u8> = []
+        occupied.push_bytes(b"old")
+        std.sys.Fs.write(dest.clone(), occupied)?
+        let live: str = td.join("live.db")?
+        let db = Db.open(live, OpenMode.ReadWrite { create: true })?
+        let checked: Option<SqliteError> = try {
+            db.exec("CREATE TABLE t (v INTEGER)")?
+            // Poison the connection's sticky error state with a statement that fails.
+            let _poison: Option<SqliteError> = try {
+                db.exec("SELECT * FROM no_such_table")?
+                Option.None
+            } catch { err => Option.Some { value: err } }
+            let refused: Option<SqliteError> = try {
+                db.vacuum_into(dest.clone())?
+                Option.None
+            } catch { err => Option.Some { value: err } }
+            if refused is Option.Some { value: err } {
+                assert err.kind == ErrorKind.Sql { primary: 1u32 }
+                assert !err.message.contains("no such table")
+            } else {
+                fail own_error(ErrorKind.Sql { primary: 1u32 }, "an existing destination was overwritten")
+            }
+            Option.None
+        } catch { err => Option.Some { value: err } }
+        Db.close(move db)?
+        if checked is Option.Some { value } { fail value }
+        // A successful backup publishes through the staging name and removes it.
+        let good: str = td.join("good.db")?
+        let db2 = Db.open(td.join("live2.db")?, OpenMode.ReadWrite { create: true })?
+        let copied: Option<SqliteError> = try {
+            db2.exec("CREATE TABLE t (v INTEGER)")?
+            db2.vacuum_into(good.clone())?
+            Option.None
+        } catch { err => Option.Some { value: err } }
+        Db.close(move db2)?
+        if copied is Option.Some { value } { fail value }
+        assert std.sys.Fs.exists(good)?
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(std.r#test.TempDir.path(td))?
+        for i in 0..entries.len() {
+            assert !entries[i].name.contains(".b2vac-")
+        }
+    }
+}
+/// The refusal codes this shim returns itself used to leave the connection's previous statement
+/// error in place, so `error_of` could read an extended code (and message) that belonged to an
+/// unrelated failure. The shim resets that state before returning its own code.
+test "vacuum_into clears the connection's stale statement error" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, SqliteSys } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("b2_sqlite_vacuum_ext")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let dest: str = td.join("taken.db")?
+        let empty: std.Vec<u8> = []
+        std.sys.Fs.write(dest.clone(), empty)?
+        let live: str = td.join("live.db")?
+        let db = Db.open(live, OpenMode.ReadWrite { create: true })?
+        let checked: Option<SqliteError> = try {
+            db.exec("CREATE TABLE t (v INTEGER)")?
+            let _poison: Option<SqliteError> = try {
+                db.exec("SELECT * FROM no_such_table")?
+                Option.None
+            } catch { err => Option.Some { value: err } }
+            assert SqliteSys.extended_errcode(db.raw) == 1i32
+            let rc: i32 = provide { std.mem.Arena } {
+                let cdest: std.ffi.CStr = try { std.ffi.CStr.from_str(dest.clone())? } catch {
+                    std.Malformed { .. } => fail own_error(ErrorKind.Sql { primary: 21u32 }, "backup destination contains a NUL byte"),
+                }
+                SqliteSys.vacuum_into(db.raw, cdest)
+            }
+            assert rc == 1i32
+            assert SqliteSys.extended_errcode(db.raw) == 0i32
+            Option.None
+        } catch { err => Option.Some { value: err } }
+        Db.close(move db)?
+        if checked is Option.Some { value } { fail value }
+    }
+}

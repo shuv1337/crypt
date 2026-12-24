@@ -10,19 +10,19 @@ namespace crypt
 /// The band while the reader's look has the tray: the way back to the conversation in the
 /// folders' place, the file's name in the tabs' room with its start and its end kept, and the
 /// key that asks where to save it.
-pub fn reader_preview_band(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics) {
+pub fn reader_preview_band(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics) {
     let full = reader_preview_name(s)
     let room = ui.nonneg_f32(m.tray.w - m.band_extra - TEXT_X - END_X + 8.0 - 12.0 - PANE_KEY) * SLV_NAME_FIT
     let name = middle_fit(full, pane_guess_w(full, PT_TAB), room)
-    let band = v.aligned("band", .Fill, .Fixed(BAND), 0.0, .Center)
-    v.pad(insets(m.tray.x + m.band_extra + DOT_X - PANE_KEY / 2.0, 0.0,
+    let band = v.open_row("band", ui.Box { w: .Fill, h: .Fixed(BAND), gap: 0.0, align: .Center })
+    paper.v_pad(mut v, insets(m.tray.x + m.band_extra + DOT_X - PANE_KEY / 2.0, 0.0,
         ui.nonneg_f32(m.width - (m.tray.x + m.tray.w - END_X + 8.0)), 0.0))
     let _ = pane_key(mut v, s, k, "back", "chevron.left", 15.0, "Back to conversation",
         Act.Preview { act: PreviewAct.Close })
     v.spacer("lead", .Fixed(TEXT_X - DOT_X - PANE_KEY / 2.0), .Fill)
     pane_where(mut v, k, name, k.text)
     v.spacer("air", .Fixed(12.0), .Fill)
-    let keys = v.aligned("keys", .Hug, .Fill, 2.0, .Center)
+    let keys = v.open_row("keys", ui.Box { w: .Hug, h: .Fill, gap: 2.0, align: .Center })
     let _ = pane_key(mut v, s, k, "save", "square.and.arrow.down", 14.0, "Save file…",
         Act.Preview { act: PreviewAct.Save })
     v.end(move keys)
@@ -31,14 +31,14 @@ pub fn reader_preview_band(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metri
 
 /// The look in the tray, in the conversation's place: Files' own, named for the file as the
 /// conversation lists it.
-pub fn draw_reader_preview(s: Shell, m: Metrics, mut v: ui.slab.View<Act>) {
+pub fn draw_reader_preview(s: Shell, m: Metrics, mut v: ui.View<Act>) {
     slv_look(s, m, reader_preview_name(s), mut v)
 }
 
 /// The look's keys while the reader holds it: Space or Escape puts it away; the page keys,
 /// Home and End move a long text; Return and Command-S ask where to save the file. None of
 /// the mailbox's letters and none of the conversation's keys act behind it.
-pub fn reader_preview_keys(mut v: ui.slab.View<Act>) {
+pub fn reader_preview_keys(mut v: ui.View<Act>) {
     letter(mut v, '?', .Shortcuts)
     v.key(.Char { ch: '/' }, shifted(), .Shortcuts)
     v.key(.Escape, bare(), .Back)

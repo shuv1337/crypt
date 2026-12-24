@@ -71,7 +71,7 @@ pub fn active_pull_drop(mut active: ActivePull) needs { provider.MailWire, std.s
 /// Persist any already-fetched open chunk before dropping the pull (leaving the stream
 /// checkpoint untouched so resuming is idempotent).
 pub fn active_pull_flush_close(mut db: sqlite.Db, move cur: ActivePull)
-    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time } {
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock } {
     match move cur {
         .None => ()
         .Imap { link, batch, result, .. } => {
@@ -90,7 +90,7 @@ pub fn active_pull_flush_close(mut db: sqlite.Db, move cur: ActivePull)
 }
 
 pub fn active_pull_flush_and_drop(mut db: sqlite.Db, mut active: ActivePull)
-    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time } {
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock } {
     let cur = ActivePull.None
     std.mem.swap(mut cur, mut active)
     active_pull_flush_close(mut db, move cur)
@@ -155,17 +155,32 @@ priv fn active_pull_resume(mut active: ActivePull, mut parked: ParkedPulls, acco
     }
 }
 
+priv fn pull_command_name_conflicts(name: str) -> bool {
+    name == "Remove" || name == "DisableGoogleWrites" || name == "SignOut"
+        || name == "CheckNow" || name == "CheckNew" || name == "Sync" || name == "SyncPages"
+        || name == "RetryUnreadable" || name == "NetworkChanged"
+        || name == "RequestKeychainAccess" || name == "AdoptClientNow" || name == "RunSendCheck"
+}
+
+priv fn pull_command_conflicts(command: str) -> bool {
+    let parsed = json_value(command)
+    match parsed {
+        .Str { value } => pull_command_name_conflicts(value)
+        .Object { keys, .. } => keys.len() > 0 && pull_command_name_conflicts(keys.get(0))
+        _ => false
+    }
+}
+
 /// Return true if `work` could conflict with an open background pull (account/session/network
-/// changes). Normal UI reads, triage writes, draft edits, and `ServiceAsk` never conflict.
+/// changes), including conflicting commands routed via `ServiceAsk`.
 pub fn active_pull_conflicts(active: ActivePull, parked: ParkedPulls, work: Work) -> bool {
     if active is .None && parked.empty() { return false }
     match work {
         .SignInImap { .. } | .SignInGoogle { .. } | .SignInMicrosoft { .. }
         | .MailboxChanges { .. } | .FolderRead { .. } | .Release { .. }
         | .UploadDraft { .. } | .Import { .. } => true
-        .Command { json } => json.contains("\"RemoveAccount\"") || json.contains("\"SignOut\"")
-            || json.contains("\"CheckNow\"") || json.contains("\"Sync\"")
-            || json.contains("\"NetworkChanged\"")
+        .Command { json } => pull_command_conflicts(json)
+        .ServiceAsk { ask } => ask.resume != 0 || pull_command_conflicts(ask.command)
         _ => false
     }
 }
@@ -213,7 +228,7 @@ fn pull_record_err(mut sched: AutoSync, account: str, now_ms: u64) {
 
 /// Flush an open chunk at the smaller interactive threshold (`AUTOSYNC_PULL_CHUNK`).
 priv fn pull_step_chunk(mut db: sqlite.Db, mut batch: post.SyncBatch, mut result: Transfer, mut size: u64) -> bool
-    needs { sqlite.SqliteSys, std.sys.Clock, std.sys.Time } fails { sqlite.SqliteError, post.Fault } {
+    needs { sqlite.SqliteSys, std.sys.Clock } fails { sqlite.SqliteError, post.Fault } {
     if batch.items.len() < AUTOSYNC_PULL_CHUNK && size < AUTOSYNC_PULL_CHUNK_BYTES { return false }
     pull_items(mut db, batch, mut result)?
     batch.reset = false
@@ -223,7 +238,7 @@ priv fn pull_step_chunk(mut db: sqlite.Db, mut batch: post.SyncBatch, mut result
 }
 
 priv fn active_open_imap(mut db: sqlite.Db, login: SignIn) -> (bool, ActivePull)
-    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
     let server = provider.MailServer { host: login.host.clone(), port: login.port }
     let auth = login_auth(login.username, login.secret, login.oauth)
@@ -240,7 +255,7 @@ priv fn active_open_imap(mut db: sqlite.Db, login: SignIn) -> (bool, ActivePull)
         let chosen = folder.name == login.folder || (role is .Inbox && login.folder.eq_ignore_ascii_case("INBOX"))
         let key = if role is .Inbox { "INBOX" } else { post.sha256_hex(folder.name) }
         if chosen { selected = key.clone(); name = folder.name.clone() }
-        places.push(post.Place { key, remote: folder.name.clone(), name: folder.name.clone(), role })
+        places.push(post.Place { key, remote: folder.name.clone(), name: folder.name.clone(), role, delimiter: .Some(folder.delimiter.clone()) })
     }
     if selected == "" { fail provider.ProviderError.Gone }
     result.labels = post.sync_places(mut db, login.account, places, false, wall_ms())?
@@ -277,7 +292,7 @@ priv fn active_open_imap(mut db: sqlite.Db, login: SignIn) -> (bool, ActivePull)
 }
 
 priv fn active_open_gmail(mut db: sqlite.Db, login: SignIn) -> (bool, ActivePull)
-    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
     let link = provider.gmail_open(provider.GMAIL_API, autosync_wire_limits())?
     errdefer provider.GmailLink.close(move link)
@@ -306,7 +321,14 @@ priv fn active_open_gmail(mut db: sqlite.Db, login: SignIn) -> (bool, ActivePull
         provider.GmailLink.close(move link)
         return (false, .None)
     }
-    let page = link.pull(login.secret, cursor, 100)?
+    let page = try { link.pull(login.secret, cursor, 100)? } catch {
+        provider.ProviderError.InvalidCheckpoint => {
+            if login.head_only || cursor == "" { fail provider.ProviderError.InvalidCheckpoint }
+            cursor = ""
+            link.pull(login.secret, "", 100)?
+        }
+        _ => ?
+    }
     let batch = post.SyncBatch { account: login.account.clone(), reset: cursor == "" }
     if cursor == "" { revisit.clear() }
     if !(page.end is .Complete(_)) { revisit.clear() }
@@ -331,13 +353,14 @@ priv fn active_open_gmail(mut db: sqlite.Db, login: SignIn) -> (bool, ActivePull
 pub fn active_pull_begin(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoSync,
                          profile_dir: str, now_ms: u64, mut active: ActivePull, mut parked: ParkedPulls,
                          rx: std.sync.Channel<Work>) -> (bool, bool)
-    needs { NativeKeychain, sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    needs { NativeKeychain, sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError } {
     if !(active is .None) || rx.is_closed() { return (false, false) }
     let announced: Vec<str> = []
     if !parked.empty() { for p in sched.paces { if p.nudged { announced.push(p.account.clone()) } } }
-    let .Some(login) = autosync_pick_pull(mut db, mut logins, mut sched, profile_dir, now_ms)? else {
-        return (false, false)
+    let revoked = false
+    let .Some(login) = autosync_pick_pull(mut db, mut logins, mut sched, profile_dir, now_ms, mut revoked)? else {
+        return (revoked, revoked)
     }
     let account = login.account.clone()
     if active_pull_resume(mut active, mut parked, account, announced.contains(account), now_ms) { return (true, false) }
@@ -387,7 +410,7 @@ pub fn active_pull_account(active: ActivePull) -> str {
 /// Execute at most one message-body network fetch (or up to 32 pure-metadata items) on `active`.
 pub fn active_pull_step(mut db: sqlite.Db, mut active: ActivePull, mut sched: AutoSync,
                         now_ms: u64, rx: std.sync.Channel<Work>, other_due: bool) -> PullStep
-    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError } {
     if rx.is_closed() {
         active_pull_flush_and_drop(mut db, mut active)
@@ -460,7 +483,7 @@ pub fn active_pull_step(mut db: sqlite.Db, mut active: ActivePull, mut sched: Au
                         e => .Err(pull_err_reason(e))
                     }
                     match move got {
-                        .Ok(item) => { fetched += 1; batch.items.push(move item) }
+                        .Ok(item) => { if item is .Mail(_) { fetched += 1 }; batch.items.push(move item) }
                         .Err(r) => { err_reason = .Some(r) }
                     }
                 }
@@ -517,7 +540,9 @@ pub fn active_pull_step(mut db: sqlite.Db, mut active: ActivePull, mut sched: Au
                     if finished {
                         batch.end = move end
                         pull_items(mut db, batch, mut result)?
-                        post.transfer_options(mut db, account.clone(), login.send, login.write)?
+                        if post.account_exists(mut db, account)? {
+                            post.transfer_options(mut db, account.clone(), login.send, login.write)?
+                        }
                         post.sync_outcome(mut db, account.clone(), "", now_ms)?
                         committed = true
                     } else {
@@ -629,7 +654,7 @@ pub fn active_pull_step(mut db: sqlite.Db, mut active: ActivePull, mut sched: Au
                                 e => .Err(pull_err_reason(e))
                             }
                             match move got {
-                                .Ok(item) => { fetched += 1; batch.items.push(move item) }
+                                .Ok(item) => { if item is .Mail(_) { fetched += 1 }; batch.items.push(move item) }
                                 .Err(r) => { err_reason = .Some(r); break }
                             }
                             break
@@ -651,7 +676,7 @@ pub fn active_pull_step(mut db: sqlite.Db, mut active: ActivePull, mut sched: Au
                         e => .Err(pull_err_reason(e))
                     }
                     match move got {
-                        .Ok(item) => { fetched += 1; batch.items.push(move item) }
+                        .Ok(item) => { if item is .Mail(_) { fetched += 1 }; batch.items.push(move item) }
                         .Err(r) => { err_reason = .Some(r) }
                     }
                 }
@@ -673,7 +698,9 @@ pub fn active_pull_step(mut db: sqlite.Db, mut active: ActivePull, mut sched: Au
                     if finished {
                         batch.end = move end
                         pull_items(mut db, batch, mut result)?
-                        post.transfer_options(mut db, account.clone(), login.send, login.write)?
+                        if post.account_exists(mut db, account)? {
+                            post.transfer_options(mut db, account.clone(), login.send, login.write)?
+                        }
                         post.sync_outcome(mut db, account.clone(), "", now_ms)?
                         committed = true
                     } else {

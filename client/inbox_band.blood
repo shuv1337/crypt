@@ -16,7 +16,7 @@ fn band_count(n: u64, compact: bool) -> str {
     if compact { "All read" } else { "Nothing unread" }
 }
 
-fn band_lead(s: Shell, k: Look, tabs: Vec<BandTab>, room: f32, mut v: ui.slab.View<Act>) {
+fn band_lead(s: Shell, k: Look, tabs: Vec<BandTab>, room: f32, mut v: ui.View<Act>) {
     let count = s.list.unread
     for t in tabs { if t.on { count = t.unread; break } }
     let summary = band_count(count, room < 136.0)
@@ -28,11 +28,11 @@ fn band_lead(s: Shell, k: Look, tabs: Vec<BandTab>, room: f32, mut v: ui.slab.Vi
     if issue == "" {
         let said = if title { "${place}, ${summary}. Folders" } else { "${place}. Folders" }
         let wide = std.num.min<f32>(room, pane_guess_w(place, PT_CONTROL) + 25.0)
-        let open = v.stack("folders", .Fixed(wide), .Fixed(34.0))
+        let open = v.open_stack("folders", ui.Box { w: .Fixed(wide), h: .Fixed(34.0) })
         let id = pane_hit(mut v, "go", said, ui.Color.clear(), ui.Color.clear(), s.hover, R_KEY, Act.ToggleFolders)
-        let inner = v.aligned("text", .Fill, .Fill, 0.0, .Center)
+        let inner = v.open_row("text", ui.Box { w: .Fill, h: .Fill, gap: 0.0, align: .Center })
         v.decorative()
-        v.pad(insets(7.0, 0.0, 4.0, 0.0))
+        paper.v_pad(mut v, insets(7.0, 0.0, 4.0, 0.0))
         let fitted = middle_fit(place, pane_guess_w(place, PT_CONTROL), ui.nonneg_f32(wide - 11.0))
         line(mut v, "name", fitted, .Fill, PANE_WORDS_LH, font(PT_CONTROL, ui.FACE_REGULAR),
             if id == s.hover || title { k.text } else { k.muted })
@@ -44,21 +44,21 @@ fn band_lead(s: Shell, k: Look, tabs: Vec<BandTab>, room: f32, mut v: ui.slab.Vi
     let issue_need = pane_guess_w(issue, PT_CONTROL) + 8.0
     let place_need = pane_guess_w(place, PT_CONTROL) + 10.0
     let show_place = room >= sep_w + issue_need + 56.0
-    let row = v.aligned("lead_row", .Fixed(room), .Fixed(34.0), 0.0, .Center)
+    let row = v.open_row("lead_row", ui.Box { w: .Fixed(room), h: .Fixed(34.0), gap: 0.0, align: .Center })
     if show_place {
         let place_w = std.num.min<f32>(place_need, ui.nonneg_f32(room - sep_w - issue_need))
         let said = if title { "${place}, ${summary}. Folders" } else { "${place}. Folders" }
-        let open = v.stack("folders", .Fixed(place_w), .Fixed(34.0))
+        let open = v.open_stack("folders", ui.Box { w: .Fixed(place_w), h: .Fixed(34.0) })
         let id = pane_hit(mut v, "go", said, ui.Color.clear(), ui.Color.clear(), s.hover, R_KEY, Act.ToggleFolders)
-        let inner = v.aligned("text", .Fill, .Fill, 0.0, .Center)
+        let inner = v.open_row("text", ui.Box { w: .Fill, h: .Fill, gap: 0.0, align: .Center })
         v.decorative()
-        v.pad(insets(7.0, 0.0, 2.0, 0.0))
+        paper.v_pad(mut v, insets(7.0, 0.0, 2.0, 0.0))
         let fitted = middle_fit(place, pane_guess_w(place, PT_CONTROL), ui.nonneg_f32(place_w - 9.0))
         line(mut v, "name", fitted, .Fill, PANE_WORDS_LH, font(PT_CONTROL, ui.FACE_REGULAR),
             if id == s.hover || title { k.text } else { k.muted })
         v.end(move inner)
         v.end(move open)
-        let sep = v.aligned("sep", .Fixed(sep_w), .Fill, 0.0, .Center)
+        let sep = v.open_row("sep", ui.Box { w: .Fixed(sep_w), h: .Fill, gap: 0.0, align: .Center })
         v.decorative()
         line(mut v, "dot", "·", .Fill, PANE_WORDS_LH, font_mid(PT_CONTROL, ui.FACE_REGULAR), k.faint)
         v.end(move sep)
@@ -67,11 +67,11 @@ fn band_lead(s: Shell, k: Look, tabs: Vec<BandTab>, room: f32, mut v: ui.slab.Vi
     let issue_act = ui_issue_act(issue_kind)
     let issue_said = if issue_kind == "Keychain" { "Keychain locked. Unlock Keychain" } else if issue_kind == "Offline" { "Offline. Refresh" } else { "${issue}. Open Settings" }
     let pad_l: f32 = if show_place { 2.0 } else { 7.0 }
-    let ibox = v.stack("issue", .Fixed(issue_room), .Fixed(34.0))
+    let ibox = v.open_stack("issue", ui.Box { w: .Fixed(issue_room), h: .Fixed(34.0) })
     let iid = pane_hit(mut v, "go", issue_said, ui.Color.clear(), ui.Color.clear(), s.hover, R_KEY, issue_act)
-    let iinner = v.aligned("text", .Fill, .Fill, 0.0, .Center)
+    let iinner = v.open_row("text", ui.Box { w: .Fill, h: .Fill, gap: 0.0, align: .Center })
     v.decorative()
-    v.pad(insets(pad_l, 0.0, 4.0, 0.0))
+    paper.v_pad(mut v, insets(pad_l, 0.0, 4.0, 0.0))
     let ifitted = middle_fit(issue, pane_guess_w(issue, PT_CONTROL), ui.nonneg_f32(issue_room - pad_l - 4.0))
     let itone = if iid == s.hover { k.text } else if issue_kind == "Keychain" || issue_kind == "SignIn" { k.warn } else { k.muted }
     line(mut v, "name", ifitted, .Fill, PANE_WORDS_LH, font(PT_CONTROL, ui.FACE_REGULAR), itone)
@@ -93,22 +93,22 @@ fn band_tab_kind(t: BandTab) -> str {
     }
 }
 
-fn band_tabs(s: Shell, k: Look, tabs: Vec<BandTab>, wide: f32, mut v: ui.slab.View<Act>) {
-    let track = v.aligned("tabs", .Fixed(wide), .Fixed(BAND_PILL + 2.0 * BAND_INSET), BAND_SEP, .Center)
-    v.style(well_style(k, k.well_canvas, R_WELL + 1.0))
-    v.pad(insets(BAND_INSET, BAND_INSET, BAND_INSET, BAND_INSET))
+fn band_tabs(s: Shell, k: Look, tabs: Vec<BandTab>, wide: f32, mut v: ui.View<Act>) {
+    let track = v.open_row("tabs", ui.Box { w: .Fixed(wide), h: .Fixed(BAND_PILL + 2.0 * BAND_INSET), gap: BAND_SEP, align: .Center })
+    paper.v_style(mut v, well_style(k, k.well_canvas, R_WELL + 1.0))
+    paper.v_pad(mut v, insets(BAND_INSET, BAND_INSET, BAND_INSET, BAND_INSET))
     for i in 0..tabs.len() {
         let t = tabs[i]
         let current = t.on
         let width = band_tab_width(t.name)
-        let cell = v.col_ix(i, .Fixed(width), .Fill, 0.0)
-        let box = v.stack("tab", .Fill, .Fill)
+        let cell = v.open_col_ix(i, ui.Box { w: .Fixed(width), h: .Fill, gap: 0.0 })
+        let box = v.open_stack("tab", ui.Box { w: .Fill, h: .Fill })
         if current {
             // Only the face travels. The labels and hit areas keep their positions through
             // a press, a reversal, or a second Tab before the first slide has settled.
-            let mark = v.stack("selected", .Fill, .Fill)
+            let mark = v.open_stack("selected", ui.Box { w: .Fill, h: .Fill })
             let key = key_style(k, false, false, R_KEY)
-            v.style(ui.slab.Style { transition: .Some(ui.motion.Spring { duration: 0.2, bounce: 0.0 }), ..key })
+            paper.v_style(mut v, ui.Style { transition: .Curve(ui.motion.Spring { duration: 0.2, bounce: 0.0 }), ..key })
             v.shared("inbox-pill")
             v.decorative()
             v.end(move mark)
@@ -117,7 +117,7 @@ fn band_tabs(s: Shell, k: Look, tabs: Vec<BandTab>, wide: f32, mut v: ui.slab.Vi
         let active = if current { ", selected" } else { "" }
         let id = pane_hit(mut v, "pick", "${t.name}${band_tab_kind(t)}${count}${active}", ui.Color.clear(), ui.Color.clear(),
             s.hover, R_KEY, Act.TabPick { index: i })
-        let label = v.aligned("words", .Fill, .Fill, 0.0, .Center)
+        let label = v.open_row("words", ui.Box { w: .Fill, h: .Fill, gap: 0.0, align: .Center })
         v.decorative()
         let name = middle_fit(t.name, pane_guess_w(t.name, PT_CONTROL), width - 28.0)
         line(mut v, "name", name, .Fill, PANE_WORDS_LH, font_mid(PT_CONTROL, ui.FACE_REGULAR),
@@ -129,18 +129,18 @@ fn band_tabs(s: Shell, k: Look, tabs: Vec<BandTab>, wide: f32, mut v: ui.slab.Vi
     v.end(move track)
 }
 
-fn band_picker(s: Shell, k: Look, tabs: Vec<BandTab>, room: f32, mut v: ui.slab.View<Act>) {
+fn band_picker(s: Shell, k: Look, tabs: Vec<BandTab>, room: f32, mut v: ui.View<Act>) {
     // The tab on screen, whatever its kind; a list that is none of them goes by its own name.
     let name = s.list.title.clone()
     for t in tabs {
         if t.on && t.name.len() > 0 { name = t.name.clone(); break }
     }
     let width = std.num.min<f32>(room, pane_guess_w(name, PT_CONTROL) + 45.0)
-    let picker = v.stack("picker", .Fixed(width), .Fixed(32.0))
+    let picker = v.open_stack("picker", ui.Box { w: .Fixed(width), h: .Fixed(32.0) })
     let id = pane_hit(mut v, "go", "Choose inbox tab: ${name}", k.key, k.key_hover, s.hover, R_KEY, Act.TabMenu)
-    let row = v.aligned("inside", .Fill, .Fill, 5.0, .Center)
+    let row = v.open_row("inside", ui.Box { w: .Fill, h: .Fill, gap: 5.0, align: .Center })
     v.decorative()
-    v.pad(insets(10.0, 0.0, 9.0, 0.0))
+    paper.v_pad(mut v, insets(10.0, 0.0, 9.0, 0.0))
     let fitted = middle_fit(name, pane_guess_w(name, PT_CONTROL), ui.nonneg_f32(width - 45.0))
     line(mut v, "name", fitted, .Fill, PANE_WORDS_LH, font(PT_CONTROL, ui.FACE_REGULAR), k.text)
     symbol(mut v, "arrow", "chevron.down", 14.0, 11.0, if id == s.hover { k.text } else { k.muted })
@@ -148,7 +148,7 @@ fn band_picker(s: Shell, k: Look, tabs: Vec<BandTab>, room: f32, mut v: ui.slab.
     v.end(move picker)
 }
 
-fn band_mail(s: Shell, k: Look, m: Metrics, mut v: ui.slab.View<Act>) {
+fn band_mail(s: Shell, k: Look, m: Metrics, mut v: ui.View<Act>) {
     let inset: f32 = if m.tray.w >= 460.0 { 16.0 } else { 4.0 }
     let extra = ui.nonneg_f32(s.controls_end - (m.tray.x + inset))
     let available = ui.nonneg_f32(m.tray.w - 2.0 * inset)
@@ -165,9 +165,9 @@ fn band_mail(s: Shell, k: Look, m: Metrics, mut v: ui.slab.View<Act>) {
     let compact = n > 0 && (side < 111.0 + extra || side < trail + 6.0)
     let lead: f32 = if compact { std.num.min<f32>(109.0, (available - extra) * 0.42) }
         else if n == 0 { std.num.min<f32>(320.0, ui.nonneg_f32(available - trail - extra)) } else { side - extra }
-    let band = v.aligned("band", .Fill, .Fixed(BAND), 0.0, .Center)
-    v.pad(insets(m.tray.x + inset + extra, 0.0, ui.nonneg_f32(m.width - m.tray.x - m.tray.w + inset), 0.0))
-    let start = v.aligned("start", .Fixed(lead), .Fill, 0.0, .Center)
+    let band = v.open_row("band", ui.Box { w: .Fill, h: .Fixed(BAND), gap: 0.0, align: .Center })
+    paper.v_pad(mut v, insets(m.tray.x + inset + extra, 0.0, ui.nonneg_f32(m.width - m.tray.x - m.tray.w + inset), 0.0))
+    let start = v.open_row("start", ui.Box { w: .Fixed(lead), h: .Fill, gap: 0.0, align: .Center })
     band_lead(s, k, tabs, ui.nonneg_f32(lead - 3.0), mut v)
     v.end(move start)
     if compact {

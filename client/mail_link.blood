@@ -17,7 +17,6 @@ pub const MAIL_LINK_PREFIX: str = "inbox://mail/"
 pub const MAIL_LINK_MAX: u64 = 8192
 
 /// A citation read back: the conversation it names, and the one message when it names one.
-@derive(Clone)
 pub struct MailCite {
     key: Key = Key {}
     /// The message's own id; "" when the citation is for the conversation alone.

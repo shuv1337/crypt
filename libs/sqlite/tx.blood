@@ -1,0 +1,231 @@
+/// Transactions own the connection. Scoped helpers restore it before reporting any failure.
+namespace sqlite;
+
+pub struct Tx {
+    priv db: Db,
+}
+
+pub struct ReadTx {
+    priv db: Db,
+    priv prior_query_only: bool,
+}
+
+pub struct DbFailed {
+    db: Db,
+    error: SqliteError,
+}
+
+priv fn Tx.new(move db: Db) -> Tx { Tx { db: db } }
+
+priv fn ReadTx.new(move db: Db, prior_query_only: bool) -> ReadTx {
+    ReadTx { db: db, prior_query_only: prior_query_only }
+}
+
+pub struct DbOutcome {
+    db: Db,
+    result: std.Result<(), SqliteError>,
+}
+
+pub struct Migration {
+    id: u32,
+    name: str,
+    up_sql: str,
+}
+
+/// On failure the returned DbFailed still owns the connection.
+pub fn Db.begin_immediate(move db: Db) -> std.Result<Tx, DbFailed> needs { SqliteSys } {
+    let result = try { exec_sql(db.raw, "BEGIN IMMEDIATE")?; Option<SqliteError>.None }
+        catch { err => Option.Some { value: err } }
+    match result {
+        Option.Some { value } => std.Result.Err { error: DbFailed { db: db, error: value } },
+        Option.None => std.Result.Ok { value: Tx.new(move db) },
+    }
+}
+
+pub fn Db.begin_deferred(move db: Db) -> std.Result<ReadTx, DbFailed> needs { SqliteSys } {
+    let begun: std.Result<bool, SqliteError> = try {
+        std.Result.Ok { value: read_begin(db.raw)? }
+    } catch { err => std.Result.Err { error: err } }
+    match begun {
+        std.Result.Ok { value: prior } => std.Result.Ok { value: ReadTx.new(move db, prior) },
+        std.Result.Err { error } => std.Result.Err { error: DbFailed { db: db, error: error } },
+    }
+}
+
+/// Returns the connection's prior `query_only` so closing restores it instead of forcing OFF.
+priv fn read_begin(raw: u64) -> bool needs { SqliteSys } fails { SqliteError } {
+    let prior_query_only: bool = query_int_on(raw, "PRAGMA query_only", [])? != 0i64
+    exec_sql(raw, "BEGIN DEFERRED")?
+    try {
+        exec_sql(raw, "PRAGMA query_only = ON")?
+        check_rc(raw, SqliteSys.read_guard(raw, 1i32))?
+    } catch { err => {
+        let _ = exec_sql(raw, "ROLLBACK") ?? ()
+        let _ = restore_query_only(raw, prior_query_only) ?? ()
+        fail err
+    } }
+    prior_query_only
+}
+
+priv fn restore_query_only(raw: u64, prior: bool) needs { SqliteSys } fails { SqliteError } {
+    exec_sql(raw, if prior { "PRAGMA query_only = ON" } else { "PRAGMA query_only = OFF" })?
+    ()
+}
+
+pub fn Tx.exec(mut tx: Tx, sql: str) needs { SqliteSys } fails { SqliteError } {
+    exec_sql(tx.db.raw, sql)?
+}
+
+pub fn Tx.prepare(mut tx: Tx, sql: str) -> Stmt needs { SqliteSys } fails { SqliteError } {
+    prepare_stmt(tx.db.raw, sql)?
+}
+
+pub fn Tx.exec_params(mut tx: Tx, sql: str, params: std.Vec<Value>) needs { SqliteSys } fails { SqliteError } {
+    exec_params_on(tx.db.raw, sql, params)?
+}
+
+pub fn Tx.query_int(mut tx: Tx, sql: str, params: std.Vec<Value>) -> i64 needs { SqliteSys } fails { SqliteError } {
+    query_int_on(tx.db.raw, sql, params)?
+}
+
+/// Both outcomes return the connection; a failed COMMIT is rolled back before returning it.
+pub fn Tx.commit(move tx: Tx) -> DbOutcome needs { SqliteSys } {
+    match tx { Tx { db } => tx_end(move db, true) }
+}
+
+pub fn Tx.rollback(move tx: Tx) -> DbOutcome needs { SqliteSys } {
+    match tx { Tx { db } => tx_end(move db, false) }
+}
+
+priv fn tx_end(move db: Db, commit: bool) -> DbOutcome needs { SqliteSys } {
+    let result: std.Result<(), SqliteError> = try {
+        exec_sql(db.raw, if commit { "COMMIT" } else { "ROLLBACK" })?
+        std.Result.Ok { value: () }
+    } catch { err => {
+        if commit { let _ = exec_sql(db.raw, "ROLLBACK") ?? () }
+        std.Result.Err { error: err }
+    } }
+    DbOutcome { db, result }
+}
+
+pub fn ReadTx.prepare(mut tx: ReadTx, sql: str) -> Stmt needs { SqliteSys } fails { SqliteError } {
+    prepare_read_stmt(tx.db.raw, sql)?
+}
+
+pub fn ReadTx.query_int(mut tx: ReadTx, sql: str, params: std.Vec<Value>) -> i64 needs { SqliteSys } fails { SqliteError } {
+    query_int_with(tx.db.raw, sql, params, true)?
+}
+
+/// Ends the snapshot with ROLLBACK and restores the prior `query_only`, even on an earlier
+/// failure: every step runs, and the first error is the one reported.
+pub fn ReadTx.close(move tx: ReadTx) -> DbOutcome needs { SqliteSys } {
+    match tx { ReadTx { db, prior_query_only } => read_end(move db, prior_query_only) }
+}
+
+priv fn read_end(move db: Db, prior_query_only: bool) -> DbOutcome needs { SqliteSys } {
+    let guard = SqliteSys.read_guard(db.raw, 0i32)
+    let guard_err: Option<SqliteError> = if guard != SQLITE_OK {
+        Option.Some { value: error_of(db.raw, guard) }
+    } else {
+        Option.None
+    }
+    let rollback_err: Option<SqliteError> = try {
+        exec_sql(db.raw, "ROLLBACK")?
+        Option.None
+    } catch { err => Option.Some { value: err } }
+    let restore_err: Option<SqliteError> = try {
+        restore_query_only(db.raw, prior_query_only)?
+        Option.None
+    } catch { err => Option.Some { value: err } }
+    let first = first_error(guard_err, first_error(rollback_err, restore_err))
+    DbOutcome { db, result: result_of(first) }
+}
+
+priv fn first_error(move a: Option<SqliteError>, move b: Option<SqliteError>) -> Option<SqliteError> {
+    match a {
+        Option.Some { value } => Option.Some { value },
+        Option.None => b,
+    }
+}
+
+priv fn result_of(move error: Option<SqliteError>) -> std.Result<(), SqliteError> {
+    match error {
+        Option.Some { value } => std.Result.Err { error: value },
+        Option.None => std.Result.Ok { value: () },
+    }
+}
+
+priv fn combine<T>(move body: std.Result<T, SqliteError>, move cleanup: std.Result<(), SqliteError>) -> std.Result<T, SqliteError> {
+    match body {
+        std.Result.Err { error } => std.Result.Err { error },
+        std.Result.Ok { value } => match cleanup {
+            std.Result.Ok { value: _ } => std.Result.Ok { value },
+            std.Result.Err { error } => std.Result.Err { error },
+        },
+    }
+}
+
+priv fn outcome<T>(move result: std.Result<T, SqliteError>) -> T fails { SqliteError } {
+    match result {
+        std.Result.Ok { value } => value,
+        std.Result.Err { error } => fail error,
+    }
+}
+
+@inline
+pub fn Db.write_tx<T>(mut db: Db, body: |mut Tx| -> std.Result<T, SqliteError> from {}) -> T needs { SqliteSys } fails { SqliteError } {
+    exec_sql(db.raw, "BEGIN IMMEDIATE")?
+    let tx = Tx.new(move db)
+    let result: std.Result<T, SqliteError> = body(mut tx)
+    let DbOutcome { db: back, result: cleanup } = if result is std.Result.Ok { .. } { Tx.commit(move tx) } else { Tx.rollback(move tx) }
+    db = back
+    outcome(combine(move result, move cleanup))?
+}
+
+@inline
+pub fn Db.read_tx<T>(mut db: Db, body: |mut ReadTx| -> std.Result<T, SqliteError> from {}) -> T needs { SqliteSys } fails { SqliteError } {
+    let prior = read_begin(db.raw)?
+    let tx = ReadTx.new(move db, prior)
+    let result: std.Result<T, SqliteError> = body(mut tx)
+    let DbOutcome { db: back, result: cleanup } = ReadTx.close(move tx)
+    db = back
+    outcome(combine(move result, move cleanup))?
+}
+
+/// Savepoints cannot escape the closure. An Err rolls back; Ok releases into the outer tx.
+@inline
+pub fn Tx.savepoint<T>(mut tx: Tx, name: str, body: |mut Tx| -> std.Result<T, SqliteError> from {}) -> T needs { SqliteSys } fails { SqliteError } {
+    if !savepoint_name_ok(name) { fail own_error(ErrorKind.Sql { primary: 21u32 }, "savepoint name must be letters, digits or underscores") }
+    tx.exec("SAVEPOINT \"$name\"")?
+    let result: std.Result<T, SqliteError> = body(mut tx)
+    let cleanup: std.Result<(), SqliteError> = try {
+        if result is std.Result.Err { .. } { tx.exec("ROLLBACK TO SAVEPOINT \"$name\"")? }
+        tx.exec("RELEASE SAVEPOINT \"$name\"")?
+        std.Result.Ok { value: () }
+    } catch { err => std.Result.Err { error: err } }
+    outcome(combine(move result, move cleanup))?
+}
+
+pub fn migrate(mut db: Db, steps: [Migration]) needs { SqliteSys } fails { SqliteError } {
+    db.exec("CREATE TABLE IF NOT EXISTS blood_migrations (id INTEGER PRIMARY KEY NOT NULL, name TEXT NOT NULL, applied_at INTEGER NOT NULL DEFAULT 0)")?
+    for step in steps {
+        let _: () = db.write_tx(|mut tx| try {
+            let seen = tx.query_int("SELECT COUNT(*) FROM blood_migrations WHERE id = ?1", [Value.Int { value: step.id.to_i64() }])?
+            if seen == 0i64 {
+                tx.exec("PRAGMA defer_foreign_keys = ON")?
+                tx.exec(step.up_sql)?
+                tx.exec_params("INSERT INTO blood_migrations (id, name) VALUES (?1, ?2)", [Value.Int { value: step.id.to_i64() }, Value.Text { value: step.name.clone() }])?
+            }
+            std.Result.Ok { value: () }
+        } catch { err => std.Result.Err { error: err } })?
+    }
+}
+
+priv fn savepoint_name_ok(name: str) -> bool {
+    if name.len == 0u64 || name.len > 64u64 { return false }
+    for i: u64 in 0..name.len {
+        let b = name.byte(i)
+        if !((b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 95u8) { return false }
+    }
+    true
+}

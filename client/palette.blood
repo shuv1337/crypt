@@ -481,7 +481,7 @@ fn pal_clamp(mut p: Palette) {
 }
 
 /// The menu, a sheet layer directly under the root stack: a press outside it closes it.
-pub fn draw_palette(s: Shell, mut v: ui.slab.View<Act>) {
+pub fn draw_palette(s: Shell, mut v: ui.View<Act>) {
     let k = s.look()
     let width = std.num.min<f32>(PALETTE_W, ui.nonneg_f32(s.vw - 48.0))
     let side = ui.nonneg_f32((s.vw - width) / 2.0)
@@ -489,17 +489,17 @@ pub fn draw_palette(s: Shell, mut v: ui.slab.View<Act>) {
     // A snippet's card stands its editor by this width, side and top (snippets.blood `snip_card_rect`).
     let layer = sheet_layer(mut v, "palette", k)
     // The whole layer closes the menu. It is no part of the sheet, so the keys draw no ring on it.
-    v.button_box("close", "", .Fill, .Fill, ui.slab.Font.body(), Act.PaletteClose)
-    v.style(ui.slab.Style { fill_color: .Some(ui.Color.clear()), ink_color: .Some(ui.Color.clear()) })
+    v.button_box("close", "", .Fill, .Fill, v.style(ui.Style { font: ui.Font.body() }), Act.PaletteClose)
+    paper.v_style(mut v, ui.Style { bg: .Some(ui.Color.clear()), color: .Some(ui.Color.clear()) })
     v.describe(0, "Close the command menu")
-    let place = v.col("place", .Fill, .Fill, 0.0)
-    v.pad(insets(side, top, side, 0.0))
-    let sheet = v.col("sheet", .Fill, .Hug, 0.0)
+    let place = v.open_col("place", ui.Box { w: .Fill, h: .Fill, gap: 0.0 })
+    paper.v_pad(mut v, insets(side, top, side, 0.0))
+    let sheet = v.open_col("sheet", ui.Box { w: .Fill, h: .Hug, gap: 0.0 })
     let surface = sheet_style(k)
     if s.palette.mode == PaletteMode.Commands && !s.draft.open && !s.reader.open {
-        v.style(ui.slab.Style { transition: .Some(ui.motion.Spring { duration: 0.19, bounce: 0.0 }), ..surface })
+        paper.v_style(mut v, ui.Style { transition: .Curve(ui.motion.Spring { duration: 0.19, bounce: 0.0 }), ..surface })
         v.shared("mail-commands")
-    } else { v.style(surface) }
+    } else { paper.v_style(mut v, surface) }
     v.describe_dialog()
     v.describe(0, if s.palette.mode == PaletteMode.Unattached { unattached_hint(s) } else if s.palette.mode == PaletteMode.Space { spaces_title(s) } else if snip_card(s) { "Snippet" } else if le_owns(s.palette.mode) { label_editor_hint(s) } else if sia_owns(s.palette.mode) { sia_title(s) } else if og_owns(s.palette.mode) { outbox_hint(s) } else if s.palette.mode == PaletteMode.Drafts { "Drafts" } else if pal_labels(s) { "Labels" } else if find_mode(s.palette.mode) { find_hint(s.palette.mode) } else if s.palette.mode == PaletteMode.Screening { screening_title(s) } else if s.palette.mode == PaletteMode.Suggest { suggest_title(s) } else if s.palette.mode == PaletteMode.Rules { "Rules" } else if later_mode(s) { "Reminders" } else if s.palette.mode == PaletteMode.Agenda { "Agenda" } else if s.palette.mode == PaletteMode.Quiet { quiet_title(s) } else if s.palette.mode == PaletteMode.Follow { follow_title(s) } else if la_owns(s.palette.mode) { la_title(s.palette.mode) } else if keymap_mode(s.palette.mode) { keymap_menu_title() } else if link_pick_mode(s.palette.mode) { link_pick_title(s.palette.mode) } else if s.palette.mode == PaletteMode.GoToDate { date_jump_hint() } else if s.palette.mode == PaletteMode.SearchTips { search_tips_title() } else if s.palette.mode == PaletteMode.FollowDraft { "Remind me if no reply" } else if s.palette.mode == PaletteMode.ExtraConfirm { extra_confirm_title(s) } else if s.palette.mode == PaletteMode.ExtraLabels { "Labels" } else { "Command menu" })
     pal_head(s, k, mut v)
@@ -518,9 +518,9 @@ fn palette_sheet_id() -> ui.Id {
 pub fn fid_palette() -> ui.Id { palette_sheet_id().child("head").child("q") }
 
 /// What is typed, in large type on the rows' text edge, and the key that closes the menu.
-fn pal_head(s: Shell, k: Look, mut v: ui.slab.View<Act>) {
-    let head = v.aligned("head", .Fill, .Fixed(PAL_HEAD_H), 10.0, .Center)
-    v.pad(insets(ROW_INSET + PAL_WORDS_X - 2.0, 0.0, 20.0, 0.0))
+fn pal_head(s: Shell, k: Look, mut v: ui.View<Act>) {
+    let head = v.open_row("head", ui.Box { w: .Fill, h: .Fixed(PAL_HEAD_H), gap: 10.0, align: .Center })
+    paper.v_pad(mut v, insets(ROW_INSET + PAL_WORDS_X - 2.0, 0.0, 20.0, 0.0))
     let hint = if s.palette.mode == PaletteMode.MailboxChanges { pal_account(s, s.palette.changes.account) }
         else if s.palette.mode == PaletteMode.FromDraft { from_hint(s) }
         else if s.palette.mode == PaletteMode.FromDefault { from_default_hint(s) }
@@ -556,10 +556,10 @@ fn pal_head(s: Shell, k: Look, mut v: ui.slab.View<Act>) {
     if s.palette.mode == PaletteMode.ExtraConfirm { hint = extra_confirm_hint(s) }
     if s.palette.mode == PaletteMode.ExtraLabels { hint = "Go to label…" }
     if s.palette.mode == PaletteMode.SearchTips { hint = search_tips_hint() }
-    v.field_in("q", hint, .Fill, .Fixed(40.0), font(PT_PALETTE, ui.FACE_REGULAR), s.palette.query, on_palette_edit)
-    v.style(ui.slab.Style {
-        fill_color: .Some(ui.Color.clear())
-        ink_color: .Some(if s.palette.query.value.len() == 0 { k.faint } else { k.text })
+    v.text_field("q", hint, s.palette.query, ui.FieldSpec { w: .Fill, h: .Fixed(40.0), font: .Some(font(PT_PALETTE, ui.FACE_REGULAR)) }, on_palette_edit)
+    paper.v_style(mut v, ui.Style {
+        bg: .Some(ui.Color.clear())
+        color: .Some(if s.palette.query.value.len() == 0 { k.faint } else { k.text })
         pad: insets(2.0, 6.0, 0.0, 6.0)
     })
     keycap(mut v, "esc", "Esc", k)
@@ -574,7 +574,7 @@ fn pal_room(s: Shell, top: f32) -> u64 {
 }
 
 /// The rows on screen: the window that follows the cursor, or one quiet line when none match.
-fn pal_rows(s: Shell, k: Look, room: u64, mut v: ui.slab.View<Act>) {
+fn pal_rows(s: Shell, k: Look, room: u64, mut v: ui.View<Act>) {
     if og_owns(s.palette.mode) {
         outbox_rows(s, k, room, mut v)
         return
@@ -626,11 +626,11 @@ fn pal_rows(s: Shell, k: Look, room: u64, mut v: ui.slab.View<Act>) {
         return
     }
     let n = s.palette.items.len()
-    let list = v.col("rows", .Fill, .Hug, 0.0)
-    v.pad(insets(ROW_INSET, ROW_INSET, ROW_INSET, 6.0))
+    let list = v.open_col("rows", ui.Box { w: .Fill, h: .Hug, gap: 0.0 })
+    paper.v_pad(mut v, insets(ROW_INSET, ROW_INSET, ROW_INSET, 6.0))
     if n == 0 {
-        let cell = v.col("none", .Fill, .Fixed(PALETTE_ROW_H), 0.0)
-        v.pad(insets(PAL_WORDS_X, 13.5, PAL_WORDS_X, 0.0))
+        let cell = v.open_col("none", ui.Box { w: .Fill, h: .Fixed(PALETTE_ROW_H), gap: 0.0 })
+        paper.v_pad(mut v, insets(PAL_WORDS_X, 13.5, PAL_WORDS_X, 0.0))
         line(mut v, "why", pal_empty(s), .Fill, LH_CONTROL, font(PT_CONTROL, ui.FACE_REGULAR), k.muted)
         v.end(move cell)
     } else {
@@ -695,9 +695,9 @@ fn pal_labels(s: Shell) -> bool {
 
 /// One row: the whole of it the press that runs it, lifted under the keys or the pointer, its
 /// title, its detail a tone back, and its keys at its end.
-fn pal_row(s: Shell, k: Look, item: PaletteItem, index: u64, under: bool, mut v: ui.slab.View<Act>) {
-    let cell = v.col_ix(index, .Fill, .Fixed(PALETTE_ROW_H), 0.0)
-    let box = v.stack("row", .Fill, .Fill)
+fn pal_row(s: Shell, k: Look, item: PaletteItem, index: u64, under: bool, mut v: ui.View<Act>) {
+    let cell = v.open_col_ix(index, ui.Box { w: .Fill, h: .Fixed(PALETTE_ROW_H), gap: 0.0 })
+    let box = v.open_stack("row", ui.Box { w: .Fill, h: .Fill })
     // An agenda row is spoken with its day and its time, not its title alone; a link's with
     // where it goes.
     let said = if s.palette.mode == PaletteMode.Agenda { meet_row_said(item) }
@@ -707,9 +707,9 @@ fn pal_row(s: Shell, k: Look, item: PaletteItem, index: u64, under: bool, mut v:
         else { item.title.clone() }
     let _ = hit(mut v, "pick", said, if under { k.sheet_lift } else { ui.Color.clear() }, k.sheet_lift, s.hover,
         R_SHEET_ROW, Act.PalettePick { index })
-    let words = v.aligned("words", .Fill, .Fill, 10.0, .Baseline)
+    let words = v.open_row("words", ui.Box { w: .Fill, h: .Fill, gap: 10.0, align: .Baseline })
     v.decorative()
-    v.pad(insets(PAL_WORDS_X, 13.5, 12.0, 0.0))
+    paper.v_pad(mut v, insets(PAL_WORDS_X, 13.5, 12.0, 0.0))
     line(mut v, "title", item.title, search_tips_title_w(s.palette.mode), LH_CONTROL, font(PT_CONTROL, ui.FACE_REGULAR), if under { k.text } else { k.muted })
     line(mut v, "detail", item.detail, .Fill, LH_CONTROL, font(PT_CONTROL, ui.FACE_REGULAR), k.faint)
     if (s.palette.mode == PaletteMode.Drafts && !(item.act is .ReaderKey { .. })) || s.palette.mode == PaletteMode.Agenda || find_plain(s.palette.mode) || screening_dated(s) || rule_menu_plain(s) {
@@ -725,10 +725,10 @@ fn pal_row(s: Shell, k: Look, item: PaletteItem, index: u64, under: bool, mut v:
 }
 
 /// A command's keys as keycaps, one a word: "⌘ K" is two.
-fn pal_caps(k: Look, caps: str, mut v: ui.slab.View<Act>) {
+fn pal_caps(k: Look, caps: str, mut v: ui.View<Act>) {
     let n = caps.len()
     if n == 0 { return }
-    let row = v.aligned("caps", .Hug, .Fixed(20.0), 4.0, .Center)
+    let row = v.open_row("caps", ui.Box { w: .Hug, h: .Fixed(20.0), gap: 4.0, align: .Center })
     let lo: u64 = 0
     let made: u64 = 0
     for i in 0..n + 1 {

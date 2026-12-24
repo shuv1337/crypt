@@ -23,10 +23,10 @@ fn gmaildr_write(mut req: http.FetchRequest, message: [u8], thread: str) fails {
     if message.len() > GMAIL_DRAFT_MAX { fail .Limit }
     if thread != "" && !gmail_entry_id(thread) { fail .Protocol }
     let inner: std.json.ObjectBuilder = std.json.object()
-    inner.add("raw", std.json.Value.Str { value: b64url_encode(message) })
-    if thread != "" { inner.add("threadId", std.json.Value.Str { value: thread.clone() }) }
+    inner.push("raw", std.json.Value.Str { value: b64url_encode(message) })
+    if thread != "" { inner.push("threadId", std.json.Value.Str { value: thread.clone() }) }
     let obj: std.json.ObjectBuilder = std.json.object()
-    obj.add("message", inner.finish())
+    obj.push("message", inner.finish())
     req.headers.push("Content-Type: application/json\r\n")
     req.body = http.FetchBody.Text { value: std.json.encode(obj.finish()) }
 }

@@ -1,0 +1,91 @@
+namespace post
+
+const OB_NOW: u64 = 1_800_000_000_000
+
+priv fn ob_test_db() -> sqlite.Db needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let db = sqlite.Db.open_memory()?
+    errdefer { sqlite.Db.close(move db) ?? () }
+    init(mut db)?
+    let _ = account_put(mut db, Remote {
+        account: "acct", kind: .Gmail, address: "me@example.invalid", owner: "me@example.invalid", name: "Me",
+    }, OB_NOW)?
+    transfer_options(mut db, "acct", true, true)?
+    db
+}
+
+priv fn ob_make_draft(mut db: sqlite.Db, id: str) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    exec(mut db, "INSERT INTO drafts(id, account, revision, mode, state, recipients, subject, body, saved_ms)
+        VALUES (?1, 'acct', 1, 'new', 'open', ?3, 'Hello', 'Body', ?2)",
+        [.Text(id.clone()), .UInt(OB_NOW), .Text("[\"to@example.invalid\"]")])?
+}
+
+test "outbox hold window, claim fencing, undo, crash recovery, dl_seen, and stale attempts" {
+    provide { sqlite.SqliteSys } {
+        let db = ob_test_db()?
+        defer { sqlite.Db.close(move db) ?? () }
+        ob_make_draft(mut db, "d1")?
+        let due_at = OB_NOW + 60_000
+        let res = run(mut db, "{\"SendLater\":{\"id\":\"d1\",\"revision\":1,\"at_ms\":${due_at}}}", OB_NOW)?
+        assert res.contains("\"Submission\"")
+        assert dl_wake(mut db, OB_NOW)? == .Some(due_at)
+        assert dl_claim_next(mut db, "acct", due_at - 1)? is .None
+
+        let .Some(parcel) = dl_claim_next(mut db, "acct", due_at)? else { assert false; return }
+        assert parcel.attempt == 1
+        assert dl_claim_next(mut db, "acct", due_at)? is .None
+
+        // UndoSend fails once claimed/submitting.
+        let undo_fail = run(mut db, "{\"UndoSend\":${parcel.id}}", due_at)?
+        assert undo_fail.contains("\"err\":\"Stale\"")
+
+        // Stale attempt is rejected by dl_settle.
+        let stale_settle = try {
+            let _ = dl_settle(mut db, parcel.id, 99, .Uncertain, due_at)?
+            false
+        } catch { Fault { kind: .Stale, .. } => true, Fault { .. } => false, _ => ? }
+        assert stale_settle
+
+        // Crash recovery transitions submitting -> uncertain (never auto-re-sent).
+        assert dl_recover(mut db, due_at + 100)? == 1
+        assert dl_state(mut db, parcel.id)?.state == "uncertain"
+        assert dl_claim_next(mut db, "acct", due_at + 1_000)? is .None
+
+        // A copy with matching mid outside Sent settles nothing; a copy in the Sent place settles it as accepted.
+        let _ = sy_places(mut db, "acct", [
+            Place { key: "INBOX", remote: "INBOX", role: .Inbox, name: "Inbox" },
+            Place { key: "SENT", remote: "SENT", role: .Sent, name: "Sent" },
+        ], true, OB_NOW)?
+        let _ = sy_apply(mut db, SyncBatch {
+            account: "acct", place: "",
+            items: [.Mail { mail: SyncMail {
+                key: "in-key", mid: parcel.mid.clone(), thread: "t-in",
+                sender: "Me", address: "me@example.invalid", to: "to@example.invalid",
+                subject: "Hello", date: due_at.to_i64(), text: "Body", places: ["INBOX"],
+            } }],
+            end: .Open,
+        }, due_at + 150)?
+        assert dl_state(mut db, parcel.id)?.state == "uncertain"
+        let _ = sy_apply(mut db, SyncBatch {
+            account: "acct", place: "",
+            items: [.Mail { mail: SyncMail {
+                key: "sent-key", mid: parcel.mid.clone(), thread: "t-sent",
+                sender: "Me", address: "me@example.invalid", to: "to@example.invalid",
+                subject: "Hello", date: due_at.to_i64(), text: "Body", places: ["SENT"],
+            } }],
+            end: .Open,
+        }, due_at + 200)?
+        assert dl_state(mut db, parcel.id)?.state == "accepted"
+
+        // sent_check_settle rejects stale attempt and settles active attempt.
+        ob_make_draft(mut db, "d2")?
+        let _ = run(mut db, "{\"SendLater\":{\"id\":\"d2\",\"revision\":1,\"at_ms\":${due_at}}}", OB_NOW)?
+        let .Some(p2) = dl_claim_next(mut db, "acct", due_at)? else { assert false; return }
+        let sc_stale = try {
+            let _ = sent_check_settle(mut db, p2.id, p2.attempt + 1, .Sent { entry: "e1" }, due_at)?
+            false
+        } catch { Fault { kind: .Stale, .. } => true, Fault { .. } => false, _ => ? }
+        assert sc_stale
+        let sc_ok = sent_check_settle(mut db, p2.id, p2.attempt, .Sent { entry: "e1" }, due_at)?
+        assert sc_ok.state == "rejected" || sc_ok.state == "accepted"
+    }
+}

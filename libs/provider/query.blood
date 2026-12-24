@@ -30,7 +30,7 @@ pub const GMAIL_LOOKUP_MAX: u32 = 20
 /// The caller fills it from what the person typed and must not ask at all when that holds
 /// something this cannot say (an attachment filter, a label, an OR): leaving a part out would
 /// find more than was asked.
-@derive(Eq, Show, Clone)
+@derive(Eq, Show)
 pub struct ImapQuery {
     /// Words and phrases anywhere in the message (SEARCH TEXT).
     text: Vec<str> = []
@@ -55,7 +55,7 @@ pub struct ImapQuery {
 }
 
 /// What one folder's search found.
-@derive(Eq, Show, Clone)
+@derive(Eq, Show)
 pub struct ImapFound {
     /// The folder's UIDVALIDITY as examined: the epoch every UID here belongs to.
     validity: u32
@@ -67,7 +67,7 @@ pub struct ImapFound {
 }
 
 /// One search Gmail runs in its own query language.
-@derive(Eq, Show, Clone)
+@derive(Eq, Show)
 pub struct GmailQuery {
     /// The search as the person typed it: Gmail's `q`.
     text: str
@@ -80,7 +80,7 @@ pub struct GmailQuery {
 }
 
 /// What a Gmail search or Message-ID lookup found.
-@derive(Eq, Show, Clone)
+@derive(Eq, Show)
 pub struct GmailFound {
     /// Gmail message IDs in the order Gmail listed them, without repeats.
     ids: Vec<str> = []

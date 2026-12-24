@@ -8,6 +8,7 @@ pub struct SignIn {
     window_ticket: u64 = 0
     expires_ns: u64 = 0
     expires_ms: u64 = 0
+    next_refresh_ms: u64 = 0
     kind: str
     account: str
     address: str
@@ -162,13 +163,13 @@ priv fn parse_login(v: std.json.Value) -> Option<SignIn> {
 /// Only the local window can initiate this transfer. Keep the supplied secret
 /// out of the service protocol, request journal and error path.
 fn window_sign_in(mut db: sqlite.Db, mut logins: Vec<SignIn>, ticket: u64, address: str, host: str, port: u16, user: str, secret: str) -> str
-    needs { provider.MailWire, std.sys.Clock, std.sys.Time, sqlite.SqliteSys } {
+    needs { provider.MailWire, std.sys.Clock, sqlite.SqliteSys } {
     if ticket == 0 || !letter.mailbox_valid(address) || !login_part(address, 320) || provider.wire_host(host) is .None ||
             port == 0 || !login_part(user, 512) || !login_part(secret, 32768) {
         return "{\"err\":\"Invalid\"}"
     }
-    let live = post.path_state(mut db) catch { _ => return "{\"err\":\"Storage\"}" }
-    if live.path == "Offline" { return "{\"err\":\"Offline\"}" }
+    let live = post.path_state(db)
+    if live.offline() { return "{\"err\":\"Offline\"}" }
     if live.limited() { return "{\"err\":\"Limited\"}" }
     let account = login_account("imap", host, port, user, address)
     let slot = logins.len()
@@ -224,25 +225,28 @@ fn window_sign_in(mut db: sqlite.Db, mut logins: Vec<SignIn>, ticket: u64, addre
 /// Look up the endpoint on the local owner only. No account login is part of
 /// Directory or a service response. The window displays the exact destination
 /// again before opening its secure field.
-fn setup_recall(mut db: sqlite.Db, account: str, smtp: bool) -> str needs { sqlite.SqliteSys, std.sys.Time } {
+fn setup_recall(mut db: sqlite.Db, account: str, smtp: bool) -> str needs { sqlite.SqliteSys, std.sys.Clock } {
     let old = post.account_remote(mut db, account) catch { _ => return "{\"err\":\"Storage\"}" }
     let .Some(a) = old else { return "{\"err\":\"Invalid\"}" }
     if !a.enabled || !(a.kind is .Imap) || !(a.imap.security is .Tls) {
         return "{\"err\":\"Invalid\"}"
     }
     if smtp && a.smtp.host == "" { return local_command(mut db, setup_discover_command(a.address)) }
-    if smtp && !(a.smtp.security is .Tls) { return "{\"err\":\"Invalid\"}" }
+    let smtp_starttls = smtp && a.smtp.security is .StartTls && a.smtp.port == provider.MS_SMTP_PORT.to_u32()
+    let smtp_tls = smtp && a.smtp.security is .Tls && a.smtp.port != provider.MS_SMTP_PORT.to_u32()
+    if smtp && !smtp_tls && !smtp_starttls { return "{\"err\":\"Invalid\"}" }
     let server = if smtp { a.smtp.clone() } else { a.imap.clone() }
     let channel = if smtp { "smtp" } else { "imap" }
+    let sec_word = if smtp_starttls { "Starttls" } else { "Implicit" }
     let address = std.json.encode(a.address)
     let host = std.json.encode(server.host)
     let user = std.json.encode(server.user)
-    let target = "{\"host\":${host},\"port\":${server.port},\"security\":\"Implicit\",\"username\":{\"Literal\":${user}}}"
+    let target = "{\"host\":${host},\"port\":${server.port},\"security\":\"${sec_word}\",\"username\":{\"Literal\":${user}}}"
     "{\"ok\":{\"DiscoveredAccount\":{\"saved\":true,\"discovery\":{\"address\":${address},\"${channel}\":[${target}]}}}}"
 }
 
 fn setup_connect(mut db: sqlite.Db, mut logins: Vec<SignIn>, profile_dir: str, demo: bool, move entry: SetupEntry) -> str
-    needs { NativeKeychain, provider.MailWire, std.sys.Clock, std.sys.Time, sqlite.SqliteSys } {
+    needs { NativeKeychain, provider.MailWire, std.sys.Clock, sqlite.SqliteSys } {
     defer { entry.secret.wipe() }
     if demo || entry.ticket == 0 || entry.port == 143 { return "{\"err\":\"Invalid\"}" }
     if entry.smtp { return setup_smtp(mut db, mut logins, profile_dir, mut entry) }
@@ -289,7 +293,7 @@ fn setup_connect(mut db: sqlite.Db, mut logins: Vec<SignIn>, profile_dir: str, d
 /// Sending has its own sign-in. The incoming credential is never used at
 /// another host. A successful check authenticates and quits without sending.
 fn setup_smtp(mut db: sqlite.Db, mut logins: Vec<SignIn>, profile_dir: str, mut entry: SetupEntry) -> str
-    needs { NativeKeychain, provider.MailWire, std.sys.Clock, std.sys.Time, sqlite.SqliteSys } {
+    needs { NativeKeychain, provider.MailWire, std.sys.Clock, sqlite.SqliteSys } {
     if entry.rejoin == "" || !sending_port(entry.port) || provider.wire_host(entry.host) is .None ||
         !login_part(entry.username, 512) { return "{\"err\":\"Invalid\"}" }
     let remote = post.account_remote(mut db, entry.rejoin) catch { _ => return "{\"err\":\"Storage\"}" }
@@ -299,12 +303,14 @@ fn setup_smtp(mut db: sqlite.Db, mut logins: Vec<SignIn>, profile_dir: str, mut 
         login_account("imap", a.imap.host, a.imap.port.to_u16(), a.imap.user, a.address) != entry.rejoin {
         return "{\"err\":\"Stale\"}"
     }
+    let want_starttls = entry.port == provider.MS_SMTP_PORT
+    let sec_ok = if want_starttls { a.smtp.security is .StartTls } else { a.smtp.security is .Tls }
     if a.smtp.host != "" && (!a.smtp.host.eq_ignore_ascii_case(entry.host) ||
-        a.smtp.port != entry.port.to_u32() || !(a.smtp.security is .Tls) || a.smtp.user != entry.username) {
+        a.smtp.port != entry.port.to_u32() || !sec_ok || a.smtp.user != entry.username) {
         return "{\"err\":\"Stale\"}"
     }
-    let live = post.path_state(mut db) catch { _ => return "{\"err\":\"Storage\"}" }
-    if live.path == "Offline" { return "{\"err\":\"Offline\"}" }
+    let live = post.path_state(db)
+    if live.offline() { return "{\"err\":\"Offline\"}" }
     for i in 0..logins.len() {
         if logins[i].account != entry.rejoin || logins[i].kind != "imap" { continue }
         if logins[i].oauth { return "{\"err\":\"Invalid\"}" }
@@ -321,13 +327,18 @@ fn setup_smtp(mut db: sqlite.Db, mut logins: Vec<SignIn>, profile_dir: str, mut 
         let server = provider.MailServer { host: login.smtp_host.clone(), port: login.smtp_port }
         let auth = login_auth(login.smtp_username, login.smtp_secret, false)
         try {
-            provider.smtp_check(server, auth, provider.WireLimits { total_ms: 30000 })?
+            if want_starttls {
+                provider.smtp_check_starttls(server, auth, provider.WireLimits { total_ms: 30000 })?
+            } else {
+                provider.smtp_check(server, auth, provider.WireLimits { total_ms: 30000 })?
+            }
             register_login(mut db, login, true)?
             post.transfer_options(mut db, login.account, true, login.write)?
         } catch {
             provider.ProviderError.Authorization => return "{\"err\":\"SignInNeeded\"}"
             provider.ProviderError.Tls => return "{\"err\":\"Tls\"}"
             sqlite.SqliteError { .. } => return "{\"err\":\"Storage\"}"
+            post.Fault { kind: .Busy, .. } => return "{\"err\":\"Busy\"}"
             post.Fault { .. } => return "{\"err\":\"Stale\"}"
             _ => return "{\"err\":\"Offline\"}"
         }
@@ -343,7 +354,7 @@ fn setup_smtp(mut db: sqlite.Db, mut logins: Vec<SignIn>, profile_dir: str, mut 
             stored.account = login.account.clone()
             stored.smtp_host = login.smtp_host.clone()
             stored.smtp_port = login.smtp_port
-            stored.smtp_tls = "tls"
+            stored.smtp_tls = if want_starttls { "starttls" } else { "tls" }
             stored.smtp_user = login.smtp_username.clone()
             stored.smtp_secret = login.smtp_secret.clone()
             stored.send = true

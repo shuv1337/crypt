@@ -217,13 +217,13 @@ pub fn kt_cut(s: str, max: u64) -> str {
 priv fn kt_fold(c: std.text.Char) -> std.text.Char {
     let low: u32 = std.text.lower_char(c)
     let plain: u8 = match low {
-        0xE0..=0xE5 => 'a'
+        _rp if (_rp >= 0xE0 && _rp <= 0xE5) => 'a'
         0xE7 => 'c'
-        0xE8..=0xEB => 'e'
-        0xEC..=0xEF => 'i'
+        _rp if (_rp >= 0xE8 && _rp <= 0xEB) => 'e'
+        _rp if (_rp >= 0xEC && _rp <= 0xEF) => 'i'
         0xF1 => 'n'
-        0xF2..=0xF6 | 0xF8 => 'o'
-        0xF9..=0xFC => 'u'
+        _rp if (_rp >= 0xF2 && _rp <= 0xF6) || _rp == 0xF8 => 'o'
+        _rp if (_rp >= 0xF9 && _rp <= 0xFC) => 'u'
         0xFD | 0xFF => 'y'
         _ => 0
     }

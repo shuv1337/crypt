@@ -270,7 +270,6 @@ pub fn look_of(theme: Theme, accent: Accent, dark: bool) -> Look {
 }
 
 /// The person's own choices (Settings › Appearance, the command menu).
-@derive(Clone)
 pub enum AppearanceAct {
     /// System, light, or dark appearance.
     Mode { which: AppearanceMode }

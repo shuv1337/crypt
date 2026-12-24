@@ -12,7 +12,7 @@ fn consentq_space(c: u8) -> bool {
 
 fn consentq_tchar(c: u8) -> bool {
     match c {
-        'a'..='z' | 'A'..='Z' | '0'..='9' => true,
+        _rp if (_rp >= 'a' && _rp <= 'z') || (_rp >= 'A' && _rp <= 'Z') || (_rp >= '0' && _rp <= '9') => true,
         '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_' | '`' | '|' | '~' => true,
         _ => false,
     }

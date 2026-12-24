@@ -125,7 +125,7 @@ priv fn receive_mail(mut p: Pump, mut s: Shell, event: MailEvent) needs { Native
     }
 }
 
-fn pump(mut p: Pump, mut s: Shell, mut w: ui.slab.Window<Act>, tx: std.sync.Sink<Work>,
+fn pump(mut p: Pump, mut s: Shell, mut w: ui.Scene<Act>, tx: std.sync.Sink<Work>,
              ro_tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, blocking: bool) -> bool needs { NativeDesktop, NativeKeychain } {
     if p.fault == "Offline" && !p.waiting && s.net.queue.len() > 0 && !blocking {
         if tx.try_send(Work.Reconnect) is .Ok(_) {
@@ -291,38 +291,38 @@ fn pump(mut p: Pump, mut s: Shell, mut w: ui.slab.Window<Act>, tx: std.sync.Sink
     !blocking
 }
 
-priv fn route(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell, ev: ui.HostEvent)
+priv fn route(mut s: Shell, mut w: ui.Scene<Act>, mut sh: ui.Window, ev: ui.engine.HostEvent)
     -> bool needs { ui.WindowHost } {
-    if ev.kind == ui.EV_QUIT { return false }
-    if ev.kind == ui.EV_KEY || ev.kind == ui.EV_TEXT || ev.kind == ui.EV_DOWN || ev.kind == ui.EV_SCROLL ||
-        ev.kind == ui.EV_COMMIT || ev.kind == ui.EV_PREEDIT { s.returning = Returning {} }
-    if (ev.kind == ui.EV_FOCUS || ev.kind == ui.EV_BLUR) && s.dir.loaded {
-        request(mut s, .Foreground { on: ev.kind == ui.EV_FOCUS })
-        if ev.kind == ui.EV_FOCUS {
+    if ev.kind == ui.engine.EV_QUIT { return false }
+    if ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_TEXT || ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_SCROLL ||
+        ev.kind == ui.engine.EV_COMMIT || ev.kind == ui.engine.EV_PREEDIT { s.returning = Returning {} }
+    if (ev.kind == ui.engine.EV_FOCUS || ev.kind == ui.engine.EV_BLUR) && s.dir.loaded {
+        request(mut s, .Foreground { on: ev.kind == ui.engine.EV_FOCUS })
+        if ev.kind == ui.engine.EV_FOCUS {
             if s.automatic { s.next_incoming = 1 }
-            ui.slab.dispatch(mut w, mut s, Act.Refresh)
+            ui.dispatch(mut w, mut s, Act.Refresh)
         }
     }
-    if ev.kind == ui.EV_RESIZE {
+    if ev.kind == ui.engine.EV_RESIZE {
         resize(mut s, ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0)
         w.staged = false
-        w.pending = w.pending.join(ui.slab.FrameKind.Rebuild { cause: ui.slab.Cause.Viewport })
+        w.pending = w.pending.join(ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Viewport })
     }
     // A wheel comes in the screen's points whatever the text size: it is the page's at the
     // scale in force before anything reads it (text_size.blood).
-    let sent = if ev.kind == ui.EV_SCROLL { text_size_scroll(ev, sh.ui_scale()) } else { ev }
+    let sent = if ev.kind == ui.engine.EV_SCROLL { text_size_scroll(ev, sh.ui_scale()) } else { ev }
     if host_input(mut s, mut w, mut sh, sent) { return !w.quit }
     sh.route_event(sent, mut w, mut s)
 }
 
-fn capture_input(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell, g: Gesture, ns: u64)
+fn capture_input(mut s: Shell, mut w: ui.Scene<Act>, mut sh: ui.Window, g: Gesture, ns: u64)
     -> bool needs { ui.WindowHost, std.sys.Fs } {
     match g {
         .Key { code, mods } => {
             let plain = code > 32 && code < 127 && (mods & 13u32) == 0
             let typed = if (mods & 2u32) != 0 && code >= 97 && code <= 122 { code - 32 } else { code }
-            let ev = if plain { ui.HostEvent { kind: ui.EV_TEXT, a: 0, b: typed, mods, t_ns: ns } }
-                     else { ui.HostEvent { kind: ui.EV_KEY, a: code, b: 0, mods, t_ns: ns } }
+            let ev = if plain { ui.engine.HostEvent { kind: ui.engine.EV_TEXT, a: 0, b: typed, mods, t_ns: ns } }
+                     else { ui.engine.HostEvent { kind: ui.engine.EV_KEY, a: code, b: 0, mods, t_ns: ns } }
             route(mut s, mut w, mut sh, ev)
         }
         .Type { text } => {
@@ -331,8 +331,8 @@ fn capture_input(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShel
             while at < text.len() {
                 let ch = std.text.scalar_at(text, at).to_i32()
                 at += std.text.scalar_len(text.byte(at))
-                let kind = if ch == 10 || ch == 13 { ui.EV_KEY } else { ui.EV_TEXT }
-                let ev = ui.HostEvent { kind, a: if kind == ui.EV_KEY { 13 } else { 0 }, b: ch, mods: 0, t_ns: ns }
+                let kind = if ch == 10 || ch == 13 { ui.engine.EV_KEY } else { ui.engine.EV_TEXT }
+                let ev = ui.engine.HostEvent { kind, a: if kind == ui.engine.EV_KEY { 13 } else { 0 }, b: ch, mods: 0, t_ns: ns }
                 if !route(mut s, mut w, mut sh, ev) { return false }
             }
             true
@@ -346,16 +346,18 @@ fn capture_input(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShel
             file_chosen(mut s, path)
         }
         .Drag { x, y, end_x, end_y } => {
-            for kind in [ui.EV_MOVE, ui.EV_DOWN, ui.EV_MOVE, ui.EV_UP] {
-                let ev = ui.HostEvent { kind, a: x * 16, b: y * 16, mods: 0, t_ns: ns }
+            let cx = x
+            let cy = y
+            for kind in [ui.engine.EV_MOVE, ui.engine.EV_DOWN, ui.engine.EV_MOVE, ui.engine.EV_UP] {
+                let ev = ui.engine.HostEvent { kind, a: cx * 16, b: cy * 16, mods: 0, t_ns: ns }
                 if !route(mut s, mut w, mut sh, ev) { return false }
-                if kind == ui.EV_DOWN { x = end_x; y = end_y }
+                if kind == ui.engine.EV_DOWN { cx = end_x; cy = end_y }
             }
             true
         }
         .Click { x, y, mods } => {
-            for kind in [ui.EV_MOVE, ui.EV_DOWN, ui.EV_UP] {
-                let ev = ui.HostEvent { kind, a: x * 16, b: y * 16, mods, t_ns: ns }
+            for kind in [ui.engine.EV_MOVE, ui.engine.EV_DOWN, ui.engine.EV_UP] {
+                let ev = ui.engine.HostEvent { kind, a: x * 16, b: y * 16, mods, t_ns: ns }
                 if !route(mut s, mut w, mut sh, ev) { return false }
             }
             true
@@ -363,11 +365,11 @@ fn capture_input(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShel
     }
 }
 
-priv fn capture(l: Launch, mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell,
+priv fn capture(l: Launch, mut s: Shell, mut w: ui.Scene<Act>, mut sh: ui.Window,
                 tx: std.sync.Sink<Work>, ro_tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
                 fetch: std.sync.Sink<PhotoJob>, loaded: std.sync.Channel<PhotoReply>,
                 look: std.sync.Sink<PhotoLook>, known: std.sync.Channel<PhotoKnown>) -> u8
-    needs { ui.WindowHost, NativeDesktop, NativeKeychain, std.sys.Time, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+    needs { ui.WindowHost, NativeDesktop, NativeKeychain, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
     w.prefer(.Instant)
     let launch_link = l.mailto != ""
     let launch_cite = l.cite != ""
@@ -446,41 +448,25 @@ pub fn preferences_for(profile: str, b: Backend) -> str needs { std.sys.Env, std
     }
 }
 
-priv fn load_settings(mut s: Shell, path: str) needs { std.sys.Fs } {
-    if path == "" { return }
-    try {
-        let st = std.sys.Fs.stat(path)?
-        if st.kind is .File && st.len <= 8_388_608 {
-            let saved = std.sys.Fs.read_text(path)?
-            apply_prefs(mut s, saved)
-        }
-    } catch {
-        std.sys.IoError { .. } => return
-        std.Malformed { .. } => return
+priv fn flush_settings(mut store: SettingsStore, mut s: Shell, mut w: ui.Scene<Act>, err_msg: str) needs { std.sys.Fs } {
+    if !save_settings(mut store, s) {
+        let msg = if store is .Locked { "Settings file couldn’t be read; keeping it untouched." } else { err_msg }
+        s.say(msg, .Warn, "", .Nothing, 6000)
+        w.invalidate()
     }
-}
-
-priv fn save_settings(s: Shell, path: str, initial: str) -> bool needs { std.sys.Fs } {
-    if path == "" { return true }
-    let value = prefs_json(s)
-    if value == initial { return true }
-    try {
-        std.sys.Fs.write_atomic(path, value)?
-        true
-    } catch { std.sys.IoError { .. } => return false }
 }
 
 priv struct CryptLiveBox {
     s: Shell
-    w: ui.slab.Window<Act>
-    sh: ui.WindowShell
+    w: ui.Scene<Act>
+    sh: ui.Window
     base_wall_ms: u64
     base_t_ns: u64
 }
 
 @c_fn("blood_crypt_live_cb")
-pub fn crypt_live_cb(target_host: u64, modal_ev: ui.HostEvent, box_id: u64) -> u64 needs { ui.WindowHost } {
-    if box_id == 0u64 || (modal_ev.kind != ui.EV_RESIZE && modal_ev.kind != ui.EV_TICK) {
+pub fn crypt_live_cb(target_host: u64, modal_ev: ui.engine.HostEvent, box_id: u64) -> u64 needs { ui.WindowHost } {
+    if box_id == 0u64 || (modal_ev.kind != ui.engine.EV_RESIZE && modal_ev.kind != ui.engine.EV_TICK) {
         return 0u64
     }
     let slot: Option<CryptLiveBox> = std.hot.box_take<Option<CryptLiveBox>>(box_id)
@@ -497,9 +483,9 @@ pub fn crypt_live_cb(target_host: u64, modal_ev: ui.HostEvent, box_id: u64) -> u
     }
 }
 
-priv fn crypt_live_apply(mut st: CryptLiveBox, target_host: u64, modal_ev: ui.HostEvent) -> u64 needs { ui.WindowHost } {
+priv fn crypt_live_apply(mut st: CryptLiveBox, target_host: u64, modal_ev: ui.engine.HostEvent) -> u64 needs { ui.WindowHost } {
     if target_host != st.sh.host_handle() || target_host == 0u64 { return 0u64 }
-    if modal_ev.kind == ui.EV_RESIZE {
+    if modal_ev.kind == ui.engine.EV_RESIZE {
         let rw = ui.nonneg_f32(modal_ev.a.to_f32() / 16.0)
         let rh = ui.nonneg_f32(modal_ev.b.to_f32() / 16.0)
         if modal_ev.t_ns > st.w.now_ns {
@@ -510,7 +496,7 @@ priv fn crypt_live_apply(mut st: CryptLiveBox, target_host: u64, modal_ev: ui.Ho
         st.w.slab.v.vh = rh
         prepare(mut st.s, mut st.w, mut st.sh)
         st.w.staged = false
-        st.w.pending = ui.slab.FrameKind.Rebuild { cause: ui.slab.Cause.Viewport }
+        st.w.pending = ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Viewport }
         let k = page_step(mut st.s, mut st.w, mut st.sh)
         if !(k is .Idle) {
             let animating = st.w.wants_frame() || pane_animating(st.s)
@@ -527,12 +513,12 @@ priv fn crypt_live_apply(mut st: CryptLiveBox, target_host: u64, modal_ev: ui.Ho
     if modal_ev.t_ns > st.w.now_ns { advance(mut st.s, mut st.w, modal_ev.t_ns) }
     if tick_dirty {
         st.w.staged = false
-        st.w.pending = st.w.pending.join(ui.slab.FrameKind.Rebuild { cause: ui.slab.Cause.Viewport })
+        st.w.pending = st.w.pending.join(ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Viewport })
     }
     if !tick_dirty && !st.w.wants_frame() && (st.w.pending is .Idle) {
         if st.w.later.len() > 0u64 { return 0u64 }
         let bytes = st.w.slab.v.decl.bytes.view_of()
-        let _ = st.sh.flush(bytes, ui.slab.FrameKind.Idle, false)
+        let _ = st.sh.flush(bytes, ui.engine.FrameKind.Idle, false)
         return 1u64
     }
     prepare(mut st.s, mut st.w, mut st.sh)
@@ -545,8 +531,8 @@ priv fn crypt_live_apply(mut st: CryptLiveBox, target_host: u64, modal_ev: ui.Ho
     1u64
 }
 
-priv fn crypt_poll_live(live_box: u64, wait_ms: u64, mut into: [ui.HostEvent], base_wall_ms: u64,
-                        mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell) -> u64
+priv fn crypt_poll_live(live_box: u64, wait_ms: u64, mut into: [ui.engine.HostEvent], base_wall_ms: u64,
+                        mut s: Shell, mut w: ui.Scene<Act>, mut sh: ui.Window) -> u64
     needs { ui.WindowHost, NativeDesktop } {
     if sh.core.cancel_ime && sh.set_ime_cursor(ui.ImeCursor.inactive()) {
         sh.core.cancel_ime = false
@@ -556,7 +542,7 @@ priv fn crypt_poll_live(live_box: u64, wait_ms: u64, mut into: [ui.HostEvent], b
         sh.core.ime_dirty = false
     }
     if false {
-        let _ = crypt_live_cb(0u64, ui.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }, 0u64)
+        let _ = crypt_live_cb(0u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }, 0u64)
     }
     let handle = sh.host_handle()
     if handle == 0u64 || live_box == 0u64 || w.slab.v.decl.len() == 0u64 {
@@ -573,9 +559,10 @@ priv fn crypt_poll_live(live_box: u64, wait_ms: u64, mut into: [ui.HostEvent], b
     std.hot.box_put<Option<CryptLiveBox>>(live_box, Option<CryptLiveBox>.None)
     let .Some { value: done } = parked else {
         s = start()
-        w = ui.slab.Window.open<Act>(0u64, 0.0, 0.0)
-        sh = ui.WindowShell.headless(ui.Theme.Dark)
-        return n
+        w = ui.Scene.open<Act>(0u64, 0.0, 0.0)
+        w.quit = true
+        sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        return 0u64
     }
     let CryptLiveBox { s: out_s, w: out_w, sh: out_sh, base_wall_ms: _, base_t_ns: _ } = done
     s = move out_s
@@ -584,10 +571,10 @@ priv fn crypt_poll_live(live_box: u64, wait_ms: u64, mut into: [ui.HostEvent], b
     n
 }
 
-pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str>, writable: Vec<str>, mut sh: ui.WindowShell,
+pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str>, writable: Vec<str>, mut sh: ui.Window,
     tx: std.sync.Sink<Work>, ro_tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, fetch: std.sync.Sink<PhotoJob>, loaded: std.sync.Channel<PhotoReply>,
     look: std.sync.Sink<PhotoLook>, known: std.sync.Channel<PhotoKnown>, ntx: std.sync.Sink<NativeJob>, nrx: std.sync.Channel<NativeReply>)
-    -> u8 needs { ui.WindowHost, NativeDesktop, NativeKeychain, provider.NativeMail, std.sys.Time, std.sys.Zone, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Random } {
+    -> u8 needs { ui.WindowHost, NativeDesktop, NativeKeychain, provider.NativeMail, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Random } {
     let s = start()
     // Registering a face empties the window's caches, so the ones most mail names come first.
     page.load_faces(mut sh, mut s.faces, page.CORE_FAMILIES)
@@ -612,24 +599,27 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
     set_local_mail(mut s, !l.service)
     setup_offer(mut s, !l.service && !l.demo && secure_input())
     defer { s.setup.entry.secret.wipe() }
-    load_settings(mut s, settings)
+    let cfg_store = load_settings(mut s, settings)
+    if cfg_store is .Locked {
+        std.sys.Stdio.eprintln("Could not read settings; keeping the file untouched.")
+    }
     native_init(mut s, l, settings)
     if l.mode is .Window && l.online && !l.offline && !l.service && !l.demo && s.prefs.auto_sync {
         s.automatic = true
         s.next_incoming = today + AUTOSYNC_INITIAL_MS
     }
-    let initial = prefs_json(s)
+    cfg_store.sync_baseline(prefs_json(s))
     let view_dir = if !l.service && l.mode is .Window && settings != "" { std.path.parent(settings) ?? "" } else { "" }
     let last_view = ""
     let remember = !l.service && settings != "" && (l.mode is .Window || l.resume)
     if remember && l.mailto == "" { place_begin(mut s, today) }
     defer {
-        if !save_settings(s, settings, initial) {
+        if !(cfg_store is .Locked) && !save_settings(mut cfg_store, s) {
             std.sys.Stdio.eprintln("Could not save settings.")
         }
     }
     resize(mut s, l.width.to_f32(), l.height.to_f32())
-    let w = ui.slab.Window.open<Act>(NODE_CAP, l.width.to_f32(), l.height.to_f32())
+    let w = ui.Scene.open<Act>(NODE_CAP, l.width.to_f32(), l.height.to_f32())
     // A text size is offered where the host can scale its window (text_size.blood).
     s.text_size_offered = sh.has_cap(ui.CAP_UI_SCALE)
     if l.mode is .Capture {
@@ -644,7 +634,8 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
     defer { if live_box != 0u64 { std.hot.box_drop<Option<CryptLiveBox>>(live_box) } }
     if install_native(sh, !l.service) { w.prefer(.Instant) }
     system_install(mut s, l, sh)
-    initial = prefs_json(s)
+    trail_install(l, sh)
+    cfg_store.sync_baseline(prefs_json(s))
     system_restore_frame(s, l, remember)
     let crash_draft = crash_draft_open(settings, !l.service && !l.demo && l.mode is .Window)
     // The full-size content view extends behind the unified title bar. Keep ten points
@@ -657,8 +648,8 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
     awaken_serve(l, sh.host_handle())
     defer { status_hide(mut s, mut sh); native_shutdown(mut s, mut sh) }
     let p = Pump {}
-    let empty = ui.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }
-    let ev = std.buf.filled<ui.HostEvent>(64, empty)
+    let empty = ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }
+    let ev = std.buf.filled<ui.engine.HostEvent>(64, empty)
     let launch_link = l.mailto != ""
     let launch_cite = l.cite != ""
     let incoming_mail = std.os.macos()
@@ -700,33 +691,28 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
         }
         if s.signature.changed {
             s.signature.changed = false
-            if save_settings(s, settings, initial) { initial = prefs_json(s) }
-            else { s.say("Couldn’t save this signature.", .Warn, "", .Nothing, 6000); w.invalidate() }
+            flush_settings(mut cfg_store, mut s, mut w, "Couldn’t save this signature.")
         }
         // Snippets are the person's own words too: kept as soon as one changes (snippets.blood).
         if s.snip.changed {
             s.snip.changed = false
-            if save_settings(s, settings, initial) { initial = prefs_json(s) }
-            else { s.say("Couldn’t save this snippet.", .Warn, "", .Nothing, 6000); w.invalidate() }
+            flush_settings(mut cfg_store, mut s, mut w, "Couldn’t save this snippet.")
         }
         // Spaces are the profile's own as well: kept as soon as one is made, changed or removed (spaces.blood).
         if s.space_desk.changed {
             s.space_desk.changed = false
-            if save_settings(s, settings, initial) { initial = prefs_json(s) }
-            else { s.say("Couldn’t save this space.", .Warn, "", .Nothing, 6000); w.invalidate() }
+            flush_settings(mut cfg_store, mut s, mut w, "Couldn’t save this space.")
         }
         // The pinned labels are the profile's own too: kept as soon as one is pinned or taken
         // off the tabs (inbox_tabs.blood).
         if s.tab_desk.changed {
             s.tab_desk.changed = false
-            if save_settings(s, settings, initial) { initial = prefs_json(s) }
-            else { s.say("Couldn’t save the pinned tabs.", .Warn, "", .Nothing, 6000); w.invalidate() }
+            flush_settings(mut cfg_store, mut s, mut w, "Couldn’t save the pinned tabs.")
         }
         // The person's shortcuts are kept as soon as one changes (keymap_acts.blood).
         if s.keydesk.changed {
             s.keydesk.changed = false
-            if save_settings(s, settings, initial) { initial = prefs_json(s) }
-            else { s.say("Couldn’t save shortcuts.", .Warn, "", .Nothing, 6000); w.invalidate() }
+            flush_settings(mut cfg_store, mut s, mut w, "Couldn’t save shortcuts.")
         }
         let now = wall_ms()
         if now / 86_400_000 != today / 86_400_000 {
@@ -737,20 +723,19 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
         if clock(mut s, now) {
             if pane_animating(s) {
                 w.staged = false
-                w.pending = w.pending.join(ui.slab.FrameKind.Rebuild { cause: ui.slab.Cause.Viewport })
+                w.pending = w.pending.join(ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Viewport })
             } else { w.invalidate() }
         }
         if p.wake_at != 0 && now >= p.wake_at && !closing && !p.waiting {
             p.wake_at = 0
-            ui.slab.dispatch(mut w, mut s, Act.Refresh)
+            ui.dispatch(mut w, mut s, Act.Refresh)
         }
         if !closing && beacon_turn(mut s, sh.host_handle()) { w.invalidate() }
         if !closing { status_turn(mut s, mut sh) }
         if !closing && native_turn(mut s, mut sh, ntx, nrx) { w.invalidate() }
         if s.native.prefs_dirty {
             s.native.prefs_dirty = false
-            if save_settings(s, settings, initial) { initial = prefs_json(s) }
-            else { s.say("Couldn’t save settings.", .Warn, "", .Nothing, 6000); w.invalidate() }
+            flush_settings(mut cfg_store, mut s, mut w, "Couldn’t save settings.")
         }
         if awaken_turn(mut s, mut sh, mut handed, closing) { w.invalidate() }
         let _ = pump(mut p, mut s, mut w, tx, ro_tx, rx, false)
@@ -772,8 +757,8 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
         if remember && !closing && now >= keep_at {
             keep_at = now + 2000
             let moved = system_capture_frame(mut s, now)
-            if (place_keep(mut s, now, false, s.draft.open, s.in_body) || moved) && save_settings(s, settings, initial) {
-                initial = prefs_json(s)
+            if place_keep(mut s, now, false, s.draft.open, s.in_body) || moved {
+                let _ = save_settings(mut cfg_store, s)
             }
             if view_dir.len() > 0 {
                 let snap = view_state_from_shell(s, now)
@@ -787,10 +772,9 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
         // and shown, and the texture of one put away is let go.
         if shelf_look_turn(mut s, mut sh) { w.invalidate() }
         if find_unsaved(mut s) {
-            if save_settings(s, settings, initial) { initial = prefs_json(s) }
-            else { s.say("Couldn’t save this search.", .Warn, "", .Nothing, 6000); w.invalidate() }
+            flush_settings(mut cfg_store, mut s, mut w, "Couldn’t save this search.")
         }
-        if !closing && s.dir.loaded && !s.covered() && !s.draft.busy && !s.draft.saving && !s.draft.sending {
+        if !closing && s.dir.loaded && !s.covered() && !s.draft.busy_any() {
             if launch_link {
                 launch_link = false
                 compose_link(mut s, l.mailto)
@@ -870,7 +854,7 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
                     let _ = system_capture_frame(mut s, now)
                     let _ = place_keep(mut s, now, true, writing, in_body)
                 }
-                let _ = save_settings(s, settings, initial)
+                let _ = save_settings(mut cfg_store, s)
                 tx.close()
                 provider.NativeMail.cancel_all()
                 return 0
@@ -894,8 +878,7 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
         // so the band's room for them follows. The choice is kept as soon as it is taken.
         if text_size_turn(mut s, mut w, mut sh) {
             if std.os.macos() { s.controls_end = text_size_controls_end(sh.ui_scale()) }
-            if save_settings(s, settings, initial) { initial = prefs_json(s) }
-            else { s.say("Couldn’t save text size.", .Warn, "", .Nothing, 6000); w.invalidate() }
+            flush_settings(mut cfg_store, mut s, mut w, "Couldn’t save text size.")
         }
         prepare(mut s, mut w, mut sh)
         if std.os.macos() {
@@ -921,8 +904,14 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
         if !closing && contact_panel(mut s, ntx) { w.invalidate(); continue }
         let wait: u64 = if animating { 8 } else if closing { 50 } else { tone_wait(s, 200) }
         let n = {
-            let into = std.buf.slice_mut<ui.HostEvent>(mut ev, 0, 64)
+            let into = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0, 64)
             crypt_poll_live(live_box, wait, mut into, wall_ms(), mut s, mut w, mut sh)
+        }
+        if w.quit {
+            cfg_store = .Locked
+            tx.close()
+            provider.NativeMail.cancel_all()
+            return 1
         }
         if n > 0 { s.clock.now_ms = wall_ms() }
         for i in 0..n {
@@ -934,9 +923,9 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
                 let id: u64 = if e.a > 0 { e.a.to_u64() } else { 0 }
                 if !std.os.macos() || closing || !mbar_allows(s, id) { continue }
                 let key = mbar_key(id, e.t_ns)
-                if key.kind != ui.EV_KEY {
+                if key.kind != ui.engine.EV_KEY {
                     s.returning = Returning {}
-                    if mbar_act(mut s, id) is .Some(act) { ui.slab.dispatch(mut w, mut s, act) }
+                    if mbar_act(mut s, id) is .Some(act) { ui.dispatch(mut w, mut s, act) }
                     continue
                 }
                 e = key
@@ -969,7 +958,7 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
                 if native_files(mut s, 3) { w.invalidate() }
                 continue
             }
-            if std.os.macos() && (e.kind == MENU_EVENT || (e.kind == ui.EV_HOTKEY && e.a == MENU_COMPOSE.to_i32())) {
+            if std.os.macos() && (e.kind == MENU_EVENT || (e.kind == ui.engine.EV_HOTKEY && e.a == MENU_COMPOSE.to_i32())) {
                 if !closing && s.beacon.menu.presented && s.prefs.menu_bar {
                     sh.set_visible(true)
                     if e.kind == MENU_EVENT { status_pick(mut s, e.a, e.b) }
@@ -982,6 +971,13 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
                 // A pressed banner brings the window forward for its conversation.
                 if beacon_wake(mut s) { sh.set_visible(true) }
                 w.invalidate()
+                continue
+            }
+            if trail_act(e) is .Some(act) {
+                if !closing {
+                    s.returning = Returning {}
+                    ui.dispatch(mut w, mut s, act)
+                }
                 continue
             }
             let polish_ev = system_event(mut s, e)
@@ -997,12 +993,12 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
                 w.invalidate()
                 continue
             }
-            if e.kind == ui.EV_KEY && e.mods == 1 && e.a == 118 &&
+            if e.kind == ui.engine.EV_KEY && e.mods == 1 && e.a == 118 &&
                 s.draft.open && s.focus == fid_body() && !s.palette.open && !s.prefs_open && native_files(mut s, 5) {
                 w.invalidate()
                 continue
             }
-            if !l.service && !s.setup.open && s.signature.address == "" && e.kind == ui.EV_KEY && e.mods == 1 && e.a == 111 {
+            if !l.service && !s.setup.open && s.signature.address == "" && e.kind == ui.engine.EV_KEY && e.mods == 1 && e.a == 111 {
                 if p.import_path.len() == 0 { p.import_path = panel_path(0, "") }
                 continue
             }
@@ -1015,7 +1011,7 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
                     writing = s.draft.open && !s.draft.sending
                     in_body = s.in_body
                     if s.draft.open && !s.draft.sending {
-                        ui.slab.dispatch(mut w, mut s, Act.DraftClose)
+                        ui.dispatch(mut w, mut s, Act.DraftClose)
                     }
                     s.automatic = false
                     closing = true

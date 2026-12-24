@@ -889,6 +889,11 @@ priv fn org_ru_refile(mut db: sqlite.Db, row: org_RuRun, filed: str, was: str, b
 /// a reminder by ending the snooze (already ended is fine), a filing by `org_ru_refile`.
 /// False when a mail op cannot be taken back: the caller then leaves the whole row as it
 /// was. Fails as ending a snooze does, which the caller takes the same way.
+priv fn org_ru_snooze_away(mut db: sqlite.Db, account: str, thread: str) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    has_row(mut db, "SELECT 1 FROM org_snoozes WHERE account = ?1 AND thread = ?2 AND state = 'away'",
+        [.Text(account.clone()), .Text(thread.clone())])?
+}
+
 priv fn org_ru_unrow(mut db: sqlite.Db, row: org_RuRun, now_ms: u64) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     let ops: Vec<org_RuOp> = org_ru_ops_parse(row.ops)?
     let i: u64 = ops.len()
@@ -899,7 +904,9 @@ priv fn org_ru_unrow(mut db: sqlite.Db, row: org_RuRun, now_ms: u64) -> bool nee
                 if !org_undo_op(mut db, op, now_ms)? { return false }
             },
             .Snooze => {
-                let _ = org_snooze_end(mut db, row.account, row.thread, now_ms)?
+                if !org_snooze_end(mut db, row.account, row.thread, now_ms)? && org_ru_snooze_away(mut db, row.account, row.thread)? {
+                    return false
+                }
             },
             .Filing { filed, was, basis } => org_ru_refile(mut db, row, filed, was, basis)?,
         }

@@ -103,7 +103,7 @@ fn lav_about(s: Shell) -> LavBanner {
 
 /// Draws the banner when the menu has something to say over its rows, ending in a hairline.
 /// Returns the row slots taken (`0` when absent, never more than `room - 1` when `room > 1`).
-fn lav_banner(s: Shell, k: Look, room: u64, mut v: ui.slab.View<Act>) -> u64 {
+fn lav_banner(s: Shell, k: Look, room: u64, mut v: ui.View<Act>) -> u64 {
     let b = lav_about(s)
     if b.quote.len() == 0 && b.head.len() == 0 && b.note.len() == 0 { return 0 }
     let room_w = om_room(s)
@@ -118,10 +118,10 @@ fn lav_banner(s: Shell, k: Look, room: u64, mut v: ui.slab.View<Act>) -> u64 {
             quote_h = lav_quote_h(q_lines)
             tall = std.num.max<f32>(PALETTE_ROW_H, quote_h + OM_NOTE_LH + 2.0 * OM_ABOUT_PAD)
         }
-        let box = v.col("about", .Fill, .Fixed(tall), 0.0)
-        v.pad(insets(ROW_INSET + PAL_WORDS_X, (tall - quote_h - OM_NOTE_LH) / 2.0, ROW_INSET + 12.0, 0.0))
+        let box = v.open_col("about", ui.Box { w: .Fill, h: .Fixed(tall), gap: 0.0 })
+        paper.v_pad(mut v, insets(ROW_INSET + PAL_WORDS_X, (tall - quote_h - OM_NOTE_LH) / 2.0, ROW_INSET + 12.0, 0.0))
         v.describe(0, "${b.note}. ${b.quote}")
-        let words = v.col("words", .Fill, .Fill, 0.0)
+        let words = v.open_col("words", ui.Box { w: .Fill, h: .Fill, gap: 0.0 })
         v.decorative()
         // Who is quoted stands first, as a message's sender stands over its words: a short
         // window then cuts the sentence's last lines, never its citation, and a sentence
@@ -145,17 +145,17 @@ fn lav_banner(s: Shell, k: Look, room: u64, mut v: ui.slab.View<Act>) -> u64 {
         tall = std.num.max<f32>(PALETTE_ROW_H, head_h + note_h + 2.0 * OM_ABOUT_PAD)
     }
     let said = if b.head.len() > 0 { lat_banner_said(b.head, b.tail, b.note) } else { b.note.clone() }
-    let box = v.col("about", .Fill, .Fixed(tall), 0.0)
-    v.pad(insets(ROW_INSET + PAL_WORDS_X, (tall - head_h - note_h) / 2.0, ROW_INSET + 12.0, 0.0))
+    let box = v.open_col("about", ui.Box { w: .Fill, h: .Fixed(tall), gap: 0.0 })
+    paper.v_pad(mut v, insets(ROW_INSET + PAL_WORDS_X, (tall - head_h - note_h) / 2.0, ROW_INSET + 12.0, 0.0))
     v.describe(0, said)
-    let words = v.col("words", .Fill, .Fill, 0.0)
+    let words = v.open_col("words", ui.Box { w: .Fill, h: .Fill, gap: 0.0 })
     v.decorative()
     if b.head.len() > 0 {
         let head_w = om_wide(b.head, PT_CONTROL)
         let whole = head_w <= room_w
-        let wide: ui.slab.Len = if whole { .Hug } else { .Fill }
+        let wide: ui.Sizing = if whole { .Hug } else { .Fill }
         let tail = if whole { om_part(b.tail, PT_CONTROL, room_w - head_w - 10.0) } else { "" }
-        let first = v.aligned("first", .Fill, .Hug, 10.0, .Baseline)
+        let first = v.open_row("first", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Baseline })
         line(mut v, "head", b.head, wide, LH_ROW, font(PT_CONTROL, ui.FACE_MEDIUM), k.text)
         if tail.len() > 0 { line(mut v, "tail", tail, .Fill, LH_ROW, font(PT_CONTROL, ui.FACE_REGULAR), k.faint) }
         v.end(move first)
@@ -217,15 +217,15 @@ fn lav_cols(room_w: f32, source: bool) -> LavCols {
 }
 
 /// Plain small trailing date/when column (never keycaps), clipped via `line` if wider than `max_w`.
-fn lav_when(mut v: ui.slab.View<Act>, text: str, max_w: f32, k: Look) {
+fn lav_when(mut v: ui.View<Act>, text: str, max_w: f32, k: Look) {
     if text.len() == 0 || max_w <= 0.0 { return }
     let cut = om_wide(text, PT_META) * 1.15 > max_w
-    let wide: ui.slab.Len = if cut { .Fixed(max_w) } else { .Hug }
+    let wide: ui.Sizing = if cut { .Fixed(max_w) } else { .Hug }
     line(mut v, "when", text, wide, OM_NOTE_LH, font_end(PT_META, ui.FACE_REGULAR), k.faint)
 }
 
 /// Draws one row of the Ask or Brief sheet.
-fn lav_row(s: Shell, k: Look, item: PaletteItem, row_ix: u64, under: bool, mut v: ui.slab.View<Act>) {
+fn lav_row(s: Shell, k: Look, item: PaletteItem, row_ix: u64, under: bool, mut v: ui.View<Act>) {
     let kind = lav_row_kind(item)
     let said = match kind {
         .Source { index } => lat_source_said(index, item)
@@ -235,13 +235,13 @@ fn lav_row(s: Shell, k: Look, item: PaletteItem, row_ix: u64, under: bool, mut v
     let f = font(PT_CONTROL, ui.FACE_REGULAR)
     let tone = if under { k.text } else { k.muted }
     let room_w = om_room(s)
-    let cell = v.col_ix(row_ix, .Fill, .Fixed(PALETTE_ROW_H), 0.0)
-    let box = v.stack("row", .Fill, .Fill)
+    let cell = v.open_col_ix(row_ix, ui.Box { w: .Fill, h: .Fixed(PALETTE_ROW_H), gap: 0.0 })
+    let box = v.open_stack("row", ui.Box { w: .Fill, h: .Fill })
     let _ = hit(mut v, "pick", said, if under { k.sheet_lift } else { ui.Color.clear() }, k.sheet_lift, s.hover,
         R_SHEET_ROW, Act.PalettePick { index: row_ix })
-    let words = v.aligned("words", .Fill, .Fill, 10.0, .Baseline)
+    let words = v.open_row("words", ui.Box { w: .Fill, h: .Fill, gap: 10.0, align: .Baseline })
     v.decorative()
-    v.pad(insets(PAL_WORDS_X, 13.5, 12.0, 0.0))
+    paper.v_pad(mut v, insets(PAL_WORDS_X, 13.5, 12.0, 0.0))
     match kind {
         .Source { index: src_ix } => {
             let cols = lav_cols(room_w, true)
@@ -292,15 +292,15 @@ fn lav_row(s: Shell, k: Look, item: PaletteItem, row_ix: u64, under: bool, mut v
 }
 
 /// The rows' block of the command-menu sheet for `PaletteMode.Ask` and `PaletteMode.Brief` (`pal_rows`).
-pub fn la_rows(s: Shell, k: Look, room: u64, mut v: ui.slab.View<Act>) {
+pub fn la_rows(s: Shell, k: Look, room: u64, mut v: ui.View<Act>) {
     let taken = lav_banner(s, k, room, mut v)
     let fit: u64 = if room > taken { room - taken } else { 1 }
     let n = s.palette.items.len()
-    let list = v.col("rows", .Fill, .Hug, 0.0)
-    v.pad(insets(ROW_INSET, ROW_INSET, ROW_INSET, 6.0))
+    let list = v.open_col("rows", ui.Box { w: .Fill, h: .Hug, gap: 0.0 })
+    paper.v_pad(mut v, insets(ROW_INSET, ROW_INSET, ROW_INSET, 6.0))
     if n == 0 {
-        let cell = v.col("none", .Fill, .Fixed(PALETTE_ROW_H), 0.0)
-        v.pad(insets(PAL_WORDS_X, 13.5, PAL_WORDS_X, 0.0))
+        let cell = v.open_col("none", ui.Box { w: .Fill, h: .Fixed(PALETTE_ROW_H), gap: 0.0 })
+        paper.v_pad(mut v, insets(PAL_WORDS_X, 13.5, PAL_WORDS_X, 0.0))
         line(mut v, "why", la_quiet(s), .Fill, LH_CONTROL, font(PT_CONTROL, ui.FACE_REGULAR), k.muted)
         v.end(move cell)
     } else {

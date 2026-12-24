@@ -21,7 +21,6 @@ const JUMP_RETURN: str = "Return to your mail to open this link."
 const JUMP_UNAVAILABLE: str = "This mail isn’t available in this profile."
 
 /// What the person does with a Crypt link (`Act.Jump`).
-@derive(Clone)
 pub enum JumpStep {
     /// "Copy conversation link", "Copy message link": the citation for conversation `key`, or
     /// for its message `message` ("" for the conversation alone), to the pasteboard.
@@ -32,7 +31,6 @@ pub enum JumpStep {
 }
 
 /// What a link asks of the service (`ReqKind.Jump`).
-@derive(Clone)
 pub enum JumpAsk {
     /// LocateMail: the conversation's own row wherever it is filed, answered only when
     /// `message` ("" for none) is in exactly it. `list` and `reader` are `MailList.epoch` and

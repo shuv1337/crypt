@@ -1,0 +1,45 @@
+namespace post
+
+test "migrate_prefs emits a warning instead of silently dropping errors on a corrupt dst_db" {
+    provide { std.sys.Host, sqlite.SqliteSys } {
+        let base = std.sys.Env.var("TMPDIR") ?? (std.sys.Env.var("TEMP") ?? "/tmp")
+        let clean = if base.ends_with("/") && base.len() > 1 { base[0..base.len() - 1].clone() } else { base }
+        let (pid, seed) = std.sys.Fs.temp_seed("crypt-migp")
+        let dir = "${clean}/crypt-migp-${pid}-${seed}"
+        let _ = try std.sys.Fs.create_dir_mode(dir, 448u32)
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        let dst_db = "${dir}/corrupt.sqlite3"
+        std.sys.Fs.write_atomic(dst_db, "not a sqlite database")?
+        let warnings = migrate_prefs(dir, dst_db)
+        let saw_warn = false
+        for w in warnings {
+            if w.contains("migrated_mailbox_map") { saw_warn = true }
+        }
+        assert saw_warn
+    }
+}
+
+test "mig_snapshot_source captures a consistent WAL database via vacuum_into" {
+    provide { std.sys.Host, sqlite.SqliteSys } {
+        let base = std.sys.Env.var("TMPDIR") ?? (std.sys.Env.var("TEMP") ?? "/tmp")
+        let clean = if base.ends_with("/") && base.len() > 1 { base[0..base.len() - 1].clone() } else { base }
+        let (pid, seed) = std.sys.Fs.temp_seed("crypt-migs")
+        let dir = "${clean}/crypt-migs-${pid}-${seed}"
+        let _ = try std.sys.Fs.create_dir_mode(dir, 448u32)
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        let src_path = "${dir}/src.sqlite3"
+        let snap_path = "${dir}/snap.sqlite3"
+        let src = sqlite.Db.open(src_path, .ReadWrite { create: true })?
+        defer { sqlite.Db.close(move src) ?? () }
+        src.exec("PRAGMA journal_mode = WAL; CREATE TABLE t(k INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'ok')")?
+        assert mig_snapshot_source(src_path, snap_path)
+        assert !(std.sys.Fs.exists("${snap_path}-wal") ?? true)
+        assert !(std.sys.Fs.exists("${snap_path}-shm") ?? true)
+        let snap = sqlite.Db.open_readonly(snap_path)?
+        defer { sqlite.Db.close(move snap) ?? () }
+        assert (find_text(mut snap, "PRAGMA integrity_check", [])? ?? "") == "ok"
+        assert (find_text(mut snap, "SELECT v FROM t WHERE k = 1", [])? ?? "") == "ok"
+    }
+}

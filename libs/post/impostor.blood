@@ -19,7 +19,6 @@ const IMP_KNOWN_MAX: u64 = 20000
 const IMP_NAMESAKES: u64 = 8
 
 /// Why a message looks like someone it isn't: the wire's `Impostor`.
-@derive(Clone)
 pub enum imp_Sign {
     /// The sender's name is someone the person writes to; `usual` is the address they last
     /// wrote to them at.

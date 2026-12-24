@@ -166,18 +166,18 @@ priv fn PrtList.picture(mut o: PrtList, k: Mark, r: Rect, q: Radii, t: Tile, num
 }
 
 /// The room of picture `i`, which is not here, with as much of what its sender says it shows as goes on one line.
-priv fn PrtList.missing<M: Measure>(mut o: PrtList, p: Page, faces: Faces, m: M, i: u64) {
+priv fn PrtList.missing(mut o: PrtList, p: Page, faces: Faces, i: u64) needs { Measure } {
     let k = p.marks[i]
     o.picture(k, k.at, k.radii, Tile { at: k.at, repeat: .None }, NONE)
     let alt = p.images[k.of.to_u64()].alt
     let size: f32 = 11.0
     let air: f32 = 4.0
-    let font = Measure.metrics(m, 0, size)
+    let font = Measure.metrics(0, size)
     let tall = font.ascent + font.descent
     if alt == "" || k.at.h < tall || k.at.w < 8.0 * size { return }
     let at: u64 = 0
     let line = alt.clone()
-    while Measure.width(m, line, 0, size) > k.at.w - 2.0 * air {
+    while Measure.width(line, 0, size) > k.at.w - 2.0 * air {
         // From more letters than ever go on such a line, one by one.
         at = std.text.floor_char_boundary(alt, if at == 0 { std.num.min<u64>(alt.len() - 1, (k.at.w / size * 4.0).to_u64()) } else { at - 1 })
         if at == 0 { return }
@@ -198,7 +198,7 @@ priv fn PrtList.missing<M: Measure>(mut o: PrtList, p: Page, faces: Faces, m: M,
 }
 
 /// The marker of a list item, as paint.blood sets it: a number ends where the item's text starts.
-priv fn PrtList.bullet<M: Measure>(mut o: PrtList, p: Page, faces: Faces, m: M, k: Mark) {
+priv fn PrtList.bullet(mut o: PrtList, p: Page, faces: Faces, k: Mark) needs { Measure } {
     let s = p.looks[k.look.to_u64()]
     let ink = prt_ink(s.ink, k.alpha)
     let turn = k.at.w / 2.0
@@ -212,8 +212,8 @@ priv fn PrtList.bullet<M: Measure>(mut o: PrtList, p: Page, faces: Faces, m: M, 
         .None => ()
         _ => {
             let text = marker_text(k.bullet, k.of)
-            let x = if k.fit is .None { k.at.x } else { k.at.x + k.at.w - Measure.width(m, text, s.slot, s.size) }
-            let base = k.at.y + Measure.metrics(m, s.slot, s.size).ascent
+            let x = if k.fit is .None { k.at.x } else { k.at.x + k.at.w - Measure.width(text, s.slot, s.size) }
+            let base = k.at.y + Measure.metrics(s.slot, s.size).ascent
             o.text(faces, text, Rect { x, ..k.at }, base, PrtType { slot: s.slot, ink, size: s.size })
         }
     }
@@ -250,7 +250,7 @@ priv fn prt_seen(text: str) -> bool {
 /// Everything `p` paints, and how many of its pictures are missing from it. `here` says for each of `Page.images`
 /// which of the host's pictures it is, counted from 1, 0 for one it does not have: its room is then left with what its
 /// sender says it shows.
-pub fn Page.print<M: Measure>(p: Page, faces: Faces, m: M, here: Vec<u32>) -> (std.bytes.Bytes, u64) {
+pub fn Page.print(p: Page, faces: Faces, here: Vec<u32>) -> (std.bytes.Bytes, u64) needs { Measure } {
     let o = PrtList { bytes: std.bytes.Bytes.new() }
     let gone = std.Vec.filled<bool>(p.images.len(), false)
     let left: u64 = 0
@@ -269,10 +269,10 @@ pub fn Page.print<M: Measure>(p: Page, faces: Faces, m: M, here: Vec<u32>) -> (s
                 else if lesser(k.at.w, k.at.h) >= PRT_SEEN {
                     if !gone[k.of.to_u64()] { left += 1 }
                     gone[k.of.to_u64()] = true
-                    if k.kind is .Picture { o.missing(p, faces, m, i) }
+                    if k.kind is .Picture { o.missing(p, faces, i) }
                 }
             }
-            .Bullet => o.bullet(p, faces, m, k)
+            .Bullet => o.bullet(p, faces, k)
         }
     }
     for i in 0..p.frags.len() {

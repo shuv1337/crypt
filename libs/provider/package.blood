@@ -1,5 +1,7 @@
 Package {
     name: "provider"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio]
     ffi: .Some { value: Ffi {
         symbols: ["blood_crypt_mail_*"]
         windows: Link {
@@ -18,8 +20,8 @@ Package {
     } }
     deps: [
         Dep { name: "letter" }
-        Dep { name: "http", allow_ffi: true }
-        Dep { name: "tls", allow_ffi: true }
-        Dep { name: "tlsio", allow_ffi: true }
+        Dep { name: "http", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", allow_ffi: true, caps: [.Fs] }
+        Dep { name: "tls.io", allow_ffi: true, caps: [.Fs, .Net] }
     ]
 }

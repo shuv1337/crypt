@@ -223,18 +223,8 @@ pub fn init_draft_remote(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { s
 /// again unasked). Answers how many.
 pub fn draft_jobs_recover(mut db: sqlite.Db, now_ms: u64) -> u64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     tr_begin(mut db, true)?
-    let found: u64 = try {
-        dj_recover(mut db, now_ms)?
-    } catch {
-        Fault { kind, provider, reason, seconds } => {
-            rollback_quiet(mut db)
-            fail Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }
-        },
-        err => {
-            rollback_quiet(mut db)
-            fail err
-        },
-    }
+    errdefer rollback_quiet(mut db)
+    let found: u64 = dj_recover(mut db, now_ms)?
     tr_commit(mut db)?
     found
 }
@@ -253,18 +243,8 @@ pub enum DraftScope {
 /// A refused account's waiting work is withdrawn before the refusal (`draft_jobs_withdraw`).
 pub fn draft_jobs_claim(mut db: sqlite.Db, account: str, now_ms: u64, scope: DraftScope) -> Option<DraftJob> needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     tr_begin(mut db, true)?
-    let taken: dj_Taken = try {
-        dj_take(mut db, account, now_ms, scope)?
-    } catch {
-        Fault { kind, provider, reason, seconds } => {
-            rollback_quiet(mut db)
-            fail Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }
-        },
-        err => {
-            rollback_quiet(mut db)
-            fail err
-        },
-    }
+    errdefer rollback_quiet(mut db)
+    let taken: dj_Taken = dj_take(mut db, account, now_ms, scope)?
     tr_commit(mut db)?
     let dj_Taken { job, barred } = move taken
     if barred is .Some(kind) { fail Fault { kind } }
@@ -278,18 +258,8 @@ pub fn draft_jobs_claim(mut db: sqlite.Db, account: str, now_ms: u64, scope: Dra
 /// claim takes it back). False: write nothing and finish the try `NotSent`. Reads only.
 pub fn draft_job_stands(mut db: sqlite.Db, id: i64, attempt: i64, now_ms: u64) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     tr_begin(mut db, false)?
-    let stands: bool = try {
-        dj_stands(mut db, id, attempt, now_ms)?
-    } catch {
-        Fault { kind, provider, reason, seconds } => {
-            rollback_quiet(mut db)
-            fail Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }
-        },
-        err => {
-            rollback_quiet(mut db)
-            fail err
-        },
-    }
+    errdefer rollback_quiet(mut db)
+    let stands: bool = dj_stands(mut db, id, attempt, now_ms)?
     tr_commit(mut db)?
     stands
 }
@@ -301,18 +271,8 @@ pub fn draft_job_stands(mut db: sqlite.Db, id: i64, attempt: i64, now_ms: u64) -
 /// worker that has since learned what happened.
 pub fn draft_jobs_finish(mut db: sqlite.Db, id: i64, attempt: i64, outcome: DraftOutcome, now_ms: u64) -> DraftJobState needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     tr_begin(mut db, true)?
-    let state: DraftJobState = try {
-        dj_finish(mut db, id, attempt, outcome, now_ms)?
-    } catch {
-        Fault { kind, provider, reason, seconds } => {
-            rollback_quiet(mut db)
-            fail Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }
-        },
-        err => {
-            rollback_quiet(mut db)
-            fail err
-        },
-    }
+    errdefer rollback_quiet(mut db)
+    let state: DraftJobState = dj_finish(mut db, id, attempt, outcome, now_ms)?
     tr_commit(mut db)?
     state
 }
@@ -323,18 +283,8 @@ pub fn draft_jobs_finish(mut db: sqlite.Db, id: i64, attempt: i64, outcome: Draf
 /// is read.
 pub fn draft_jobs_pending(mut db: sqlite.Db, account: str, limit: u64) -> Vec<DraftJob> needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     tr_begin(mut db, false)?
-    let rows: Vec<DraftJob> = try {
-        dj_pending(mut db, account, limit)?
-    } catch {
-        Fault { kind, provider, reason, seconds } => {
-            rollback_quiet(mut db)
-            fail Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }
-        },
-        err => {
-            rollback_quiet(mut db)
-            fail err
-        },
-    }
+    errdefer rollback_quiet(mut db)
+    let rows: Vec<DraftJob> = dj_pending(mut db, account, limit)?
     tr_commit(mut db)?
     rows
 }
@@ -346,18 +296,8 @@ pub fn draft_jobs_pending(mut db: sqlite.Db, account: str, limit: u64) -> Vec<Dr
 /// provider is never turned into a new one. Answers how many drafts it changed.
 pub fn draft_jobs_withdraw(mut db: sqlite.Db, account: str, now_ms: u64) -> u64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     tr_begin(mut db, true)?
-    let changed: u64 = try {
-        dj_withdraw(mut db, account, now_ms)?
-    } catch {
-        Fault { kind, provider, reason, seconds } => {
-            rollback_quiet(mut db)
-            fail Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }
-        },
-        err => {
-            rollback_quiet(mut db)
-            fail err
-        },
-    }
+    errdefer rollback_quiet(mut db)
+    let changed: u64 = dj_withdraw(mut db, account, now_ms)?
     tr_commit(mut db)?
     changed
 }

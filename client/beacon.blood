@@ -71,7 +71,6 @@ pub struct BeaconStamp {
 }
 
 /// One arrival of the feed (`Arrival` in docs/api.md): a message that came into an inbox unread.
-@derive(Clone)
 pub struct BeaconArrival {
     seq: i64 = 0
     key: Key = Key {}
@@ -109,7 +108,6 @@ pub struct BeaconHaul {
 }
 
 /// A conversation as a look's check answered it (`Summaries` over "@live").
-@derive(Clone)
 pub struct BeaconStanding {
     key: Key = Key {}
     unread: bool = false
@@ -119,7 +117,6 @@ pub struct BeaconStanding {
 }
 
 /// A banner posted and still up, newest last.
-@derive(Clone)
 pub struct BeaconPosted {
     key: Key = Key {}
     id: str = ""
@@ -127,7 +124,6 @@ pub struct BeaconPosted {
 }
 
 /// A banner one look posts. The summary's `key` is none and its `id` is `BEACON_SUMMARY`.
-@derive(Clone)
 pub struct BeaconBanner {
     key: Key = Key {}
     id: str = ""
@@ -137,14 +133,12 @@ pub struct BeaconBanner {
 }
 
 /// What the host hands the system, oldest first (`beacon_pop`).
-@derive(Clone)
 pub enum BeaconOp {
     Post { id: str, title: str, body: str }
     Retire { id: str }
 }
 
 /// What the beacon asks of the service. Readings only: nothing here changes mail.
-@derive(Clone)
 pub enum BeaconAsk {
     /// Important’s unread, plus its first page when the menu bar needs titles.
     Count { menu: bool }
@@ -155,7 +149,6 @@ pub enum BeaconAsk {
 }
 
 /// The person's own choices (Settings › Notifications, the command menu).
-@derive(Clone)
 pub enum BeaconAct {
     Alerts { on: bool }
     For { which: BeaconFor }
@@ -587,8 +580,7 @@ pub fn beacon_action(mut s: Shell, action: str, id: str) {
             red_patch(mut s, key, verb)
         }
     }
-    if s.undo.len() >= 50 { let _ = s.undo.remove(0) ?? UndoItem {} }
-    s.undo.push(UndoItem { ticket, key: key.clone(), verb, removed, epoch: s.list.epoch })
+    push_undo(mut s, UndoItem { ticket, key: key.clone(), verb, removed, epoch: s.list.epoch })
     request(mut s, .Mail { key, verb, ticket })
 }
 

@@ -19,8 +19,8 @@ pub fn image_arrivals(mut db: sqlite.Db, after: i64, upto: i64, now_ms: u64) -> 
     needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
     let rows: Vec<ImageArrival> = []
     if upto <= after || !detail_setting(mut db, DETAIL_AUTO_IMAGES)? { return rows }
-    let path = path_state(mut db)?
-    if path.path != "Unmetered" && path.path != "Unknown" { return rows }
+    let path = path_state(db)
+    if path.path != .Unmetered && path.path != .Unknown { return rows }
     let st = db.prepare("SELECT m.account, m.id, m.sender, m.address, m.html, m.thread
         FROM arrivals n JOIN messages m ON m.rid = n.rid JOIN accounts a ON a.id = m.account
         WHERE n.seq > ?1 AND n.seq <= ?2 AND n.arrived_ms BETWEEN ?3 - 604800000 AND ?3

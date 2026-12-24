@@ -1,0 +1,99 @@
+/// Mouse Back and Forward: the views Back left, which Forward steps to again.
+///
+/// Back does what Escape does to a view (reduce.blood `red_back`): it leaves the conversation
+/// being read, then the search it was found in, and puts away Files or a message being written.
+/// Unlike Escape it never closes a menu or a sheet, and with no view to leave it does nothing.
+/// The side buttons themselves come from mac/polish.m and win/polish.c.
+namespace crypt
+
+/// The native hooks' event: `HostEvent.a` is the button, as a Mac numbers them.
+pub const MOUSE_NAV_EVENT: u32 = 213
+const MOUSE_BACK: i32 = 3
+const MOUSE_FORWARD: i32 = 4
+
+pub enum TrailStep {
+    Conversation { key: Key, title: str }
+    Search { words: str }
+}
+
+/// What Back left, the last one left at the end. There are never more than two: a
+/// conversation, and the search it was found in. The rest is where Back ended: once the
+/// person has gone anywhere else, `ahead` is no longer ahead.
+pub struct Trail {
+    ahead: Vec<TrailStep> = []
+    /// The reader's epoch: every conversation opened or left has another.
+    reader: u64 = 0
+    /// The list's epoch: every place, tab, search and date gone to has another.
+    list: u64 = 0
+    /// Files' round, and whether search was up: both come and go over the same list.
+    files: u64 = 0
+    search: bool = false
+}
+
+/// Installs the window's side button hook (never called during `--capture`).
+pub fn trail_install(l: Launch, sh: ui.Window) needs { NativeDesktop, ui.WindowHost } {
+    if l.mode is .Window { let _ = NativeDesktop.install_mouse_nav(sh.host_handle()) }
+}
+
+pub fn trail_act(e: ui.engine.HostEvent) -> Option<Act> {
+    if e.kind != MOUSE_NAV_EVENT { return .None }
+    if e.a == MOUSE_BACK { return .Some(Act.TrailBack) }
+    if e.a == MOUSE_FORWARD { return .Some(Act.TrailForward) }
+    .None
+}
+
+fn trail_fresh(s: Shell) -> bool {
+    s.trail.reader == s.reader.epoch && s.trail.list == s.list.epoch && s.trail.files == s.shelf.round
+        && s.trail.search == s.search.open
+}
+
+fn trail_mark(mut s: Shell) {
+    s.trail.reader = s.reader.epoch
+    s.trail.list = s.list.epoch
+    s.trail.files = s.shelf.round
+    s.trail.search = s.search.open
+}
+
+pub fn trail_back(mut s: Shell) {
+    if pane_sheet_up(s) { return }
+    // The menus a message being written has of its own: people, and snippets.
+    if s.draft.open && (people_visible(s) || snippets_showing(s)) { return }
+    // What stands over a view is put away, or picked conversations let go, and nothing is left.
+    if s.draft.open || reader_preview_up(s) || shelf_showing(s) || s.picking() {
+        red_back(mut s)
+        return
+    }
+    if !trail_fresh(s) { s.trail.ahead.clear() }
+    if s.reader.open {
+        let step = TrailStep.Conversation { key: s.reader.key.clone(), title: s.reader.title.clone() }
+        red_back(mut s)
+        // The place taken for a found message is about to be given back: it can't be stepped into.
+        if s.find.giving { s.trail.ahead.clear() } else { s.trail.ahead.push(move step) }
+    } else if s.search.open {
+        let words = s.search.asked.clone()
+        // One person's mail and the place taken for a found message are not a search to ask again.
+        let again = !s.search.lens.on && !s.find.took && !s.find.giving
+        red_back(mut s)
+        if !again { s.trail.ahead.clear() }
+        else if words != "" { s.trail.ahead.push(TrailStep.Search { words: move words }) }
+    } else { return }
+    trail_mark(mut s)
+}
+
+pub fn trail_forward(mut s: Shell) {
+    if pane_sheet_up(s) || s.draft.open || shelf_look_up(s) || s.picking() || !trail_fresh(s) { return }
+    let step = try { s.trail.ahead.pop()? } catch { std.NotFound {} => return }
+    match move step {
+        .Conversation { key, title } => {
+            if s.row_of(key) is .Some(i) { let _ = feed_goto(mut s, i) }
+            red_read(mut s, key, title)
+            // The keys may have been in search's field, which stays on screen.
+            red_blur(mut s)
+        }
+        .Search { words } => {
+            s.search.query.set(words)
+            red_search(mut s)
+        }
+    }
+    trail_mark(mut s)
+}

@@ -4,7 +4,6 @@
 namespace crypt
 
 /// Confirmation shown by `PaletteMode.ExtraConfirm` (always cancel-first: row 0 is Cancel).
-@derive(Clone)
 pub enum ExtraConfirm {
     None
     MarkAll { scope: str, tab: str, place: str, unread: u64 }
@@ -31,7 +30,6 @@ pub struct ExtraState {
 }
 
 /// Actions dispatched through `Act.Extra`.
-@derive(Clone)
 pub enum ExtraAct {
     Spam
     Unarchive
@@ -54,7 +52,6 @@ pub enum ExtraAct {
 }
 
 /// Wire requests dispatched through `ReqKind.Extra`.
-@derive(Clone)
 pub enum ExtraAsk {
     MarkAllRead { scope: str, tab: str, ticket: u64 }
     RemoveAccount { account: str, label: str }
@@ -312,8 +309,7 @@ fn te_mark_all_answer(mut s: Shell, scope: str, tab: str, ticket: u64, tag: str,
         }
     }
     let batch = Batch { deed: .Read { on: true }, flipped, epoch: s.list.epoch }
-    if s.undo.len() >= 50 { let _ = s.undo.remove(0) ?? UndoItem {} }
-    s.undo.push(UndoItem { ticket, op, batch: .Some(move batch) })
+    push_undo(mut s, UndoItem { ticket, op, batch: .Some(move batch) })
     s.extra.mark_all_op = op
     request(mut s, .Directory)
     list_refresh(mut s)
@@ -374,7 +370,7 @@ fn te_filter_toggle(mut s: Shell, token: str) {
 
 // 3. Remove account UI (cancel-first confirmation; never touches provider servers).
 
-pub fn extra_prefs_account(s: Shell, k: Look, a: Account, mut v: ui.slab.View<Act>) {
+pub fn extra_prefs_account(s: Shell, k: Look, a: Account, mut v: ui.View<Act>) {
     let label = if a.name != "" { a.name.clone() } else if a.address != "" { a.address.clone() } else { a.id.clone() }
     setup_link(s, k, "remove", "Remove…", "Remove ${label}",
         Act.Extra { act: .RemoveAsk { account: a.id.clone() } }, mut v)
@@ -505,8 +501,7 @@ pub fn extra_undo_cleanup_unsub(mut s: Shell) {
     s.extra.unsub_leaving_op = 0
     if s.net.held_send == op && s.net.leaving == op {
         request(mut s, .CancelLeave { op })
-        s.net.held_send = 0
-        s.net.leaving = 0
+        clear_held_send(mut s, op, false)
     }
 }
 
@@ -560,7 +555,7 @@ pub fn te_hold_tick(mut s: Shell) -> bool {
 
 // 7. Missing Go chords (G O, G H, G C, G F, G ;, G L) + mailbox keys + shortcut guide.
 
-pub fn extra_keys(s: Shell, mut b: KeyBinder, mut v: ui.slab.View<Act>) {
+pub fn extra_keys(s: Shell, mut b: KeyBinder, mut v: ui.View<Act>) {
     let _ = s
     // ! (and Shift-1 on hosts reporting the unshifted digit with Shift) -> Spam / Not spam.
     let _ = keymap_put(mut b, mut v, .Char { ch: '!' }, bare(), Act.Extra { act: .Spam })
@@ -572,12 +567,12 @@ pub fn extra_keys(s: Shell, mut b: KeyBinder, mut v: ui.slab.View<Act>) {
     let _ = keymap_put(mut b, mut v, .Char { ch: 'e' }, shifted(), Act.Extra { act: .Unarchive })
 }
 
-pub fn extra_guide_mail(mut v: ui.slab.View<Act>, k: Look) {
+pub fn extra_guide_mail(mut v: ui.View<Act>, k: Look) {
     guide_line(mut v, k, "Move to inbox", "⇧ E")
     guide_line(mut v, k, "Mark as spam", "!")
 }
 
-pub fn extra_go_shortcuts(s: Shell, mut v: ui.slab.View<Act>, k: Look, show: bool) {
+pub fn extra_go_shortcuts(s: Shell, mut v: ui.View<Act>, k: Look, show: bool) {
     let _ = s
     if show {
         guide_line(mut v, k, "Other", "G O")
@@ -723,7 +718,7 @@ pub fn extra_confirm_title(s: Shell) -> str {
     extra_confirm_hint(s)
 }
 
-pub fn extra_confirm_draw(s: Shell, k: Look, room: u64, mut v: ui.slab.View<Act>) {
+pub fn extra_confirm_draw(s: Shell, k: Look, room: u64, mut v: ui.View<Act>) {
     let head = ""
     let tail = ""
     let note = ""
@@ -753,16 +748,16 @@ pub fn extra_confirm_draw(s: Shell, k: Look, room: u64, mut v: ui.slab.View<Act>
             tall = suggest_banner_h(lines)
         }
         let note_h = lav_note_h(lines)
-        let box = v.col("about", .Fill, .Fixed(tall), 0.0)
-        v.pad(insets(ROW_INSET + PAL_WORDS_X, (tall - LH_ROW - note_h) / 2.0, ROW_INSET + 12.0, 0.0))
+        let box = v.open_col("about", ui.Box { w: .Fill, h: .Fixed(tall), gap: 0.0 })
+        paper.v_pad(mut v, insets(ROW_INSET + PAL_WORDS_X, (tall - LH_ROW - note_h) / 2.0, ROW_INSET + 12.0, 0.0))
         v.describe(0, suggest_about_said(a))
-        let words = v.col("words", .Fill, .Fill, 0.0)
+        let words = v.open_col("words", ui.Box { w: .Fill, h: .Fill, gap: 0.0 })
         v.decorative()
         let head_w = om_wide(a.head, PT_CONTROL)
         let whole = head_w <= wide
-        let head_len: ui.slab.Len = if whole { .Hug } else { .Fill }
+        let head_len: ui.Sizing = if whole { .Hug } else { .Fill }
         let shown_tail = if whole { om_part(a.tail, PT_CONTROL, wide - head_w - 10.0) } else { "" }
-        let first = v.aligned("first", .Fill, .Hug, 10.0, .Baseline)
+        let first = v.open_row("first", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Baseline })
         line(mut v, "head", a.head, head_len, LH_ROW, font(PT_CONTROL, ui.FACE_MEDIUM), k.text)
         if shown_tail.len() > 0 { line(mut v, "tail", shown_tail, .Fill, LH_ROW, font(PT_CONTROL, ui.FACE_REGULAR), k.faint) }
         v.end(move first)
@@ -776,8 +771,8 @@ pub fn extra_confirm_draw(s: Shell, k: Look, room: u64, mut v: ui.slab.View<Act>
     }
     let fit: u64 = if room > taken { room - taken } else { 1 }
     let n = s.palette.items.len()
-    let list = v.col("rows", .Fill, .Hug, 0.0)
-    v.pad(insets(ROW_INSET, ROW_INSET, ROW_INSET, 6.0))
+    let list = v.open_col("rows", ui.Box { w: .Fill, h: .Hug, gap: 0.0 })
+    paper.v_pad(mut v, insets(ROW_INSET, ROW_INSET, ROW_INSET, 6.0))
     if n > 0 {
         let cursor = std.num.min<u64>(s.palette.cursor, n - 1)
         let first = std.num.min<u64>(s.palette.first, cursor)
@@ -857,7 +852,7 @@ pub fn extra_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hit
 
 // Reducer & wire dispatch.
 
-pub fn extra_reduce(mut s: Shell, act: ExtraAct) -> ui.Cmd<Act> {
+pub fn extra_reduce(mut s: Shell, act: ExtraAct) -> Cmd<Act> {
     match act {
         .Spam => te_spam(mut s)
         .Unarchive => te_unarchive(mut s)
@@ -901,7 +896,7 @@ pub fn extra_reduce(mut s: Shell, act: ExtraAct) -> ui.Cmd<Act> {
         .GoOther => te_go_other(mut s)
         .GoLabels => te_go_labels(mut s)
     }
-    ui.Cmd<Act>.None
+    Cmd<Act>.None
 }
 
 pub fn extra_command(s: Shell, ask: ExtraAsk) -> str {

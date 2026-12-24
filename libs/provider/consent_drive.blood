@@ -192,7 +192,7 @@ fn consentd_settle(mut a: ConsentAttempt, move read: Result<ConsentQuery, Consen
     }
     // The lengths are public; the bytes are compared in time that depends on the lengths alone.
     // A state that was overwritten matches nothing.
-    if a.state.len() != CONSENT_SECRET_LEN || !tls.ct_eq(q.state, a.state) {
+    if a.state.len() != CONSENT_SECRET_LEN || !std.crypto.ct_eq(q.state, a.state) {
         q.wipe()
         return .Ignored(ConsentIgnored.WrongState)
     }
@@ -312,11 +312,11 @@ fn consentd_read(conn: u64, mut reader: http.Reader, wire: WireLimits, by: u64) 
             if reader.open_ended() { break }
             fail .Offline
         }
-        if reader.plain.len() + chunk.len() > CONSENTD_REPLY_MAX {
+        if reader.plain_len() + chunk.len() > CONSENTD_REPLY_MAX {
             consent_wipe(mut chunk)
             fail .Limit
         }
-        reader.plain.push_bytes(chunk)
+        reader.push_bytes(chunk)
         consent_wipe(mut chunk)
         try { reader.process()? } catch { err => fail consentd_framing(err) }
         if reader.whole() { break }
@@ -352,11 +352,11 @@ fn consentd_trade(form: [u8], limits: WireLimits) -> ConsentdReply needs { MailW
     consent_wipe(mut out)
     if sent is .Err(f) { fail wire_error(f) }
     let reader: http.Reader = http.Reader.new(CONSENT_ANSWER_MAX, false)
-    reader.plain.reserve(CONSENTD_REPLY_MAX)
-    reader.body.reserve(CONSENT_ANSWER_MAX)
+    reader.reserve_plain(CONSENTD_REPLY_MAX)
+    reader.reserve_body(CONSENT_ANSWER_MAX)
     let read: Result<http.Reply, ProviderError> = try { .Ok(consentd_read(conn, mut reader, wire, by)?) } catch { e => .Err(e) }
-    reader.plain.zeroize()
-    reader.body.zeroize()
+    reader.zeroize_plain()
+    reader.zeroize_body()
     let reply: http.Reply = match move read {
         .Ok(whole) => whole,
         .Err(e) => fail e,

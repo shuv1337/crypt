@@ -21,19 +21,19 @@ pub fn fid_shelf() -> ui.Id { root_id().child("frame").child("band").child("filt
 /// place's name, the filter's well in the tabs' room, then where the cursor is among the
 /// files and the keys that page them. One conversation's files take no filter: the place's
 /// name has the room.
-pub fn shelf_band(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics) {
+pub fn shelf_band(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics) {
     // A look at a file has the tray: the band is the look's own (shelf_look_view.blood).
     if shelf_look_up(s) {
         shelf_look_band(mut v, s, k, m)
         return
     }
-    let band = v.aligned("band", .Fill, .Fixed(BAND), 0.0, .Center)
-    v.pad(insets(m.tray.x + m.band_extra + DOT_X - PANE_KEY / 2.0, 0.0,
+    let band = v.open_row("band", ui.Box { w: .Fill, h: .Fixed(BAND), gap: 0.0, align: .Center })
+    paper.v_pad(mut v, insets(m.tray.x + m.band_extra + DOT_X - PANE_KEY / 2.0, 0.0,
         ui.nonneg_f32(m.width - (m.tray.x + m.tray.w - END_X + 8.0)), 0.0))
     let _ = pane_key(mut v, s, k, "back", "chevron.left", 15.0, "Back", Act.Back)
     v.spacer("lead", .Fixed(TEXT_X - DOT_X - PANE_KEY / 2.0), .Fill)
     if s.shelf.conversation.none() {
-        let name = v.aligned("where", .Hug, .Fixed(PANE_KEY), 0.0, .Center)
+        let name = v.open_row("where", ui.Box { w: .Hug, h: .Fixed(PANE_KEY), gap: 0.0, align: .Center })
         line(mut v, "name", s.shelf.title, .Hug, PANE_TAB_LH, font(PT_TAB, ui.FACE_SEMIBOLD), k.text)
         v.end(move name)
         v.spacer("name_gap", .Fixed(16.0), .Fill)
@@ -47,21 +47,20 @@ pub fn shelf_band(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics) {
 
 /// The filter's field, made as search's is: a well cut into the canvas that is the field
 /// itself, so a press anywhere in it types, with the glass drawn over it.
-fn sv_filter(mut v: ui.slab.View<Act>, s: Shell, k: Look) {
-    let well = v.stack("filter", .Fill, .Fixed(PANE_WELL))
-    v.style(well_style(k, k.well_canvas, R_WELL))
-    v.field_in("q", "Filter by name, sender or subject", .Fill, .Fill, font(PT_CONTROL, ui.FACE_REGULAR), s.shelf.query,
-        on_shelf_edit)
+fn sv_filter(mut v: ui.View<Act>, s: Shell, k: Look) {
+    let well = v.open_stack("filter", ui.Box { w: .Fill, h: .Fixed(PANE_WELL) })
+    paper.v_style(mut v, well_style(k, k.well_canvas, R_WELL))
+    v.text_field("q", "Filter by name, sender or subject", s.shelf.query, ui.FieldSpec { w: .Fill, h: .Fill, font: .Some(font(PT_CONTROL, ui.FACE_REGULAR)) }, on_shelf_edit)
     let fid = v.last_id()
-    v.style(ui.slab.Style {
-        fill_color: .Some(ui.Color.clear())
-        ink_color: .Some(if s.shelf.query.value.len() == 0 { k.faint } else { k.text })
+    paper.v_style(mut v, ui.Style {
+        bg: .Some(ui.Color.clear())
+        color: .Some(if s.shelf.query.value.len() == 0 { k.faint } else { k.text })
         pad: insets(36.0, (PANE_WELL - LH_CONTROL) / 2.0, 12.0, (PANE_WELL - LH_CONTROL) / 2.0)
         radius: R_WELL, focus_for: fid
     })
-    let glass = v.aligned("glass", .Fill, .Fill, 0.0, .Center)
+    let glass = v.open_row("glass", ui.Box { w: .Fill, h: .Fill, gap: 0.0, align: .Center })
     v.decorative()
-    v.pad(insets(12.0, 0.0, 0.0, 0.0))
+    paper.v_pad(mut v, insets(12.0, 0.0, 0.0, 0.0))
     symbol(mut v, "glyph", "magnifyingglass", 16.0, 13.0, k.muted)
     v.end(move glass)
     v.end(move well)
@@ -69,7 +68,7 @@ fn sv_filter(mut v: ui.slab.View<Act>, s: Shell, k: Look) {
 
 /// The band's end: where the cursor is among the files ("3 of 1,204"), then the keys that
 /// move it a page each way, shown only while the files run past one page.
-fn sv_band_end(mut v: ui.slab.View<Act>, s: Shell, k: Look) {
+fn sv_band_end(mut v: ui.View<Act>, s: Shell, k: Look) {
     let n = if shelf_stale(s) { 0 } else { s.shelf.files.len() }
     let said = shelf_count(s.shelf.at, n, s.shelf.total, s.shelf.capped)
     v.spacer("air", .Fixed(12.0), .Fill)
@@ -78,7 +77,7 @@ fn sv_band_end(mut v: ui.slab.View<Act>, s: Shell, k: Look) {
         v.spacer("gap", .Fixed(10.0), .Fill)
     }
     if n > shelf_fit(s.shelf, 0, shelf_view_h(s), shelf_row_h(s)) {
-        let keys = v.aligned("keys", .Hug, .Fill, 2.0, .Center)
+        let keys = v.open_row("keys", ui.Box { w: .Hug, h: .Fill, gap: 2.0, align: .Center })
         let _ = pane_key(mut v, s, k, "up", "chevron.up", 13.0, "Previous page", Act.Shelf { act: ShelfAct.PageUp })
         let _ = pane_key(mut v, s, k, "down", "chevron.down", 13.0, "Next page", Act.Shelf { act: ShelfAct.PageDown })
         v.end(move keys)
@@ -116,7 +115,7 @@ fn sv_cols(m: Metrics) -> SvCols {
 /// tray holds, each a row with its month over it where one starts (and over the first on
 /// screen, so the rows always say when they are from). The rows are a window of the listing
 /// that follows the cursor (shelf.blood `shelf_reveal`); nothing out of sight is declared.
-pub fn draw_shelf(s: Shell, m: Metrics, mut v: ui.slab.View<Act>) {
+pub fn draw_shelf(s: Shell, m: Metrics, mut v: ui.View<Act>) {
     // A look at the cursor's file stands in the rows' place until it is put away.
     if shelf_look_up(s) {
         draw_shelf_look(s, m, mut v)
@@ -124,16 +123,16 @@ pub fn draw_shelf(s: Shell, m: Metrics, mut v: ui.slab.View<Act>) {
     }
     let k = s.look()
     let n = s.shelf.files.len()
-    let pane = v.stack("shelf", .Fill, .Fill)
+    let pane = v.open_stack("shelf", ui.Box { w: .Fill, h: .Fill })
     if n == 0 || shelf_stale(s) {
         sv_state(mut v, s, k, m)
     } else {
         let view = shelf_view_h(s)
         let row = shelf_row_h(s)
         let cols = sv_cols(m)
-        let port = v.col("port", .Fill, .Fill, 0.0)
-        v.pad(insets(0.0, ROW_INSET, 0.0, ROW_INSET))
-        v.clip()
+        let port = v.open_col("port", ui.Box { w: .Fill, h: .Fill, gap: 0.0 })
+        paper.v_pad(mut v, insets(0.0, ROW_INSET, 0.0, ROW_INSET))
+        paper.v_clip(mut v)
         let used: f32 = 0.0
         let i = std.num.min<u64>(s.shelf.first, n - 1)
         let top = i
@@ -142,9 +141,9 @@ pub fn draw_shelf(s: Shell, m: Metrics, mut v: ui.slab.View<Act>) {
         while i < n && used + 4.0 < view {
             let head = i == top || shelf_heads(s.shelf, i)
             let h: f32 = if head { HEADING_H + row } else { row }
-            let slot = v.col_ix(sv_ident(s.shelf.files[i]), .Fill, .Fixed(h), 0.0)
+            let slot = v.open_col_ix(sv_ident(s.shelf.files[i]), ui.Box { w: .Fill, h: .Fixed(h), gap: 0.0 })
             if head {
-                let day = v.col("month", .Fill, .Fixed(HEADING_H), 0.0)
+                let day = v.open_col("month", ui.Box { w: .Fill, h: .Fixed(HEADING_H), gap: 0.0 })
                 pane_day(mut v, k, shelf_month_words(s.shelf.files[i].month, s.clock))
                 v.end(move day)
             }
@@ -164,22 +163,22 @@ pub fn draw_shelf(s: Shell, m: Metrics, mut v: ui.slab.View<Act>) {
 /// in the time's column. The whole row is the press that asks where to save it, spoken once.
 /// Its fill is the cursor's; the pointer's row has a quieter one, and in the time's place the
 /// key that opens the conversation the file came with.
-fn sv_row(mut v: ui.slab.View<Act>, s: Shell, k: Look, cols: SvCols, i: u64, f: ShelfFile, h: f32) {
+fn sv_row(mut v: ui.View<Act>, s: Shell, k: Look, cols: SvCols, i: u64, f: ShelfFile, h: f32) {
     let on = i == s.shelf.at
     let kind = shelf_kind(f.mime, f.name)
     let full = if f.name.len() > 0 { f.name } else { "Attachment" }
-    let box = v.stack("row", .Fill, .Fixed(h))
+    let box = v.open_stack("row", ui.Box { w: .Fill, h: .Fixed(h) })
     let id = v.last_id()
-    v.pad(insets(ROW_INSET, 0.0, ROW_INSET, 0.0))
+    paper.v_pad(mut v, insets(ROW_INSET, 0.0, ROW_INSET, 0.0))
     // The pointer is on this row: on its press, or on the key it shows.
     let hot = s.hover == id.child("pick") || s.hover == id.child("acts").child("open").child("go")
     let fill = if on { k.lift } else if hot { k.picked } else { ui.Color.clear() }
-    v.button_box("pick", "", .Fill, .Fill, ui.slab.Font.body(), Act.Shelf { act: ShelfAct.SaveAt { index: i } })
-    v.style(ui.slab.Style { fill_color: .Some(fill), ink_color: .Some(ui.Color.clear()), radius: R_ROW })
-    v.describe(if on { ui.slab.SELECTABLE | ui.slab.SELECTED } else { ui.slab.SELECTABLE }, "Save ${shelf_said(f, s.clock)}")
-    let c = v.aligned("c", .Fill, .Fill, PANE_GAP, .Center)
+    v.button_box("pick", "", .Fill, .Fill, v.style(ui.Style { font: ui.Font.body() }), Act.Shelf { act: ShelfAct.SaveAt { index: i } })
+    paper.v_style(mut v, ui.Style { bg: .Some(fill), color: .Some(ui.Color.clear()), radius: R_ROW })
+    v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "Save ${shelf_said(f, s.clock)}")
+    let c = v.open_row("c", ui.Box { w: .Fill, h: .Fill, gap: PANE_GAP, align: .Center })
     v.decorative()
-    v.pad(insets(TEXT_X - ROW_INSET, 0.0, END_X - ROW_INSET, 0.0))
+    paper.v_pad(mut v, insets(TEXT_X - ROW_INSET, 0.0, END_X - ROW_INSET, 0.0))
     // A name too long for its room keeps its start and its end, so its kind stays in sight.
     let name = middle_fit(full, pane_guess_w(full, PT_ROW), cols.name * 0.94)
     if cols.wide == 0 {
@@ -202,15 +201,15 @@ fn sv_row(mut v: ui.slab.View<Act>, s: Shell, k: Look, cols: SvCols, i: u64, f: 
             k.muted)
     }
     v.end(move c)
-    let mark = v.aligned("kind", .Fill, .Fill, 0.0, .Center)
+    let mark = v.open_row("kind", ui.Box { w: .Fill, h: .Fill, gap: 0.0, align: .Center })
     v.decorative()
-    v.pad(insets(DOT_X - ROW_INSET - 7.0, 0.0, 0.0, 0.0))
+    paper.v_pad(mut v, insets(DOT_X - ROW_INSET - 7.0, 0.0, 0.0, 0.0))
     symbol(mut v, "glyph", kind.glyph, 14.0, 12.0, if on { k.muted } else { k.faint })
     v.end(move mark)
     if hot {
         // Over the row's own press, as the list's rows carry theirs: it acts on this file.
-        let acts = v.aligned("acts", .Fill, .Fill, 2.0, .Center)
-        v.pad(insets(0.0, 0.0, END_X - ROW_INSET - 6.0, 0.0))
+        let acts = v.open_row("acts", ui.Box { w: .Fill, h: .Fill, gap: 2.0, align: .Center })
+        paper.v_pad(mut v, insets(0.0, 0.0, END_X - ROW_INSET - 6.0, 0.0))
         v.spacer("lead", .Fill, .Fixed(1.0))
         let _ = pane_key_sized(mut v, s, k, "open", "envelope", 12.0, std.num.min<f32>(SV_KEY, h - 4.0), "Open conversation",
             Act.Shelf { act: ShelfAct.ReadAt { index: i } })
@@ -222,14 +221,14 @@ fn sv_row(mut v: ui.slab.View<Act>, s: Shell, k: Look, cols: SvCols, i: u64, f: 
 /// What a listing with no files says: one quiet line on the pane's optical centre and nothing
 /// else. A listing that failed says so, with the way to try again; one on its way says
 /// nothing for the first moment, so a listing that answers at once never flashes it.
-fn sv_state(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics) {
-    let mid = v.col("state", .Fill, .Fill, 0.0)
-    v.pad(insets(24.0, 0.0, 24.0, m.tray.h * 0.12))
+fn sv_state(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics) {
+    let mid = v.open_col("state", ui.Box { w: .Fill, h: .Fill, gap: 0.0 })
+    paper.v_pad(mut v, insets(24.0, 0.0, 24.0, m.tray.h * 0.12))
     v.spacer("over", .Fill, .Fill)
     if s.shelf.fault.len() > 0 {
         pane_words(mut v, "words", s.shelf.fault, PT_CONTROL, ui.FACE_REGULAR, k.muted)
         v.spacer("air", .Fill, .Fixed(12.0))
-        let again = v.row("again", .Fill, .Hug, 0.0)
+        let again = v.open_row("again", ui.Box { w: .Fill, h: .Hug, gap: 0.0 })
         v.spacer("l", .Fill, .Fixed(1.0))
         let _ = key_button(mut v, "retry", "Try again", 30.0, s, Act.Shelf { act: ShelfAct.Again })
         pane_key_words(mut v, 30.0)
@@ -254,7 +253,7 @@ fn sv_state(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics) {
 /// What the rows' end says once the last file listed is on screen, only when it is true: a
 /// later page that didn't come (with the way to ask again), one on its way, or that the
 /// listing stopped at the most it keeps.
-fn sv_end(mut v: ui.slab.View<Act>, s: Shell, k: Look) {
+fn sv_end(mut v: ui.View<Act>, s: Shell, k: Look) {
     if s.shelf.more_fault {
         sv_foot(mut v, s, k, "Couldn’t load more files.", true)
     } else if s.shelf.paging {
@@ -269,19 +268,19 @@ fn sv_end(mut v: ui.slab.View<Act>, s: Shell, k: Look) {
 /// A line that floats at the rows' foot while they stay, made as the list's is: a float,
 /// never a row, clear of the notice when one is up. `retry` gives it the key that asks for
 /// the page again.
-fn sv_foot(mut v: ui.slab.View<Act>, s: Shell, k: Look, words: str, retry: bool) {
+fn sv_foot(mut v: ui.View<Act>, s: Shell, k: Look, words: str, retry: bool) {
     let rise: f32 = if pane_notice_up(s) { 16.0 + notice_rect(s, metrics(s)).h + 8.0 } else { 12.0 }
     let tall: f32 = if retry { 40.0 } else { 30.0 }
     let trail: f32 = if retry { 6.0 } else { 14.0 }
-    let foot = v.col("foot", .Fill, .Fill, 0.0)
-    v.style(ui.slab.Style { overlay: true, blocks_input: false, fill_color: .Some(ui.Color.clear()) })
-    v.pad(insets(ROW_INSET, 0.0, ROW_INSET, rise))
+    let foot = v.open_col("foot", ui.Box { w: .Fill, h: .Fill, gap: 0.0 })
+    paper.v_style(mut v, ui.Style { overlay: true, blocks_input: false, bg: .Some(ui.Color.clear()) })
+    paper.v_pad(mut v, insets(ROW_INSET, 0.0, ROW_INSET, rise))
     v.spacer("over", .Fill, .Fill)
-    let mid = v.row("mid", .Fill, .Hug, 0.0)
+    let mid = v.open_row("mid", ui.Box { w: .Fill, h: .Hug, gap: 0.0 })
     v.spacer("l", .Fill, .Fixed(1.0))
-    let chip = v.aligned("chip", .Hug, .Fixed(tall), 10.0, .Center)
+    let chip = v.open_row("chip", ui.Box { w: .Hug, h: .Fixed(tall), gap: 10.0, align: .Center })
     let st = float_style(k)
-    v.style(ui.slab.Style { pad: insets(14.0, 0.0, trail, 0.0), ..st })
+    paper.v_style(mut v, ui.Style { pad: insets(14.0, 0.0, trail, 0.0), ..st })
     if retry {
         line(mut v, "words", words, .Hug, PANE_WORDS_LH, font(PT_CONTROL, ui.FACE_REGULAR), k.text)
         let _ = key_button(mut v, "retry", "Try again", 28.0, s, Act.Shelf { act: ShelfAct.More })
@@ -303,7 +302,7 @@ fn sv_foot(mut v: ui.slab.View<Act>, s: Shell, k: Look, words: str, retry: bool)
 /// arrows do, so the window's own Tab never walks the rows, and Space looks at the cursor's
 /// file (shelf_look.blood); Page Down and Page Up page the rows. While a look is up the keys
 /// are the look's own.
-pub fn shelf_keys(s: Shell, mut v: ui.slab.View<Act>) {
+pub fn shelf_keys(s: Shell, mut v: ui.View<Act>) {
     if shelf_look_up(s) {
         shelf_look_keys(s, mut v)
         return

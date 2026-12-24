@@ -129,15 +129,15 @@ fn le_sure_rows(s: Shell, mut rows: Vec<PaletteItem>) {
 /// is about one label, then the menu's own column of rows (`pal_row`), with the same pads and
 /// the window that follows the cursor, or one quiet line. `room` is how many row slots fit;
 /// the rows get what the banner leaves, one at least.
-pub fn label_editor_rows(s: Shell, k: Look, room: u64, mut v: ui.slab.View<Act>) {
+pub fn label_editor_rows(s: Shell, k: Look, room: u64, mut v: ui.View<Act>) {
     let taken = le_banner(s, k, mut v)
     let fit: u64 = if room > taken { room - taken } else { 1 }
     let n = s.palette.items.len()
-    let list = v.col("rows", .Fill, .Hug, 0.0)
-    v.pad(insets(ROW_INSET, ROW_INSET, ROW_INSET, 6.0))
+    let list = v.open_col("rows", ui.Box { w: .Fill, h: .Hug, gap: 0.0 })
+    paper.v_pad(mut v, insets(ROW_INSET, ROW_INSET, ROW_INSET, 6.0))
     if n == 0 {
-        let cell = v.col("none", .Fill, .Fixed(PALETTE_ROW_H), 0.0)
-        v.pad(insets(PAL_WORDS_X, 13.5, PAL_WORDS_X, 0.0))
+        let cell = v.open_col("none", ui.Box { w: .Fill, h: .Fixed(PALETTE_ROW_H), gap: 0.0 })
+        paper.v_pad(mut v, insets(PAL_WORDS_X, 13.5, PAL_WORDS_X, 0.0))
         line(mut v, "why", le_quiet(s), .Fill, LH_CONTROL, font(PT_CONTROL, ui.FACE_REGULAR), k.muted)
         v.end(move cell)
     } else {
@@ -192,7 +192,7 @@ fn le_about_said(a: LeAbout) -> str {
 /// once, as one sentence. Its second line wraps rather than cut the count's words. Returns
 /// the row slots it takes: none over the labels' list, one as a rule, more when its second
 /// line needs them.
-fn le_banner(s: Shell, k: Look, mut v: ui.slab.View<Act>) -> u64 {
+fn le_banner(s: Shell, k: Look, mut v: ui.View<Act>) -> u64 {
     let a = le_about(s)
     if a.head.len() == 0 { return 0 }
     let room = om_room(s)
@@ -201,17 +201,17 @@ fn le_banner(s: Shell, k: Look, mut v: ui.slab.View<Act>) -> u64 {
     let slack: f32 = if lines > 1 { 2.0 } else { 0.0 }
     let note_h = lines.to_f32() * OM_NOTE_LH + slack
     let tall = std.num.max<f32>(PALETTE_ROW_H, LH_ROW + note_h + 2.0 * OM_ABOUT_PAD)
-    let box = v.col("about", .Fill, .Fixed(tall), 0.0)
-    v.pad(insets(ROW_INSET + PAL_WORDS_X, (tall - LH_ROW - note_h) / 2.0, ROW_INSET + 12.0, 0.0))
+    let box = v.open_col("about", ui.Box { w: .Fill, h: .Fixed(tall), gap: 0.0 })
+    paper.v_pad(mut v, insets(ROW_INSET + PAL_WORDS_X, (tall - LH_ROW - note_h) / 2.0, ROW_INSET + 12.0, 0.0))
     v.describe(0, le_about_said(a))
-    let words = v.col("words", .Fill, .Fill, 0.0)
+    let words = v.open_col("words", ui.Box { w: .Fill, h: .Fill, gap: 0.0 })
     v.decorative()
     // In a narrow window the label's name keeps the line to itself, cut where it ends.
     let head_w = om_wide(a.head, PT_CONTROL)
     let whole = head_w <= room
-    let wide: ui.slab.Len = if whole { .Hug } else { .Fill }
+    let wide: ui.Sizing = if whole { .Hug } else { .Fill }
     let tail = if whole { om_part(a.tail, PT_CONTROL, room - head_w - 10.0) } else { "" }
-    let first = v.aligned("first", .Fill, .Hug, 10.0, .Baseline)
+    let first = v.open_row("first", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Baseline })
     line(mut v, "head", a.head, wide, LH_ROW, font(PT_CONTROL, ui.FACE_MEDIUM), k.text)
     if tail.len() > 0 { line(mut v, "tail", tail, .Fill, LH_ROW, font(PT_CONTROL, ui.FACE_REGULAR), k.faint) }
     v.end(move first)

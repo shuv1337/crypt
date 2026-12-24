@@ -32,26 +32,26 @@ pub fn rh_detail(s: Shell) -> str {
 /// (`RD_FOLD_H`, its words where a sender's stand), as far over that message as a message
 /// before it would be. A screen reader hears what it says as a button's name; while the page
 /// is on its way the button is dimmed and nothing lights under the pointer.
-pub fn rh_row(s: Shell, k: Look, mut v: ui.slab.View<Act>) {
+pub fn rh_row(s: Shell, k: Look, mut v: ui.View<Act>) {
     let getting = s.reader.asked != ""
     let words = rh_words(s)
-    let cell = v.col("earlier", .Fill, .Hug, 0.0)
+    let cell = v.open_col("earlier", ui.Box { w: .Fill, h: .Hug, gap: 0.0 })
     let under: f32 = if s.reader.messages.len() > 0 && s.reader.messages[0].open { 18.0 } else { 2.0 }
-    v.pad(insets(0.0, 0.0, 0.0, under))
-    let box = v.stack("row", .Fill, .Fixed(RD_FOLD_H))
+    paper.v_pad(mut v, insets(0.0, 0.0, 0.0, under))
+    let box = v.open_stack("row", ui.Box { w: .Fill, h: .Fixed(RD_FOLD_H) })
     // `rd_hit`'s press and fill, with the one mark a control may carry saying both its name
     // and that it is dimmed.
-    v.button_box("show", "", .Fill, .Fill, ui.slab.Font.body(), Act.MessagesEarlier)
+    v.button_box("show", "", .Fill, .Fill, v.style(ui.Style { font: ui.Font.body() }), Act.MessagesEarlier)
     let id = v.last_id()
     let lit = id == s.hover && !getting
-    v.style(ui.slab.Style {
-        fill_color: .Some(if lit { k.lift } else { ui.Color.clear() }), ink_color: .Some(ui.Color.clear())
+    paper.v_style(mut v, ui.Style {
+        bg: .Some(if lit { k.lift } else { ui.Color.clear() }), color: .Some(ui.Color.clear())
         radius: R_ROW
     })
-    v.describe(if getting { ui.slab.DISABLED } else { 0u8 }, words)
-    let row = v.aligned("words", .Fill, .Fill, 8.0, .Baseline)
+    v.describe(if getting { ui.DISABLED } else { 0u8 }, words)
+    let row = v.open_row("words", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Baseline })
     v.decorative()
-    v.pad(insets(RD_BLEED, RD_WORDS_Y, RD_BLEED, 0.0))
+    paper.v_pad(mut v, insets(RD_BLEED, RD_WORDS_Y, RD_BLEED, 0.0))
     let tone = if lit { k.muted } else { k.faint }
     symbol(mut v, "up", "chevron.up", 12.0, 10.0, tone)
     line(mut v, "count", words, .Fill, LH_CONTROL, font(PT_CONTROL, ui.FACE_REGULAR), tone)
@@ -64,7 +64,7 @@ pub fn rh_row(s: Shell, k: Look, mut v: ui.slab.View<Act>) {
 /// holds laid it out. Its box begins with the space that parts it from the message before
 /// (reader.blood `rd_message`), which the conversation's first message has none of: the line
 /// is measured, not the box. None when that frame has no such box.
-fn rh_top(w: ui.slab.Window<Act>, pane: ui.Id, id: ui.Id) -> Option<f32> {
+fn rh_top(w: ui.Scene<Act>, pane: ui.Id, id: ui.Id) -> Option<f32> {
     let all = w.slab.v.decl.find(pane.child("across"))?
     let box = w.slab.v.decl.find(id)?
     let laid = w.slab.laid.target.len()
@@ -85,7 +85,7 @@ fn rh_top(w: ui.slab.Window<Act>, pane: ui.Id, id: ui.Id) -> Option<f32> {
 /// how far it went, at once and without a spring, so everything from it down is drawn where
 /// it was. A frame that never showed the box (the conversation was not on screen, or it was
 /// folded and unfolded in the same turn) moves nothing. True when the conversation moved.
-pub fn rh_settle(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell) -> bool needs { ui.WindowHost } {
+pub fn rh_settle(mut s: Shell, mut w: ui.Scene<Act>, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
     let shift = s.reader.shift
     if shift == 0 { return false }
     s.reader.shift = 0

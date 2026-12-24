@@ -74,8 +74,7 @@ pub fn rd_queued(mut s: Shell, data: std.json.Value) {
     let one: Vec<Key> = [key.clone()]
     let batch = batch_apply(mut s, .Archive, one)
     if batch.removed.len() > 0 { picks_prune(mut s) }
-    if s.undo.len() >= 50 { let _ = s.undo.remove(0) ?? UndoItem {} }
-    s.undo.push(UndoItem { ticket, sent: op, batch: .Some(move batch) })
+    push_undo(mut s, UndoItem { ticket, sent: op, batch: .Some(move batch) })
     request(mut s, .ReplyDone { key: key.clone(), ticket, sent: op })
 
     // One notice says both for as long as the hold's own, and its Undo (and Z) takes both back.
@@ -177,17 +176,19 @@ pub fn rd_undone(mut s: Shell, sent: i64, answered: bool) {
 /// A Done still waiting to be asked of the service is already shown: a page read before it
 /// ran must not bring its row back into an inbox's list (wire.blood `wire_owed`). One that Z
 /// has taken back already keeps its row: it is undone as soon as it answers.
+priv fn rd_owed_kind(s: Shell, kind: ReqKind, mut page: Vec<Row>) {
+    let .ReplyDone { key, ticket, .. } = kind else { return }
+    if wire_ticket(s, ticket) is .Some(u) && s.undo[u].wanted { return }
+    let i: u64 = 0
+    while i < page.len() {
+        if page[i].kind == RowKind.Thread && page[i].key.same(key) {
+            let _ = page.remove(i) ?? Row {}
+        } else { i += 1 }
+    }
+}
+
 pub fn rd_owed(s: Shell, mut page: Vec<Row>) {
     if page.len() == 0 || !deed_leaves(s, .Archive) { return }
-    for q in s.net.queue {
-        if q.kind is .ReplyDone { key, ticket, .. } {
-            if wire_ticket(s, ticket) is .Some(u) && s.undo[u].wanted { continue }
-            let i: u64 = 0
-            while i < page.len() {
-                if page[i].kind == RowKind.Thread && page[i].key.same(key) {
-                    let _ = page.remove(i) ?? Row {}
-                } else { i += 1 }
-            }
-        }
-    }
+    if s.net.flying is .Some(r) { rd_owed_kind(s, r.kind, mut page) }
+    for q in s.net.queue { rd_owed_kind(s, q.kind, mut page) }
 }

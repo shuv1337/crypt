@@ -6,7 +6,7 @@
 #   CRYPT_APP_NAME        Default: Crypt
 #   CRYPT_BUNDLE_ID       Default: ly.anoma.inbox
 #   CRYPT_EXEC_NAME       Default: inbox
-#   CRYPT_VERSION         Default: 0.3.1
+#   CRYPT_VERSION         Default: 0.3.2
 #   CRYPT_BUILD           Default: 3000
 #   CRYPT_SIGN_IDENTITY   Developer ID Application identity (empty => unsigned)
 #   CRYPT_NOTARIZE        Set to 1 to submit to Apple notarization (requires CRYPT_SIGN_IDENTITY)
@@ -24,7 +24,7 @@ die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 APP_NAME=${CRYPT_APP_NAME:-Crypt}
 BUNDLE_ID=${CRYPT_BUNDLE_ID:-ly.anoma.inbox}
 EXEC_NAME=${CRYPT_EXEC_NAME:-inbox}
-VERSION=${CRYPT_VERSION:-0.3.1}
+VERSION=${CRYPT_VERSION:-0.3.2}
 BUILD=${CRYPT_BUILD:-3000}
 SIGN_IDENTITY=${CRYPT_SIGN_IDENTITY:-}
 NOTARIZE=${CRYPT_NOTARIZE:-0}

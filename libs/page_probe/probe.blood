@@ -37,7 +37,7 @@ priv struct Times {
 }
 
 priv struct Kit {
-    sh: ui.WindowShell
+    sh: ui.Window
     faces: page.Faces
     widths: page.Widths
     times: Times = Times {}
@@ -139,7 +139,7 @@ priv fn space_at(s: str, i: u64) -> u64 {
 
 /// Every word of the page with its rectangle: a frag cut at its spaces, each word's place told by the
 /// widths layout was made with.
-priv fn put_words<M: page.Measure>(mut o: std.bytes.Bytes, p: page.Page, kinds: std.Map<Kind, u32>, m: M, mut known: page.Widths) {
+priv fn put_words(mut o: std.bytes.Bytes, p: page.Page, kinds: std.Map<Kind, u32>, mut known: page.Widths) needs { page.Measure } {
     let first = true
     for q in 0..p.frags.len() {
         let f = p.frags[q]
@@ -156,7 +156,7 @@ priv fn put_words<M: page.Measure>(mut o: std.bytes.Bytes, p: page.Page, kinds: 
                 continue
             }
             if i > from {
-                let w = known.of(m, p.text[from..i], k.slot, k.size) + k.letter * std.text.char_count(p.text[from..i]).to_f32()
+                let w = known.of(p.text[from..i], k.slot, k.size) + k.letter * std.text.char_count(p.text[from..i]).to_f32()
                 // Kerned with what follows it at once, a word ends where that starts, as Chrome counts it.
                 if i == stop && q + 1 < p.frags.len() && p.frags[q + 1].line == f.line && p.frags[q + 1].x > x { w = page.lesser(w, p.frags[q + 1].x - x) }
                 if !ghost(p.text, from, i) {
@@ -180,7 +180,7 @@ priv fn put_words<M: page.Measure>(mut o: std.bytes.Bytes, p: page.Page, kinds: 
             }
             if i < stop {
                 let narrow = page.no_narrow_space(k.family) && p.text[i..i + gap] == "\u{202f}"
-                x += k.letter + if narrow { known.of(m, " ", k.slot, k.size) / 2.0 } else { page.space_width(mut known, m, p.text, i, i + gap, f.start.to_u64(), stop, k.slot, k.size) }
+                x += k.letter + if narrow { known.of(" ", k.slot, k.size) / 2.0 } else { page.space_width(mut known, p.text, i, i + gap, f.start.to_u64(), stop, k.slot, k.size) }
             }
             i += gap
             from = i
@@ -196,7 +196,7 @@ priv fn edges(src: page.Source, t: page.Tree) -> Vec<page.Quad> {
     out
 }
 
-priv fn json<M: page.Measure>(id: str, ask: Ask, src: page.Source, p: page.Page, round: Vec<page.Quad>, files: Files, m: M, mut known: page.Widths) -> std.bytes.Bytes {
+priv fn json(id: str, ask: Ask, src: page.Source, p: page.Page, round: Vec<page.Quad>, files: Files, mut known: page.Widths) -> std.bytes.Bytes needs { page.Measure } {
     let o = std.bytes.Bytes.with_capacity(65536)
     let q = src.rules.filtered
     put(mut o, "{\"id\":")
@@ -258,7 +258,7 @@ priv fn json<M: page.Measure>(id: str, ask: Ask, src: page.Source, p: page.Page,
         o.push_byte('}')
     }
     put(mut o, "],\"word_fields\":[\"text\",\"x\",\"y\",\"w\",\"h\",\"style\"],\"words\":[")
-    put_words(mut o, p, kinds, m, mut known)
+    put_words(mut o, p, kinds, mut known)
     put(mut o, "],\"pictures\":[")
     let any = false
     // In the order of the document, as the reference has them.
@@ -302,15 +302,15 @@ priv fn json<M: page.Measure>(id: str, ask: Ask, src: page.Source, p: page.Page,
 
 priv struct Sheet { page: page.Page }
 
-impl ui.slab.App<u64> for Sheet {
-    fn draw(s: Sheet, mut v: ui.slab.View<u64>) {
-        let root = v.stack("root", .Fill, .Fill)
-        v.style(ui.slab.Style { fill_color: .Some(page.tint(s.page.sheet.paper, 1.0)) })
+impl ui.App<u64> for Sheet {
+    fn draw(s: Sheet, mut v: ui.View<u64>) {
+        let root = v.open_stack("root", ui.Box { w: .Fill, h: .Fill })
+        paper.v_style(mut v, ui.Style { bg: .Some(page.tint(s.page.sheet.paper, 1.0)) })
         page.draw(mut v, s.page, page.Band { top: 0.0, bottom: MAX_H }, page.NoPress {})
         v.end(move root)
     }
 
-    fn on(mut s: Sheet, _msg: u64) -> ui.Cmd<u64> { ui.Cmd.none<u64>() }
+    fn on(mut s: Sheet, _msg: u64, mut _cmds: ui.Cmds<u64>) {}
 }
 
 priv fn png_h(p: page.Page) -> u64 {
@@ -377,7 +377,7 @@ priv fn shoot(mut k: Kit, move p: page.Page, w: u64, path: str) -> bool needs { 
     let h = png_h(p)
     let nodes = 64 + page.nodes_of(p, page.Band { top: 0.0, bottom: MAX_H })
     k.sh.set_logical_size(w.to_u32(), if h < 10 { 10 } else { h.to_u32() })
-    let win = ui.slab.Window.open<u64>(nodes, w.to_f32(), h.to_f32())
+    let win = ui.Scene.open<u64>(nodes, w.to_f32(), h.to_f32())
     win.prefer(.Instant)
     let app = Sheet { page: move p }
     let kind = win.step_host(app, mut k.sh)
@@ -438,7 +438,7 @@ priv fn boxes(mut k: Kit) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio
     page.load_faces(mut k.sh, mut k.faces, page.families_of(src.rules.stacks))
     size_pictures(mut src, files)
     let view = chrome_view(src, w.to_f32(), arg(4) == "dark")
-    let t = page.plan(src, view, k.faces, mut k.widths, page.host_measure(k.sh, k.faces))
+    let t = provide { page.Measure = page.HostMeasureLayer(k.sh.host_handle(), k.faces) } { page.plan(src, view, k.faces, mut k.widths) }
     let l = page.lay_out(t, view.w)
     let at: Vec<page.Rect> = []
     let of: Vec<u32> = std.Vec.filled<u32>(src.dom.nodes.len(), page.NONE)
@@ -475,18 +475,18 @@ priv fn boxes(mut k: Kit) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio
 /// what tools/faces.mjs lays beside Chrome's.
 priv fn type_sheet(mut k: Kit) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env } {
     page.load_faces(mut k.sh, mut k.faces, (1u64 << page.FAMILIES) - 1)
-    let m = page.host_measure(k.sh, k.faces)
     let o = std.bytes.Bytes.new()
+    provide { page.Measure = page.HostMeasureLayer(k.sh.host_handle(), k.faces) } {
     for f in 0..page.FAMILIES {
         if !k.faces.has(f.to_u16()) { continue }
         for weight in [300u16, 400u16, 450u16, 500u16, 600u16, 700u16, 900u16] {
             for italic in [false, true] {
                 for px in [10.0f32, 12.0f32, 14.0f32, 16.0f32, 24.0f32, 40.0f32] {
                     let slot = page.face_slot(k.faces, f.to_u16(), weight, italic)
-                    let q = page.Measure.metrics(m, slot, px)
+                    let q = page.Measure.metrics(slot, px)
                     put(mut o, "${page.FAMILY_NAMES[f]}\t$weight\t${if italic { "italic" } else { "normal" }}\t")
                     num(mut o, px)
-                    for v in [page.Measure.width(m, arg(1), slot, px), q.ascent, q.descent, q.normal, q.x_height] {
+                    for v in [page.Measure.width(arg(1), slot, px), q.ascent, q.descent, q.normal, q.x_height] {
                         o.push_byte('\t')
                         num(mut o, v)
                     }
@@ -495,6 +495,7 @@ priv fn type_sheet(mut k: Kit) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.
             }
         }
     }
+    }
     try { std.sys.Fs.write_atomic(arg(2), o.view_of())? } catch { std.sys.IoError { .. } => return 1 }
     0
 }
@@ -502,7 +503,7 @@ priv fn type_sheet(mut k: Kit) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.
 // ---- Promises ----
 
 /// What is wrong with a page by what `page.Page` promises its readers; "" when nothing is.
-priv fn broken<M: page.Measure>(p: page.Page, m: M) -> str {
+priv fn broken(p: page.Page) -> str needs { page.Measure } {
     let n = p.text.len()
     let last: u64 = 0
     for i in 0..p.frags.len() {
@@ -539,11 +540,11 @@ priv fn broken<M: page.Measure>(p: page.Page, m: M) -> str {
         let f = p.frags[i]
         let x = f.x + f.w / 2.0
         let y = f.y + f.h / 2.0
-        let at = p.byte_at(m, x, y)
+        let at = p.byte_at(x, y)
         let near = p.frag_near(x, y) ?? page.NONE
         if near == i.to_u32() && (at < f.start || at > f.end) { return "frag $i: byte_at" }
         let r: Vec<page.Rect> = []
-        p.rects(m, f.start, f.end, mut r)
+        p.rects(f.start, f.end, mut r)
         if r.len() == 0 || r[0].x > x || r[0].x + r[0].w < x - 0.5 { return "frag $i: rects" }
         i += 1 + p.frags.len() / 32
     }
@@ -568,13 +569,13 @@ priv fn check(mut k: Kit) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio
         let src = page.read(html)
         page.load_faces(mut k.sh, mut k.faces, page.families_of(src.rules.stacks))
         size_pictures(mut src, read_files("$dir/pictures.json"))
-        let m = page.host_measure(k.sh, k.faces)
+        provide { page.Measure = page.HostMeasureLayer(k.sh.host_handle(), k.faces) } {
         for w in [1280.0f32, 720.0f32, 420.0f32, 60.0f32] {
             for dark in [false, true] {
                 let view = chrome_view(src, w, dark)
-                let p = page.set(src, page.plan(src, view, k.faces, mut k.widths, m), view)
-                let made = page.make(src, page.Pane { w, dark, pal: paper.palette(dark) }, k.faces, mut k.widths, m)
-                for why in [broken(p, m), broken(made.page, m)] {
+                let p = page.set(src, page.plan(src, view, k.faces, mut k.widths), view)
+                let made = page.make(src, page.Pane { w, dark, pal: paper.palette(dark) }, k.faces, mut k.widths)
+                for why in [broken(p), broken(made.page)] {
                     if why == "" { continue }
                     bad += 1
                     say("$id at ${w.to_u64()} ${if dark { "dark" } else { "light" }}: $why")
@@ -584,6 +585,7 @@ priv fn check(mut k: Kit) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio
                     tones[i] = tones[i] + 1
                 }
             }
+        }
         }
         let took = (std.perf.now_ns() - t0) / 1000000
         if took > 500 { say("$id took $took ms, truncated ${src.dom.truncated || src.rules.truncated}") }
@@ -628,18 +630,18 @@ priv fn run(mut k: Kit, id: str, dir: str, html: str, files: Files, asks: Vec<As
         k.widths.clear()
     }
     size_pictures(mut src, files)
-    let m = page.host_measure(k.sh, k.faces)
     let good = true
+    provide { page.Measure = page.HostMeasureLayer(k.sh.host_handle(), k.faces) } {
     for i in 0..asks.len() {
         let a = asks[i]
         let w = a.w.to_f32()
         let t2 = std.perf.now_ns()
         let round: Vec<page.Quad> = []
         let p = if a.shown {
-            page.make(src, page.Pane { w, dark: a.dark, pal: paper.palette(a.dark) }, k.faces, mut k.widths, m).page
+            page.make(src, page.Pane { w, dark: a.dark, pal: paper.palette(a.dark) }, k.faces, mut k.widths).page
         } else {
             let view = chrome_view(src, w, a.dark)
-            let tree = page.plan(src, view, k.faces, mut k.widths, m)
+            let tree = page.plan(src, view, k.faces, mut k.widths)
             let t3 = std.perf.now_ns()
             k.times.plan.push(t3 - t2)
             let made = page.set(src, tree, view)
@@ -648,13 +650,14 @@ priv fn run(mut k: Kit, id: str, dir: str, html: str, files: Files, asks: Vec<As
             made
         }
         k.times.all.push(t1 - t0 + std.perf.now_ns() - t2)
-        let text = json(id, a, src, p, round, files, m, mut k.widths)
+        let text = json(id, a, src, p, round, files, mut k.widths)
         try { std.sys.Fs.write_atomic(out[i], text.view_of())? } catch { std.sys.IoError { .. } => good = false }
         if pngs.len() > i {
             let ids = load(mut k, dir, files, mut p)
             if !shoot(mut k, move p, a.w, pngs[i]) { good = false }
             for x in ids { k.sh.release_image(x) }
         }
+    }
     }
     good
 }
@@ -754,7 +757,7 @@ pub fn main() -> u8 {
     provide { std.sys.Host, ui.WindowHost } {
         let what = arg(0)
         if what != "one" && what != "batch" && what != "boxes" && what != "check" && what != "faces" { return usage() }
-        let sh = ui.WindowShell.open(720, 900, "page-probe", .Light, .Headless {})
+        let sh = ui.Window.open(720.0, 900.0, "page-probe", .Light, .Headless {})
         if !sh.is_open() {
             say("no headless window here")
             return 3

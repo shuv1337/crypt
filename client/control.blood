@@ -24,7 +24,7 @@ pub fn length(v: std.json.Value) -> u64 {
 }
 
 priv fn write_result(line: str) -> bool needs { std.sys.Stdio } {
-    let b = std.text.to_bytes("${line}\n")
+    let b = std.bytes.of_str("${line}\n")
     try {
         std.sys.Stdio.write_out(b.view_of())?
         true
@@ -80,7 +80,7 @@ priv fn stream_commands(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>
 }
 
 pub fn control(l: Launch, tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>) -> u8
-    needs { NativeKeychain, std.sys.Stdio, std.sys.Fs, std.sys.Time, std.sys.Zone, std.sys.Poll, std.sys.Env, std.sys.Random } {
+    needs { NativeKeychain, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Env, std.sys.Random } {
     if l.mode is .Mcp {
         let pdir = if l.profile.len() > 0 { l.profile.clone() } else { "" }
         let ppath = if pdir.len() > 0 { "${pdir}/${if l.demo { "demo.sqlite3.json" } else { "mail.sqlite3.json" }}" } else { "" }

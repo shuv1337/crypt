@@ -499,7 +499,7 @@ pub fn Faces.spec(f: Faces, slot: u8) -> (str, u8) {
 }
 
 /// Notes `spec`, once it is registered, as one face of family `k`.
-priv fn fnt_add(mut sh: ui.WindowShell, mut f: Faces, k: u64, step: u64, spec: str, weight: u8) -> bool needs { ui.WindowHost } {
+priv fn fnt_add(mut sh: ui.Window, mut f: Faces, k: u64, step: u64, spec: str, weight: u8) -> bool needs { ui.WindowHost } {
     let slot = fnt_register(mut sh, mut f, k, spec, weight)
     if slot != 0 { f.slots[k * FACES_EACH + step] = slot }
     slot != 0
@@ -507,7 +507,7 @@ priv fn fnt_add(mut sh: ui.WindowShell, mut f: Faces, k: u64, step: u64, spec: s
 
 /// Registers `spec`, or the name after its comma, in the next free slot, and says which: 0 when neither is to be had. A
 /// window has 232 slots for the faces of mail; a face past them is one the family lacks.
-priv fn fnt_register(mut sh: ui.WindowShell, mut f: Faces, k: u64, spec: str, weight: u8) -> u8 needs { ui.WindowHost } {
+priv fn fnt_register(mut sh: ui.Window, mut f: Faces, k: u64, spec: str, weight: u8) -> u8 needs { ui.WindowHost } {
     if spec.len() == 0 { return 0 }
     let last: u8 = 23
     for s in f.slots { if s > last { last = s } }
@@ -523,7 +523,7 @@ priv fn fnt_register(mut sh: ui.WindowShell, mut f: Faces, k: u64, spec: str, we
 /// Registers the families in `want` that have not been tried yet and notes what came of it. The
 /// system's are the faces the app itself is set in: the toolkit's own on a Mac, elsewhere the ones the app
 /// put in slots 16 to 22 when its window opened (fonts.blood of the client).
-pub fn load_faces(mut sh: ui.WindowShell, mut f: Faces, want: u64) needs { ui.WindowHost } {
+pub fn load_faces(mut sh: ui.Window, mut f: Faces, want: u64) needs { ui.WindowHost } {
     for k in 0..FAMILIES {
         let bit = 1u64 << k
         if (want & bit) == 0 || (f.tried & bit) != 0 { continue }
@@ -614,7 +614,7 @@ pub fn han_air(text: [u8], family: u16, px: f32) -> f32 {
 pub struct HostMeasure { host: u64, faces: Faces }
 
 /// The measure of an open window, headless ones included.
-pub fn host_measure(sh: ui.WindowShell, faces: Faces) -> HostMeasure { HostMeasure { host: sh.host_handle(), faces } }
+pub fn host_measure(sh: ui.Window, faces: Faces) -> HostMeasure { HostMeasure { host: sh.host_handle(), faces } }
 
 /// The width of `text` as the toolkit has it, but in the weight that was asked for.
 priv fn HostMeasure.plain(m: HostMeasure, text: [u8], slot: u8, px: f32) -> f32 needs { ui.WindowHost } {
@@ -640,13 +640,12 @@ priv fn fnt_between(slot: u8) -> (u8, f32) {
     }
 }
 
-impl Measure for HostMeasure {
-    fn width(m: HostMeasure, text: [u8], slot: u8, px: f32) -> f32 needs { ui.WindowHost } {
+priv fn host_measure_width(m: HostMeasure, text: [u8], slot: u8, px: f32) -> f32 needs { ui.WindowHost } {
         let high = false
         for i in 0..text.len { if text[i] >= 0xe2 { high = true } }
         if !high || !(px > 0.0) || !std.os.macos() { return m.plain(text, slot, px) }
         let air = han_air(text, m.faces.family[slot.to_u64()].to_u16(), px)
-        let s: str = try { std.bytes.to_str_view(text)? } catch { std.Malformed { .. } => return m.plain(text, slot, px) + air }
+        let s: str = try { std.bytes.to_str(text)? } catch { std.Malformed { .. } => return m.plain(text, slot, px) + air }
         if !has_emoji(s, 0, s.len()) { return m.plain(text, slot, px) + air }
         let one = std.f32.round(fnt_emoji(px))
         let sum: f32 = 0.0
@@ -665,33 +664,27 @@ impl Measure for HostMeasure {
         sum + m.plain(text[from..text.len], slot, px) + air
     }
 
-    fn metrics(m: HostMeasure, slot: u8, px: f32) -> Metrics needs { ui.WindowHost } {
+priv fn host_measure_metrics(m: HostMeasure, slot: u8, px: f32) -> Metrics needs { ui.WindowHost } {
         let out: [f32; 4] = [0.0; 4]
         let at = fnt_asked(px)
         if px > 0.0 { let _ = ui.WindowHost.font_metrics(m.host, at, slot.to_u64(), mut out) }
         face_metrics(family_of(m.faces.family[slot.to_u64()].to_u16()), px, out[0] * px / at, out[1] * px / at, out[2] * px / at)
-    }
 }
 
-/// `Measure` for type that will be drawn `k` times as large, as on paper. The system's face is spaced wider the smaller it
-/// is set, so its text at 12 px is not four fifths of its text at 15, and a line measured so would not go into
-/// its place.
-@derive(Copy)
-pub struct Scaled<M> { m: M, k: f32 }
+pub layer HostMeasureLayer(host: u64, faces: Faces): Measure needs { ui.WindowHost } {
+    fn width(text: [u8], slot: u8, px: f32) -> f32 { host_measure_width(HostMeasure { host, faces }, text, slot, px) }
+    fn metrics(slot: u8, px: f32) -> Metrics { host_measure_metrics(HostMeasure { host, faces }, slot, px) }
+}
 
-impl<M: Measure> Measure for Scaled<M> {
-    fn width(s: Scaled<M>, text: [u8], slot: u8, px: f32) -> f32 { Measure.width(s.m, text, slot, px * s.k) / s.k }
-
-    fn metrics(s: Scaled<M>, slot: u8, px: f32) -> Metrics { Measure.metrics(s.m, slot, px) }
+pub layer ScaledHostMeasureLayer(host: u64, faces: Faces, k: f32): Measure needs { ui.WindowHost } {
+    fn width(text: [u8], slot: u8, px: f32) -> f32 { host_measure_width(HostMeasure { host, faces }, text, slot, px * k) / k }
+    fn metrics(slot: u8, px: f32) -> Metrics { host_measure_metrics(HostMeasure { host, faces }, slot, px) }
 }
 
 /// `Measure` without a window: every character by a few widths of Arial's. For checks that must not
 /// depend on the machine's fonts.
-@derive(Copy)
-pub struct TableMeasure { em: f32 = 1.0 }
-
-impl Measure for TableMeasure {
-    fn width(m: TableMeasure, text: [u8], _slot: u8, px: f32) -> f32 {
+pub layer TableMeasureLayer(em: f32): Measure {
+    fn width(text: [u8], _slot: u8, px: f32) -> f32 {
         let units: f32 = 0.0
         for i in 0..text.len {
             let b = text[i]
@@ -701,8 +694,8 @@ impl Measure for TableMeasure {
                 else if (b >= 'A' && b <= 'Z') || b >= 128 { 0.7 }
                 else { 0.556 }
         }
-        units * m.em * px
+        units * em * px
     }
 
-    fn metrics(_m: TableMeasure, _slot: u8, px: f32) -> Metrics { face_metrics(FAMILY_ARIAL, px, 0.905 * px, 0.212 * px, 0.033 * px) }
+    fn metrics(_slot: u8, px: f32) -> Metrics { face_metrics(FAMILY_ARIAL, px, 0.905 * px, 0.212 * px, 0.033 * px) }
 }

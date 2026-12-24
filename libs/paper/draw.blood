@@ -1,4 +1,4 @@
-/// The drawing stage of `paper`: declares a `Document` into a `ui.slab.View` as native reader
+/// The drawing stage of `paper`: declares a `Document` into a `ui.View` as native reader
 /// content, in the app's own face and colours.
 ///
 /// A block whose runs all look alike is one text node, wrapped by the host's own measure. Any
@@ -218,8 +218,8 @@ priv struct DrwPicture {
 
 priv fn drw_color(c: u32) -> ui.Color { ui.Color.from_rgb(rgb_of(c), 1.0) }
 
-priv fn drw_ink<Msg>(mut v: ui.slab.View<Msg>, c: u32) {
-    v.style(ui.slab.Style { ink_color: .Some(drw_color(c)) })
+priv fn drw_ink<Msg>(mut v: ui.View<Msg>, c: u32) {
+    v_style(mut v, ui.Style { color: .Some(drw_color(c)) })
 }
 
 priv fn drw_align(a: u8) -> ui.TextAlign {
@@ -262,7 +262,7 @@ priv fn drw_block_pt(doc: Document, b: Block) -> f32 {
     }
 }
 
-priv fn drw_top(top: f32) -> ui.slab.Insets { ui.slab.Insets { left: 0.0, top, right: 0.0, bottom: 0.0 } }
+priv fn drw_top(top: f32) -> ui.Insets { ui.Insets { left: 0.0, top, right: 0.0, bottom: 0.0 } }
 
 /// Whether `text[a..b]` may be cut out: in bounds and on character boundaries.
 priv fn drw_span_ok(text: str, a: u64, b: u64) -> bool {
@@ -840,31 +840,31 @@ priv fn drw_one(doc: Document, lo: u64, hi: u64, f: DrwFlow, c: DrwCtx) -> DrwOn
 
 /// The press target over a link's words: clear, as large as the group it closes, named for a
 /// screen reader. Its own box asks for nothing, so it never makes a line taller or wider.
-priv fn drw_press<Msg>(mut v: ui.slab.View<Msg>, name: str, radius: f32, move msg: Msg) {
-    v.button_box("b", "", .Fill, .Fill, ui.slab.Font.sized(1.0, ui.FACE_REGULAR), move msg)
+priv fn drw_press<Msg>(mut v: ui.View<Msg>, name: str, radius: f32, move msg: Msg) {
+    v.button_box("b", "", .Fill, .Fill, v.style(ui.Style { font: ui.Font.sized(1.0, ui.FACE_REGULAR) }), move msg)
     let id = v.last_id()
-    v.style(ui.slab.Style {
-        fill_color: .Some(ui.Color.clear()), ink_color: .Some(ui.Color.clear()), radius, focus_for: id
-        pad: ui.slab.Insets { left: 0.01, top: 0.0, right: 0.0, bottom: 0.0 }
+    v_style(mut v, ui.Style {
+        bg: .Some(ui.Color.clear()), color: .Some(ui.Color.clear()), radius, focus_for: id
+        pad: ui.Insets { left: 0.01, top: 0.0, right: 0.0, bottom: 0.0 }
     })
     v.describe(0, name)
 }
 
 /// A gap between two segments, as wide as the spaces it stands for.
-priv fn drw_space<Msg>(mut v: ui.slab.View<Msg>, at: u64, w: f32) {
-    let s = v.col_ix(DRW_SPACER + at, .Fixed(w), .Fixed(0.0), 0.0)
+priv fn drw_space<Msg>(mut v: ui.View<Msg>, at: u64, w: f32) {
+    let s = v.open_col_ix(DRW_SPACER + at, ui.Box { w: .Fixed(w), h: .Fixed(0.0), gap: 0.0 })
     v.end(move s)
 }
 
 /// A space between two segments of the same underlined link, keeping its underline unbroken.
 /// The leading zero-height spacer anchors the stack's baseline to y = 0 so the rule sits at
 /// the exact same offset below the baseline as `drw_words`.
-priv fn drw_space_under<Msg>(mut v: ui.slab.View<Msg>, at: u64, w: f32, pt: f32, ink: u32) {
+priv fn drw_space_under<Msg>(mut v: ui.View<Msg>, at: u64, w: f32, pt: f32, ink: u32) {
     let drop = pt * 0.11
-    let wrap = v.col_ix(DRW_SPACER + at, .Fixed(w), .Hug, 0.0)
-    let s = v.stack("s", .Fill, .Fixed(drop + 1.0))
+    let wrap = v.open_col_ix(DRW_SPACER + at, ui.Box { w: .Fixed(w), h: .Hug, gap: 0.0 })
+    let s = v.open_stack("s", ui.Box { w: .Fill, h: .Fixed(drop + 1.0) })
     v.spacer("r", .Fixed(w), .Fixed(0.0))
-    let hold = v.col("u", .Fill, .Fill, 0.0)
+    let hold = v.open_col("u", ui.Box { w: .Fill, h: .Fill, gap: 0.0 })
     let _ = v.paint_rect(ui.PaintRect {
         at: ui.Rect.new(0.0, drop, w, 1.0), pin_y: .Start, fill: drw_color(ink)
     })
@@ -877,39 +877,39 @@ priv fn drw_space_under<Msg>(mut v: ui.slab.View<Msg>, at: u64, w: f32, pt: f32,
 /// running total, and at sizes whose advances are not dyadic (19, 22 and 24 pt) the total can
 /// come up a rounding error short: the last segment then wraps onto an empty second line. This
 /// sliver takes the shortfall instead.
-priv fn drw_absorb<Msg>(mut v: ui.slab.View<Msg>) {
-    let z = v.col("z", .Hug, .Fixed(0.0), 0.0)
-    v.pad(ui.slab.Insets { left: 0.1, top: 0.0, right: 0.0, bottom: 0.0 })
+priv fn drw_absorb<Msg>(mut v: ui.View<Msg>) {
+    let z = v.open_col("z", ui.Box { w: .Hug, h: .Fixed(0.0), gap: 0.0 })
+    v_pad(mut v, ui.Insets { left: 0.1, top: 0.0, right: 0.0, bottom: 0.0 })
     v.end(move z)
 }
 
 /// Words in one look: plain, underlined, struck, highlighted, raised or lowered, a link.
-priv fn drw_words<Msg>(mut v: ui.slab.View<Msg>, doc: Document, look: DrwLook, a: u64, b: u64, wide: bool, align: u8, press: fn(u32) -> Option<Msg>) {
-    let len: ui.slab.Len = if wide { .Fill } else { .Hug }
+priv fn drw_words<Msg>(mut v: ui.View<Msg>, doc: Document, look: DrwLook, a: u64, b: u64, wide: bool, align: u8, press: fn(u32) -> Option<Msg>) {
+    let len: ui.Sizing = if wide { .Fill } else { .Hug }
     let text = doc.text[a..b]
-    let font = ui.slab.Font.aligned(look.pt, look.face, if wide { drw_align(align) } else { .Left })
+    let font = ui.Font.aligned(look.pt, look.face, if wide { drw_align(align) } else { .Left })
     let msg: Option<Msg> = if look.link > 0 { press(look.link - 1) } else { .None }
     let pressable = msg is .Some(_)
     let lines = (look.under || look.strike) && !wide
     let risen = look.rise != 0 && !wide
-    let seg = v.col_ix(a, len, .Hug, 0.0)
-    if look.mode == DRW_MARK { v.style(ui.slab.Style { fill_color: .Some(drw_color(look.fill)), radius: DRW_MARK_R }) }
+    let seg = v.open_col_ix(a, ui.Box { w: len, h: .Hug, gap: 0.0 })
+    if look.mode == DRW_MARK { v_style(mut v, ui.Style { bg: .Some(drw_color(look.fill)), radius: DRW_MARK_R }) }
     if !pressable && !lines && !risen {
-        v.text_box("t", text, len, .Hug, font)
+        v.text_box("t", text, len, .Hug, v.style(ui.Style { font: font }))
         drw_ink(mut v, look.ink)
     } else {
-        let st = v.stack("s", len, .Hug)
+        let st = v.open_stack("s", ui.Box { w: len, h: .Hug })
         // The stack's first child sets its baseline: a spacer taller than the small text's own
         // ascent raises it, a shorter one lowers it.
         if look.rise == 1 && !wide { v.spacer("r", .Fixed(0.0), .Fixed(DRW_ASCENT * look.pt * 1.25)) }
         if look.rise == 2 && !wide { v.spacer("r", .Fixed(0.0), .Fixed((DRW_ASCENT - 0.17) * look.pt)) }
-        v.text_box("t", text, len, .Hug, font)
+        v.text_box("t", text, len, .Hug, v.style(ui.Style { font: font }))
         drw_ink(mut v, look.ink)
         if pressable { v.decorative() }
         if lines {
             // A leaf as large as the words, clipped to itself: its marks end where the words do.
-            let hold = v.col("u", .Fill, .Fill, 0.0)
-            v.style(ui.slab.Style { clip_children: true })
+            let hold = v.open_col("u", ui.Box { w: .Fill, h: .Fill, gap: 0.0 })
+            v_style(mut v, ui.Style { clip_children: true })
             if look.under {
                 let off = look.pt * 0.13 - 1.0
                 let _ = v.paint_rect(ui.PaintRect {
@@ -931,16 +931,16 @@ priv fn drw_words<Msg>(mut v: ui.slab.View<Msg>, doc: Document, look: DrwLook, a
 
 /// Inline code: a pill sized from the estimate, its text centred in it. Code too long for one
 /// line takes the column's width and is set inside the pill as lines of its own.
-priv fn drw_code<Msg>(mut v: ui.slab.View<Msg>, doc: Document, look: DrwLook, k: u64, a: u64, b: u64, w: f32, wide: bool, f: DrwFlow, c: DrwCtx, press: fn(u32) -> Option<Msg>) {
+priv fn drw_code<Msg>(mut v: ui.View<Msg>, doc: Document, look: DrwLook, k: u64, a: u64, b: u64, w: f32, wide: bool, f: DrwFlow, c: DrwCtx, press: fn(u32) -> Option<Msg>) {
     let text = doc.text[a..b]
-    let font = ui.slab.Font.aligned(look.pt, look.face, .Center)
-    let pill = ui.slab.Style {
-        fill_color: .Some(drw_color(look.fill)), border_w: 1.0, border_color: .Some(drw_color(c.pal.rule))
-        radius: DRW_CODE_R, pad: ui.slab.Insets.xy(DRW_CODE_X, DRW_CODE_Y)
+    let font = ui.Font.aligned(look.pt, look.face, .Center)
+    let pill = ui.Style {
+        bg: .Some(drw_color(look.fill)), border_w: 1.0, border: .Some(drw_color(c.pal.rule))
+        radius: DRW_CODE_R, pad: ui.Insets.xy(DRW_CODE_X, DRW_CODE_Y)
     }
     if wide {
-        let box = v.col_ix(a, .Fill, .Hug, 0.0)
-        v.style(pill)
+        let box = v.open_col_ix(a, ui.Box { w: .Fill, h: .Hug, gap: 0.0 })
+        v_style(mut v, pill)
         drw_inline(mut v, doc, k, k + 1, DrwFlow {
             w: ui.nonneg_f32(f.w - 2.0 * DRW_CODE_X), align: ALIGN_START, kind: f.kind, quote: f.quote
             ground: c.pal.well, sent: f.sent, head: f.head, pills: false, faces: f.faces, figure: false
@@ -949,41 +949,41 @@ priv fn drw_code<Msg>(mut v: ui.slab.View<Msg>, doc: Document, look: DrwLook, k:
         return
     }
     let msg: Option<Msg> = if look.link > 0 { press(look.link - 1) } else { .None }
-    let seg = v.col_ix(a, .Fixed(w), .Hug, 0.0)
+    let seg = v.open_col_ix(a, ui.Box { w: .Fixed(w), h: .Hug, gap: 0.0 })
     if msg is .Some(m) {
-        let st = v.stack("s", .Fill, .Hug)
-        let box = v.col("p", .Fill, .Hug, 0.0)
-        v.style(pill)
-        v.text_box("t", text, .Fill, .Hug, font)
+        let st = v.open_stack("s", ui.Box { w: .Fill, h: .Hug })
+        let box = v.open_col("p", ui.Box { w: .Fill, h: .Hug, gap: 0.0 })
+        v_style(mut v, pill)
+        v.text_box("t", text, .Fill, .Hug, v.style(ui.Style { font: font }))
         drw_ink(mut v, look.ink)
         v.decorative()
         v.end(move box)
         drw_press(mut v, text, DRW_CODE_R, move m)
         v.end(move st)
     } else {
-        v.style(pill)
-        v.text_box("t", text, .Fill, .Hug, font)
+        v_style(mut v, pill)
+        v.text_box("t", text, .Fill, .Hug, v.style(ui.Style { font: font }))
         drw_ink(mut v, look.ink)
     }
     v.end(move seg)
 }
 
 /// A link the sender drew as a button: one pill, whatever runs its label is made of.
-priv fn drw_button<Msg>(mut v: ui.slab.View<Msg>, doc: Document, look: DrwLook, k: u64, k_end: u64, a: u64, b: u64, w: f32, wide: bool, f: DrwFlow, c: DrwCtx, press: fn(u32) -> Option<Msg>) {
+priv fn drw_button<Msg>(mut v: ui.View<Msg>, doc: Document, look: DrwLook, k: u64, k_end: u64, a: u64, b: u64, w: f32, wide: bool, f: DrwFlow, c: DrwCtx, press: fn(u32) -> Option<Msg>) {
     let msg: Option<Msg> = if look.link > 0 { press(look.link - 1) } else { .None }
     let pressable = msg is .Some(_)
-    let seg = v.col_ix(a, if wide { .Fill } else { .Fixed(w) }, .Hug, 0.0)
-    let st = v.stack("s", .Fill, .Hug)
-    let box = v.col("p", .Fill, .Hug, 0.0)
-    v.style(ui.slab.Style {
-        fill_color: .Some(drw_color(look.fill)), radius: DRW_BUTTON_R, pad: ui.slab.Insets.xy(DRW_BUTTON_X, DRW_BUTTON_Y)
+    let seg = v.open_col_ix(a, ui.Box { w: if wide { .Fill } else { .Fixed(w) }, h: .Hug, gap: 0.0 })
+    let st = v.open_stack("s", ui.Box { w: .Fill, h: .Hug })
+    let box = v.open_col("p", ui.Box { w: .Fill, h: .Hug, gap: 0.0 })
+    v_style(mut v, ui.Style {
+        bg: .Some(drw_color(look.fill)), radius: DRW_BUTTON_R, pad: ui.Insets.xy(DRW_BUTTON_X, DRW_BUTTON_Y)
     })
     if k_end == k + 1 {
-        v.text_box("t", doc.text[a..b], .Fill, .Hug, ui.slab.Font.aligned(look.pt, look.face, .Center))
+        v.text_box("t", doc.text[a..b], .Fill, .Hug, v.style(ui.Style { font: ui.Font.aligned(look.pt, look.face, .Center) }))
         drw_ink(mut v, look.ink)
         if pressable { v.decorative() }
     } else {
-        let row = v.aligned("r", .Fill, .Hug, 0.0, .Baseline)
+        let row = v.open_row("r", ui.Box { w: .Fill, h: .Hug, gap: 0.0, align: .Baseline })
         v.spacer("a", .Fill, .Fixed(0.0))
         for j in k..k_end {
             let r = doc.runs[j]
@@ -992,8 +992,8 @@ priv fn drw_button<Msg>(mut v: ui.slab.View<Msg>, doc: Document, look: DrwLook, 
             let l = drw_look(doc, r, f, c)
             let from = if j == k { a } else { r.start.to_u64() }
             let to = if j + 1 == k_end { b } else { r.end.to_u64() }
-            let part = v.col_ix(from, .Hug, .Hug, 0.0)
-            v.text_box("t", doc.text[from..to], .Hug, .Hug, ui.slab.Font.sized(l.pt, l.face))
+            let part = v.open_col_ix(from, ui.Box { w: .Hug, h: .Hug, gap: 0.0 })
+            v.text_box("t", doc.text[from..to], .Hug, .Hug, v.style(ui.Style { font: ui.Font.sized(l.pt, l.face) }))
             drw_ink(mut v, l.ink)
             if pressable { v.decorative() }
             v.end(move part)
@@ -1009,24 +1009,24 @@ priv fn drw_button<Msg>(mut v: ui.slab.View<Msg>, doc: Document, look: DrwLook, 
 }
 
 /// A picture that was not loaded: a quiet chip holding a photo glyph and its description.
-priv fn drw_chip<Msg>(mut v: ui.slab.View<Msg>, doc: Document, look: DrwLook, a: u64, b: u64, w: f32, wide: bool, c: DrwCtx, press: fn(u32) -> Option<Msg>) {
+priv fn drw_chip<Msg>(mut v: ui.View<Msg>, doc: Document, look: DrwLook, a: u64, b: u64, w: f32, wide: bool, c: DrwCtx, press: fn(u32) -> Option<Msg>) {
     let text = doc.text[a..b]
     let msg: Option<Msg> = if look.link > 0 { press(look.link - 1) } else { .None }
     let pressable = msg is .Some(_)
-    let seg = v.col_ix(a, if wide { .Fill } else { .Fixed(w) }, .Hug, 0.0)
-    let st = v.stack("s", .Fill, .Hug)
-    let box = v.aligned("p", .Fill, .Hug, DRW_ICON_GAP, .Baseline)
-    v.style(ui.slab.Style {
-        fill_color: .Some(drw_color(look.fill)), border_w: 1.0, border_color: .Some(drw_color(c.pal.rule))
-        radius: DRW_CHIP_R, pad: ui.slab.Insets.xy(DRW_CHIP_X, DRW_CHIP_Y)
+    let seg = v.open_col_ix(a, ui.Box { w: if wide { .Fill } else { .Fixed(w) }, h: .Hug, gap: 0.0 })
+    let st = v.open_stack("s", ui.Box { w: .Fill, h: .Hug })
+    let box = v.open_row("p", ui.Box { w: .Fill, h: .Hug, gap: DRW_ICON_GAP, align: .Baseline })
+    v_style(mut v, ui.Style {
+        bg: .Some(drw_color(look.fill)), border_w: 1.0, border: .Some(drw_color(c.pal.rule))
+        radius: DRW_CHIP_R, pad: ui.Insets.xy(DRW_CHIP_X, DRW_CHIP_Y)
     })
     // The glyph's box hangs from a spacer that sets where the label's baseline crosses it.
-    let glyph = v.stack("i", .Fixed(DRW_ICON), .Hug)
+    let glyph = v.open_stack("i", ui.Box { w: .Fixed(DRW_ICON), h: .Hug })
     v.decorative()
     v.spacer("b", .Fixed(0.0), .Fixed(DRW_ICON - 2.5))
-    v.sf_symbol("g", "photo", DRW_ICON, DRW_ICON_PT, ui.FACE_REGULAR, .Color { color: drw_color(look.ink) })
+    v.icon("g", "photo", ui.Size { w: DRW_ICON, h: DRW_ICON }, ui.IconSpec { kind: .Symbol, weight: ui.FACE_REGULAR, pt_size: DRW_ICON_PT, tint: .Color { color: drw_color(look.ink) } })
     v.end(move glyph)
-    v.text_box("t", text, .Fill, .Hug, ui.slab.Font.sized(look.pt, look.face))
+    v.text_box("t", text, .Fill, .Hug, v.style(ui.Style { font: ui.Font.sized(look.pt, look.face) }))
     drw_ink(mut v, look.ink)
     if pressable { v.decorative() }
     v.end(move box)
@@ -1038,25 +1038,25 @@ priv fn drw_chip<Msg>(mut v: ui.slab.View<Msg>, doc: Document, look: DrwLook, a:
 /// A picture the host loaded, where its stand-in stood: its texels at the size the column gives
 /// it, its description said for it, and over it the press of the link around it. It declares
 /// fewer nodes than the chip it takes the place of.
-priv fn drw_picture<Msg>(mut v: ui.slab.View<Msg>, doc: Document, look: DrwLook, k: u64, a: u64, b: u64, f: DrwFlow, press: fn(u32) -> Option<Msg>) {
+priv fn drw_picture<Msg>(mut v: ui.View<Msg>, doc: Document, look: DrwLook, k: u64, a: u64, b: u64, f: DrwFlow, press: fn(u32) -> Option<Msg>) {
     let ix = (doc.runs[k].image - 1).to_u64()
     let box = drw_picture_box(doc.images[ix], f.w - DRW_EDGE, f.ground)
     let name = doc.text[a..b]
     let msg: Option<Msg> = if look.link > 0 { press(look.link - 1) } else { .None }
     let pressable = msg is .Some(_)
     let soft = box.w >= DRW_PICTURE_SOFT && box.h >= DRW_PICTURE_SOFT
-    let seg = v.col_ix(a, .Fixed(box.w + 2.0 * box.pad), .Fixed(box.h + 2.0 * box.pad), 0.0)
+    let seg = v.open_col_ix(a, ui.Box { w: .Fixed(box.w + 2.0 * box.pad), h: .Fixed(box.h + 2.0 * box.pad), gap: 0.0 })
     // A link's press says the description itself.
     if !pressable { v.describe(0, name) }
     if box.pad > 0.0 {
-        v.style(ui.slab.Style { fill_color: .Some(drw_color(drw_plate())), radius: DRW_PLATE_R, pad: ui.slab.Insets.all(box.pad) })
+        v_style(mut v, ui.Style { bg: .Some(drw_color(drw_plate())), radius: DRW_PLATE_R, pad: ui.Insets.all(box.pad) })
     } else if soft {
-        v.style(ui.slab.Style { radius: DRW_PICTURE_R, clip_children: true })
+        v_style(mut v, ui.Style { radius: DRW_PICTURE_R, clip_children: true })
     }
-    let size = ui.slab.Size { w: box.w, h: box.h }
+    let size = ui.Size { w: box.w, h: box.h }
     let image = ui.ImageId { raw: doc.images[ix].tex }
     if msg is .Some(m) {
-        let st = v.stack("s", .Fill, .Fill)
+        let st = v.open_stack("s", ui.Box { w: .Fill, h: .Fill })
         v.image("i", size, image)
         drw_press(mut v, name, if soft { DRW_PICTURE_R } else { 0.0 }, move m)
         v.end(move st)
@@ -1074,7 +1074,7 @@ priv fn drw_picture<Msg>(mut v: ui.slab.View<Msg>, doc: Document, look: DrwLook,
 /// it stands alone, in the middle of its room among words, on a plate where its ink needs one.
 /// Either way it declares no more nodes than the chip it takes the place of, its description
 /// is said for it, and the link around it is pressed over what shows.
-priv fn drw_box<Msg>(mut v: ui.slab.View<Msg>, doc: Document, look: DrwLook, k: u64, a: u64, b: u64, f: DrwFlow, c: DrwCtx, press: fn(u32) -> Option<Msg>) {
+priv fn drw_box<Msg>(mut v: ui.View<Msg>, doc: Document, look: DrwLook, k: u64, a: u64, b: u64, f: DrwFlow, c: DrwCtx, press: fn(u32) -> Option<Msg>) {
     let ix = (doc.runs[k].image - 1).to_u64()
     let (w, h) = picture_box(doc.images[ix], f.w - DRW_EDGE, f.figure)
     let loaded = drw_loaded(doc.images[ix])
@@ -1090,27 +1090,27 @@ priv fn drw_box<Msg>(mut v: ui.slab.View<Msg>, doc: Document, look: DrwLook, k: 
     let name = doc.text[a..b]
     let msg: Option<Msg> = if look.link > 0 { press(look.link - 1) } else { .None }
     let pressable = msg is .Some(_)
-    let seg = v.col_ix(a, .Fixed(w), .Fixed(h), 0.0)
+    let seg = v.open_col_ix(a, ui.Box { w: .Fixed(w), h: .Fixed(h), gap: 0.0 })
     // A link's press says the description itself.
     if !pressable { v.describe(0, name) }
     if loaded {
-        if x > 0.0 || y > 0.0 { v.pad(ui.slab.Insets { left: x, top: y, right: 0.0, bottom: 0.0 }) }
+        if x > 0.0 || y > 0.0 { v_pad(mut v, ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 }) }
     } else {
-        v.style(ui.slab.Style {
-            fill_color: .Some(drw_color(look.fill)), border_w: 1.0, border_color: .Some(drw_color(c.pal.rule)), radius, clip_children: true
+        v_style(mut v, ui.Style {
+            bg: .Some(drw_color(look.fill)), border_w: 1.0, border: .Some(drw_color(c.pal.rule)), radius, clip_children: true
         })
     }
-    let st = v.stack("s", if loaded { .Fixed(pw + 2.0 * pad) } else { .Fill }, if loaded { .Fixed(ph + 2.0 * pad) } else { .Fill })
+    let st = v.open_stack("s", ui.Box { w: if loaded { .Fixed(pw + 2.0 * pad) } else { .Fill }, h: if loaded { .Fixed(ph + 2.0 * pad) } else { .Fill } })
     if loaded {
         if pad > 0.0 {
-            v.style(ui.slab.Style { fill_color: .Some(drw_color(drw_plate())), radius, pad: ui.slab.Insets.all(pad) })
+            v_style(mut v, ui.Style { bg: .Some(drw_color(drw_plate())), radius, pad: ui.Insets.all(pad) })
         } else if soft {
-            v.style(ui.slab.Style { radius, clip_children: true })
+            v_style(mut v, ui.Style { radius, clip_children: true })
         }
         // The stack's first child sets its baseline: this strut reaches the room's foot, where
         // the well's baseline was, so the line stands as it stood.
         v.spacer("r", .Fixed(0.0), .Fixed(ui.nonneg_f32(h - y - pad)))
-        v.image("i", ui.slab.Size { w: pw, h: ph }, ui.ImageId { raw: doc.images[ix].tex })
+        v.image("i", ui.Size { w: pw, h: ph }, ui.ImageId { raw: doc.images[ix].tex })
     } else {
         // The glyph where the room holds one. Beside it the description, where one line of the
         // room holds enough of it to read: cut where the room is narrower, and left unsaid where
@@ -1123,18 +1123,18 @@ priv fn drw_box<Msg>(mut v: ui.slab.View<Msg>, doc: Document, look: DrwLook, k: 
         let label = said && (whole || stop >= a + 8)
         // As tall as the room, whatever it holds: its baseline, and so the line's, is the
         // room's foot, where the strut that opens it ends.
-        let row = v.aligned("p", .Fill, .Fixed(h), if label { DRW_ICON_GAP } else { 0.0 }, .Center)
+        let row = v.open_row("p", ui.Box { w: .Fill, h: .Fixed(h), gap: if label { DRW_ICON_GAP } else { 0.0 }, align: .Center })
         v.spacer("a", .Fill, .Fixed(h))
         if glyph {
-            v.sf_symbol("g", "photo", DRW_ICON, DRW_ICON_PT, ui.FACE_REGULAR, .Color { color: drw_color(look.ink) })
+            v.icon("g", "photo", ui.Size { w: DRW_ICON, h: DRW_ICON }, ui.IconSpec { kind: .Symbol, weight: ui.FACE_REGULAR, pt_size: DRW_ICON_PT, tint: .Color { color: drw_color(look.ink) } })
             v.decorative()
             if label {
-                let font = ui.slab.Font.sized(look.pt, look.face)
+                let font = ui.Font.sized(look.pt, look.face)
                 if whole {
-                    v.text_box("t", name, .Hug, .Hug, font)
+                    v.text_box("t", name, .Hug, .Hug, v.style(ui.Style { font: font }))
                 } else {
                     let stem = doc.text[a..stop]
-                    v.text_box("t", "${stem}\u{2026}", .Hug, .Hug, font)
+                    v.text_box("t", "${stem}\u{2026}", .Hug, .Hug, v.style(ui.Style { font: font }))
                 }
                 drw_ink(mut v, look.ink)
                 v.decorative()
@@ -1148,7 +1148,7 @@ priv fn drw_box<Msg>(mut v: ui.slab.View<Msg>, doc: Document, look: DrwLook, k: 
     v.end(move seg)
 }
 
-priv fn drw_seg<Msg>(mut v: ui.slab.View<Msg>, doc: Document, look: DrwLook, k: u64, k_end: u64, a: u64, b: u64, w: f32, wide: bool, f: DrwFlow, c: DrwCtx, press: fn(u32) -> Option<Msg>) {
+priv fn drw_seg<Msg>(mut v: ui.View<Msg>, doc: Document, look: DrwLook, k: u64, k_end: u64, a: u64, b: u64, w: f32, wide: bool, f: DrwFlow, c: DrwCtx, press: fn(u32) -> Option<Msg>) {
     if look.mode == DRW_BOX {
         drw_box(mut v, doc, look, k, a, b, f, c, press)
     } else if look.mode == DRW_PICTURE {
@@ -1174,22 +1174,22 @@ priv fn drw_floor(doc: Document, k: u64, k0: u64, at0: u64) -> u64 {
 
 /// Declares the line `span` measured from byte `at0` of run `k0`: a group keyed by its first
 /// byte, holding one segment for each stretch in one look.
-priv fn drw_line<Msg>(mut v: ui.slab.View<Msg>, doc: Document, hi: u64, k0: u64, at0: u64, span: DrwSpan, first: bool, f: DrwFlow, c: DrwCtx, press: fn(u32) -> Option<Msg>) {
+priv fn drw_line<Msg>(mut v: ui.View<Msg>, doc: Document, hi: u64, k0: u64, at0: u64, span: DrwSpan, first: bool, f: DrwFlow, c: DrwCtx, press: fn(u32) -> Option<Msg>) {
     let u = drw_unit(doc, hi, k0, at0, f)
     if !u.ok { return }
     let look = drw_look(doc, doc.runs[u.k], f, c)
     if !span.lone && !u.solid && span.last_k == u.k && drw_keeps(look) && look.rise == 0 {
         // The whole line is one plain stretch of one run: a single text node, keyed like a line.
         let from = if first { drw_lead(doc.text, drw_floor(doc, u.k, k0, at0), u.a) } else { u.a }
-        v.item(u.a, doc.text[from..span.last_b], ui.slab.Font.aligned(look.pt, look.face, drw_align(f.align)))
+        v.item(u.a, doc.text[from..span.last_b], ui.Font.aligned(look.pt, look.face, drw_align(f.align)))
         drw_ink(mut v, look.ink)
         return
     }
-    let wrap = v.col_ix(u.a, .Fill, .Hug, 0.0)
+    let wrap = v.open_col_ix(u.a, ui.Box { w: .Fill, h: .Hug, gap: 0.0 })
     if span.lone {
         drw_seg(mut v, doc, look, u.k, u.k_end, u.a, u.b, u.w, true, f, c, press)
     } else {
-        let row = v.aligned("l", .Fill, .Hug, 0.0, .Baseline)
+        let row = v.open_row("l", ui.Box { w: .Fill, h: .Hug, gap: 0.0, align: .Baseline })
         if f.align != ALIGN_START { v.spacer("a", .Fill, .Fixed(0.0)) }
         // The open segment: runs seg_k..seg_end, bytes seg_a..seg_b.
         let seg_k = u.k
@@ -1259,13 +1259,13 @@ priv fn drw_line<Msg>(mut v: ui.slab.View<Msg>, doc: Document, hi: u64, k0: u64,
 }
 
 /// Sets `runs[lo..hi]`, one logical line of text, into the open column.
-priv fn drw_inline<Msg>(mut v: ui.slab.View<Msg>, doc: Document, lo: u64, hi: u64, f: DrwFlow, c: DrwCtx, press: fn(u32) -> Option<Msg>) {
+priv fn drw_inline<Msg>(mut v: ui.View<Msg>, doc: Document, lo: u64, hi: u64, f: DrwFlow, c: DrwCtx, press: fn(u32) -> Option<Msg>) {
     if hi > doc.runs.len() || lo >= hi { return }
     // Pictures that show nothing and no words: what was an empty cell, or no block at all.
     if drw_hollow(doc, lo, hi) { return }
     let one = drw_one(doc, lo, hi, f, c)
     if one.ok {
-        v.text_box("t", doc.text[one.a..one.b], .Fill, .Hug, ui.slab.Font.aligned(one.look.pt, one.look.face, drw_align(f.align)))
+        v.text_box("t", doc.text[one.a..one.b], .Fill, .Hug, v.style(ui.Style { font: ui.Font.aligned(one.look.pt, one.look.face, drw_align(f.align)) }))
         drw_ink(mut v, one.look.ink)
         return
     }
@@ -1285,7 +1285,7 @@ priv fn drw_inline<Msg>(mut v: ui.slab.View<Msg>, doc: Document, lo: u64, hi: u6
 
 // ---- Blocks ----
 
-priv fn drw_pre<Msg>(mut v: ui.slab.View<Msg>, doc: Document, b: Block, f: DrwFlow, c: DrwCtx) {
+priv fn drw_pre<Msg>(mut v: ui.View<Msg>, doc: Document, b: Block, f: DrwFlow, c: DrwCtx) {
     let a = b.start.to_u64()
     let e = b.end.to_u64()
     if e <= a || !drw_span_ok(doc.text, a, e) { return }
@@ -1297,11 +1297,11 @@ priv fn drw_pre<Msg>(mut v: ui.slab.View<Msg>, doc: Document, b: Block, f: DrwFl
         if has_color(r.color) { want = drw_pitch(r.color, f.sent, c.pal.well, f.quote) }
     }
     let ink = readable(want, c.pal.well, 4.5)
-    let font = ui.slab.Font.sized(pt, ui.FACE_MONO)
+    let font = ui.Font.sized(pt, ui.FACE_MONO)
     let room = ui.nonneg_f32(f.w - 2.0 * DRW_PRE_X - DRW_EDGE)
-    let box = v.col("x", .Fill, .Hug, drw_line_gap(pt, .Pre))
-    v.style(ui.slab.Style {
-        fill_color: .Some(drw_color(c.pal.well)), radius: DRW_PRE_R, pad: ui.slab.Insets.xy(DRW_PRE_X, DRW_PRE_Y)
+    let box = v.open_col("x", ui.Box { w: .Fill, h: .Hug, gap: drw_line_gap(pt, .Pre) })
+    v_style(mut v, ui.Style {
+        bg: .Some(drw_color(c.pal.well)), radius: DRW_PRE_R, pad: ui.Insets.xy(DRW_PRE_X, DRW_PRE_Y)
     })
     // One text node a line, keyed by its first byte. A line too long for the box is cut here
     // (after a space where it can be), for the reason an over-long word is.
@@ -1332,13 +1332,13 @@ priv fn drw_pre<Msg>(mut v: ui.slab.View<Msg>, doc: Document, b: Block, f: DrwFl
     v.end(move box)
 }
 
-priv fn drw_rule<Msg>(mut v: ui.slab.View<Msg>, c: DrwCtx) {
-    let line = v.col("h", .Fill, .Fixed(1.0), 0.0)
-    v.style(ui.slab.Style { fill_color: .Some(drw_color(c.pal.rule)) })
+priv fn drw_rule<Msg>(mut v: ui.View<Msg>, c: DrwCtx) {
+    let line = v.open_col("h", ui.Box { w: .Fill, h: .Fixed(1.0), gap: 0.0 })
+    v_style(mut v, ui.Style { bg: .Some(drw_color(c.pal.rule)) })
     v.end(move line)
 }
 
-priv fn drw_body<Msg>(mut v: ui.slab.View<Msg>, doc: Document, b: Block, f: DrwFlow, c: DrwCtx, press: fn(u32) -> Option<Msg>) {
+priv fn drw_body<Msg>(mut v: ui.View<Msg>, doc: Document, b: Block, f: DrwFlow, c: DrwCtx, press: fn(u32) -> Option<Msg>) {
     let lo = b.run_at.to_u64()
     match b.kind {
         .Para => drw_inline(mut v, doc, lo, lo + b.run_n.to_u64(), f, c, press)
@@ -1390,7 +1390,7 @@ priv fn drw_cell_flow(doc: Document, cell: Cell, head: bool, w: f32, f: DrwFlow,
 /// that fits the column shares the spare room out. Otherwise every column keeps its widest word
 /// and the rest goes to the columns that would wrap; only when even the words do not fit are
 /// columns squeezed.
-priv fn drw_table<Msg>(mut v: ui.slab.View<Msg>, doc: Document, t_ix: u64, f: DrwFlow, c: DrwCtx, press: fn(u32) -> Option<Msg>) {
+priv fn drw_table<Msg>(mut v: ui.View<Msg>, doc: Document, t_ix: u64, f: DrwFlow, c: DrwCtx, press: fn(u32) -> Option<Msg>) {
     if t_ix >= doc.tables.len() { return }
     let t = doc.tables[t_ix]
     let cols = t.cols.to_u64()
@@ -1455,31 +1455,31 @@ priv fn drw_table<Msg>(mut v: ui.slab.View<Msg>, doc: Document, t_ix: u64, f: Dr
         }
     }
     // A narrow table stands where its block is aligned: at the start, centred or at the end.
-    let stand = v.row("y", .Fill, .Hug, 0.0)
+    let stand = v.open_row("y", ui.Box { w: .Fill, h: .Hug, gap: 0.0 })
     if compact && f.align != ALIGN_START { v.spacer("a", .Fill, .Fixed(0.0)) }
-    let box = v.col("x", if compact { .Fixed(natural) } else { .Fill }, .Hug, 0.0)
-    v.style(ui.slab.Style {
-        border_w: 1.0, border_color: .Some(drw_color(c.pal.rule)), radius: DRW_TABLE_R, pad: ui.slab.Insets.all(1.0)
+    let box = v.open_col("x", ui.Box { w: if compact { .Fixed(natural) } else { .Fill }, h: .Hug, gap: 0.0 })
+    v_style(mut v, ui.Style {
+        border_w: 1.0, border: .Some(drw_color(c.pal.rule)), radius: DRW_TABLE_R, pad: ui.Insets.all(1.0)
     })
     let rule = drw_color(c.pal.rule)
     let well = drw_color(c.pal.well)
     let turn = DRW_TABLE_R - 1.0
     for r in 0..rows {
         if r > 0 {
-            let line = v.col_ix(DRW_SPACER + r, .Fill, .Fixed(1.0), 0.0)
-            v.style(ui.slab.Style { fill_color: .Some(rule) })
+            let line = v.open_col_ix(DRW_SPACER + r, ui.Box { w: .Fill, h: .Fixed(1.0), gap: 0.0 })
+            v_style(mut v, ui.Style { bg: .Some(rule) })
             v.end(move line)
         }
         let top: f32 = if r == 0 { turn } else { 0.0 }
         let foot: f32 = if r + 1 == rows { turn } else { 0.0 }
-        let row = v.row_ix(r, .Fill, .Hug, 0.0)
+        let row = v.open_row_ix(r, ui.Box { w: .Fill, h: .Hug, gap: 0.0 })
         if r < head {
-            v.style(ui.slab.Style { fill_color: .Some(well), radii: .Some(ui.CornerRadii { tl: top, tr: top, br: foot, bl: foot }) })
+            v_style(mut v, ui.Style { bg: .Some(well), radii: .Some(ui.CornerRadii { tl: top, tr: top, br: foot, bl: foot }) })
         }
         for n in 0..cols {
             if t.ruled && n > 0 {
-                let line = v.col_ix(DRW_SPACER + n, .Fixed(1.0), .Fill, 0.0)
-                v.style(ui.slab.Style { fill_color: .Some(rule) })
+                let line = v.open_col_ix(DRW_SPACER + n, ui.Box { w: .Fixed(1.0), h: .Fill, gap: 0.0 })
+                v_style(mut v, ui.Style { bg: .Some(rule) })
                 v.end(move line)
             }
             let cell = doc.cells[at + r * cols + n]
@@ -1488,10 +1488,10 @@ priv fn drw_table<Msg>(mut v: ui.slab.View<Msg>, doc: Document, t_ix: u64, f: Dr
                 else if sum_nat <= inner { (nat[n] + pad) * inner / sum_nat }
                 else if sum_least <= inner { least[n] + pad + wide[n] }
                 else { (least[n] + pad) * inner / sum_least }
-            let slot = v.col_ix(n, .Fixed(w), .Fill, 3.0)
-            v.style(ui.slab.Style {
-                pad: ui.slab.Insets.xy(side, DRW_CELL_Y)
-                fill_color: if cell.head && r >= head { .Some(well) } else { .None }
+            let slot = v.open_col_ix(n, ui.Box { w: .Fixed(w), h: .Fill, gap: 3.0 })
+            v_style(mut v, ui.Style {
+                pad: ui.Insets.xy(side, DRW_CELL_Y)
+                bg: if cell.head && r >= head { .Some(well) } else { .None }
                 radii: .Some(ui.CornerRadii {
                     tl: if n == 0 { top } else { 0.0 }, tr: if n + 1 == cols { top } else { 0.0 }
                     br: if n + 1 == cols { foot } else { 0.0 }, bl: if n == 0 { foot } else { 0.0 }
@@ -1619,16 +1619,16 @@ priv fn drw_list_w(doc: Document, i: u64, level: u64) -> f32 {
 /// One quote level's bar: a lane as tall as the block, its bar starting under the block's top
 /// space unless the block above is quoted as deep. `p` and `n` are the blocks above and below
 /// block `i` that set something (`i` itself where there is none).
-priv fn drw_bar<Msg>(mut v: ui.slab.View<Msg>, doc: Document, i: u64, p: u64, n: u64, level: u64, gap: f32, step: f32, c: DrwCtx) {
+priv fn drw_bar<Msg>(mut v: ui.View<Msg>, doc: Document, i: u64, p: u64, n: u64, level: u64, gap: f32, step: f32, c: DrwCtx) {
     let above = p < i && doc.blocks[p].quote.to_u64() >= level
     let below = n > i && doc.blocks[n].quote.to_u64() >= level
-    let lane = v.col_ix(level, .Fixed(step), .Fill, 0.0)
+    let lane = v.open_col_ix(level, ui.Box { w: .Fixed(step), h: .Fill, gap: 0.0 })
     if !above && gap > 0.0 { v.spacer("g", .Fill, .Fixed(gap)) }
     let head: f32 = if above { 0.0 } else { 1.0 }
     let foot: f32 = if below { 0.0 } else { 1.0 }
-    let bar = v.col("b", .Fixed(DRW_BAR), .Fill, 0.0)
-    v.style(ui.slab.Style {
-        fill_color: .Some(drw_color(c.pal.bar)), radii: .Some(ui.CornerRadii { tl: head, tr: head, br: foot, bl: foot })
+    let bar = v.open_col("b", ui.Box { w: .Fixed(DRW_BAR), h: .Fill, gap: 0.0 })
+    v_style(mut v, ui.Style {
+        bg: .Some(drw_color(c.pal.bar)), radii: .Some(ui.CornerRadii { tl: head, tr: head, br: foot, bl: foot })
     })
     // Two blocks' bars meet between pixels: a sliver over the joint keeps the bar whole.
     if above { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, -1.0, DRW_BAR, 2.0), fill: drw_color(c.pal.bar) }) }
@@ -1637,32 +1637,32 @@ priv fn drw_bar<Msg>(mut v: ui.slab.View<Msg>, doc: Document, i: u64, p: u64, n:
 }
 
 /// The block's marker column and content, `top` points under the frame's top.
-priv fn drw_marked<Msg>(mut v: ui.slab.View<Msg>, doc: Document, b: Block, indent: f32, top: f32, f: DrwFlow, c: DrwCtx, press: fn(u32) -> Option<Msg>) {
+priv fn drw_marked<Msg>(mut v: ui.View<Msg>, doc: Document, b: Block, indent: f32, top: f32, f: DrwFlow, c: DrwCtx, press: fn(u32) -> Option<Msg>) {
     if indent > 0.0 && !(b.marker is .None) {
         // The marker shares the first line's baseline, whatever is set there.
-        let row = v.aligned("m", .Fill, .Hug, 0.0, .Baseline)
-        if top > 0.0 { v.pad(drw_top(top)) }
-        let lane = v.col("k", .Fixed(indent), .Hug, 0.0)
-        v.pad(ui.slab.Insets { left: 0.0, top: 0.0, right: DRW_MARK_GAP, bottom: 0.0 })
-        let font = ui.slab.Font.aligned(drw_mark_pt(doc, b), drw_platform_face(ui.FACE_REGULAR), .Right)
+        let row = v.open_row("m", ui.Box { w: .Fill, h: .Hug, gap: 0.0, align: .Baseline })
+        if top > 0.0 { v_pad(mut v, drw_top(top)) }
+        let lane = v.open_col("k", ui.Box { w: .Fixed(indent), h: .Hug, gap: 0.0 })
+        v_pad(mut v, ui.Insets { left: 0.0, top: 0.0, right: DRW_MARK_GAP, bottom: 0.0 })
+        let font = ui.Font.aligned(drw_mark_pt(doc, b), drw_platform_face(ui.FACE_REGULAR), .Right)
         if b.marker is .Number { n } {
-            v.text_box("t", "${n}.", .Fill, .Hug, font)
+            v.text_box("t", "${n}.", .Fill, .Hug, v.style(ui.Style { font: font }))
             drw_ink(mut v, readable(c.pal.faint, f.ground, 4.5))
         } else {
-            v.text_box("t", "\u{2022}", .Fill, .Hug, font)
+            v.text_box("t", "\u{2022}", .Fill, .Hug, v.style(ui.Style { font: font }))
             drw_ink(mut v, readable(c.pal.faint, f.ground, 4.5))
             v.decorative()
         }
         v.end(move lane)
         let lg = drw_line_gap(drw_block_pt(doc, b), b.kind)
-        let body = v.col("c", .Fill, .Hug, lg)
+        let body = v.open_col("c", ui.Box { w: .Fill, h: .Hug, gap: lg })
         drw_body(mut v, doc, b, f, c, press)
         v.end(move body)
         v.end(move row)
     } else {
         let lg = drw_line_gap(drw_block_pt(doc, b), b.kind)
-        let body = v.col("c", .Fill, .Hug, lg)
-        if indent > 0.0 || top > 0.0 { v.pad(ui.slab.Insets { left: indent, top, right: 0.0, bottom: 0.0 }) }
+        let body = v.open_col("c", ui.Box { w: .Fill, h: .Hug, gap: lg })
+        if indent > 0.0 || top > 0.0 { v_pad(mut v, ui.Insets { left: indent, top, right: 0.0, bottom: 0.0 }) }
         drw_body(mut v, doc, b, f, c, press)
         v.end(move body)
     }
@@ -1677,16 +1677,16 @@ priv fn drw_banded(a: Block, b: Block) -> bool { a.fill == b.fill && a.quote == 
 /// the block shows (its top space, bars, marker, band and lines) is inside that group. `press`
 /// is asked once for every segment of a link that may open; when it answers a message the
 /// segment is a button that sends it.
-pub fn draw_document<Msg>(mut v: ui.slab.View<Msg>, doc: Document, width: f32, dark: bool, press: fn(u32) -> Option<Msg>) {
+pub fn draw_document<Msg>(mut v: ui.View<Msg>, doc: Document, width: f32, dark: bool, press: fn(u32) -> Option<Msg>) {
     draw_faces(mut v, doc, width, dark, Faces {}, press)
 }
 
 /// `draw_document`, with italic text set in the faces the host registered (`Faces`).
-pub fn draw_faces<Msg>(mut v: ui.slab.View<Msg>, doc: Document, width: f32, dark: bool, faces: Faces, press: fn(u32) -> Option<Msg>) {
+pub fn draw_faces<Msg>(mut v: ui.View<Msg>, doc: Document, width: f32, dark: bool, faces: Faces, press: fn(u32) -> Option<Msg>) {
     let w: f32 = if width >= DRW_MIN_WIDTH { if width > DRW_MAX_WIDTH { DRW_MAX_WIDTH } else { width } } else { DRW_MIN_WIDTH }
     let c = DrwCtx { width: w, dark, pal: palette(dark), faces }
     let lists = DrwLists { w: [0.0; 9] }
-    let root = v.col("paper", .Fixed(w), .Hug, 0.0)
+    let root = v.open_col("paper", ui.Box { w: .Fixed(w), h: .Hug, gap: 0.0 })
     for i in 0..doc.blocks.len() {
         drw_block(mut v, doc, i, mut lists, c, press)
     }
@@ -1697,10 +1697,10 @@ pub fn draw_faces<Msg>(mut v: ui.slab.View<Msg>, doc: Document, width: f32, dark
 /// nothing in it.
 priv fn drw_block_ok(doc: Document, b: Block) -> bool { b.start <= b.end && b.end.to_u64() <= doc.text.len() }
 
-priv fn drw_block<Msg>(mut v: ui.slab.View<Msg>, doc: Document, i: u64, mut lists: DrwLists, c: DrwCtx, press: fn(u32) -> Option<Msg>) {
+priv fn drw_block<Msg>(mut v: ui.View<Msg>, doc: Document, i: u64, mut lists: DrwLists, c: DrwCtx, press: fn(u32) -> Option<Msg>) {
     let b = doc.blocks[i]
     if drw_blank(doc, b) {
-        let g = v.col_ix(i, .Fill, .Hug, 0.0)
+        let g = v.open_col_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 0.0 })
         v.end(move g)
         return
     }
@@ -1721,7 +1721,7 @@ priv fn drw_block<Msg>(mut v: ui.slab.View<Msg>, doc: Document, i: u64, mut list
     } else {
         0.0
     }
-    let g = v.col_ix(i, .Fill, .Hug, flat_lg)
+    let g = v.open_col_ix(i, ui.Box { w: .Fill, h: .Hug, gap: flat_lg })
     if drw_block_ok(doc, b) {
         let filled = has_color(b.fill)
         let side: f32 = if filled { 2.0 * DRW_BAND_X } else { 0.0 }
@@ -1751,10 +1751,10 @@ priv fn drw_block<Msg>(mut v: ui.slab.View<Msg>, doc: Document, i: u64, mut list
             head: false, pills: !drw_all_mono(doc, b.run_at, b.run_n), faces: c.faces, figure
         }
         if quote == 0 && depth == 0 && !filled {
-            if gap > 0.0 { v.pad(drw_top(gap)) }
+            if gap > 0.0 { v_pad(mut v, drw_top(gap)) }
             drw_body(mut v, doc, b, f, c, press)
         } else {
-            let row = v.row("r", .Fill, .Hug, 0.0)
+            let row = v.open_row("r", ui.Box { w: .Fill, h: .Hug, gap: 0.0 })
             for level in 1..quote + 1 {
                 drw_bar(mut v, doc, i, p, n, level, gap, step, c)
             }
@@ -1763,13 +1763,13 @@ priv fn drw_block<Msg>(mut v: ui.slab.View<Msg>, doc: Document, i: u64, mut list
                 let down = n > i && drw_banded(doc.blocks[n], b) && drw_block_ok(doc, doc.blocks[n])
                 let head: f32 = if up { 0.0 } else { DRW_BAND_R }
                 let foot: f32 = if down { 0.0 } else { DRW_BAND_R }
-                let col = v.col("b", .Fill, .Hug, 0.0)
+                let col = v.open_col("b", ui.Box { w: .Fill, h: .Hug, gap: 0.0 })
                 if !up && gap > 0.0 { v.spacer("g", .Fill, .Fixed(gap)) }
-                let sheet = v.col("f", .Fill, .Hug, 0.0)
+                let sheet = v.open_col("f", ui.Box { w: .Fill, h: .Hug, gap: 0.0 })
                 // Neighbours of one band keep the space between them inside it.
-                v.style(ui.slab.Style {
-                    fill_color: .Some(drw_color(f.ground)), radii: .Some(ui.CornerRadii { tl: head, tr: head, br: foot, bl: foot })
-                    pad: ui.slab.Insets {
+                v_style(mut v, ui.Style {
+                    bg: .Some(drw_color(f.ground)), radii: .Some(ui.CornerRadii { tl: head, tr: head, br: foot, bl: foot })
+                    pad: ui.Insets {
                         left: DRW_BAND_X, top: if up { gap } else { DRW_BAND_Y }, right: DRW_BAND_X, bottom: if down { 0.0 } else { DRW_BAND_Y }
                     }
                 })

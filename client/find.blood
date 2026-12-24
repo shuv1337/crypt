@@ -51,7 +51,6 @@ pub const FIND_QUERY_MAX: u64 = 1024
 pub const FIND_NAME_BYTES: u64 = 64
 
 /// A saved search: the name on its row and the words it searches for (the service's `SavedSplit`).
-@derive(Clone)
 pub struct SavedSearch {
     id: str = ""
     name: str = ""
@@ -59,7 +58,6 @@ pub struct SavedSearch {
 }
 
 /// One message a search found (the service's `MessageHit`).
-@derive(Clone)
 pub struct FindHit {
     /// The conversation it is in: its account and the conversation's id.
     key: Key = Key {}
@@ -74,7 +72,6 @@ pub struct FindHit {
 }
 
 /// How much of the inbox a saved search matches (the service's `SplitCount`).
-@derive(Clone)
 pub struct FindCount {
     id: str = ""
     total: u64 = 0
@@ -85,7 +82,6 @@ pub struct FindCount {
 }
 
 /// What a find request asks of the service.
-@derive(Clone)
 pub enum FindAsk {
     /// SearchMessages for the words in the menu; `more` goes on after the last hit loaded.
     Messages { more: bool }
@@ -105,7 +101,6 @@ pub enum FindAsk {
 }
 
 /// What the person does with search (`Act.Find`).
-@derive(Clone)
 pub enum FindOp {
     /// "Search messages": the command menu as the message search.
     Messages
@@ -316,7 +311,7 @@ pub fn find_plain(mode: PaletteMode) -> bool { mode is .Messages | .Saved }
 
 /// How wide a row's first words are set (palette.blood `pal_row`): a hit's sender keeps a
 /// column of its own; any other row's words hug.
-pub fn find_title_w(mode: PaletteMode) -> ui.slab.Len {
+pub fn find_title_w(mode: PaletteMode) -> ui.Sizing {
     if mode == PaletteMode.Messages { .Fixed(FIND_WHO_W) } else { .Hug }
 }
 
@@ -404,10 +399,14 @@ pub fn find_tick(mut s: Shell, now_ms: u64) -> bool {
 
 /// Whether a mail action is still to be written or answered. It was asked of the place on
 /// screen and is written for that place as it is sent, so the place stays until it has gone.
+priv fn find_is_mail_write(kind: ReqKind) -> bool {
+    kind is .Mail { .. } | .Bulk { .. } | .LaterSnooze { .. } | .ReplyDone { .. }
+}
+
 fn find_owed(s: Shell) -> bool {
-    if s.net.flying is .Some(r) && r.kind is .Mail { .. } { return true }
+    if s.net.flying is .Some(r) && find_is_mail_write(r.kind) { return true }
     for q in s.net.queue {
-        if q.kind is .Mail { .. } { return true }
+        if find_is_mail_write(q.kind) { return true }
     }
     false
 }
@@ -834,7 +833,7 @@ fn find_body(mut s: Shell, key: Key, message: str, data: std.json.Value) {
 
 /// Scrolls the conversation so the hit's message stands at the top of the pane, in the frame
 /// that has it unfolded (shell.blood `prepare`). True when the conversation moved.
-pub fn find_reveal(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell) -> bool needs { ui.WindowHost } {
+pub fn find_reveal(mut s: Shell, mut w: ui.Scene<Act>, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
     if !s.find.reveal { return false }
     s.find.reveal = false
     if !s.reader.open || s.draft.open { return false }
@@ -989,12 +988,9 @@ fn find_remove(mut s: Shell, id: str) {
 
 /// Z, or the notice's Undo (reduce.blood `red_undo`): a saved search just removed is back
 /// where it was, when nothing done since comes first. False when it is not this file's to undo.
-pub fn find_undo(mut s: Shell) -> bool {
+pub fn find_undo(mut s: Shell, floor: u64) -> bool {
     if !s.find.removed.on { return false }
-    // Newest first: a mail action made since, or a message in its hold, is taken back before it.
-    let i = s.undo.len()
-    while i > 0 && s.undo[i - 1].wanted { i -= 1 }
-    if i > 0 && s.undo[i - 1].ticket > s.find.removed.ticket { return false }
+    if s.find.removed.ticket < floor { return false }
     if s.net.held_send != 0 && s.net.held_ticket > s.find.removed.ticket { return false }
     let at = std.num.min<u64>(s.find.removed.at, s.find.saved.len())
     let back = s.find.removed.search.clone()

@@ -351,15 +351,15 @@ fn om_sure(s: Shell, mut rows: Vec<PaletteItem>) {
 /// is about one message, then the same column of rows, with the same pads and the window that
 /// follows the cursor, or one quiet line. `room` is how many row slots fit; the rows get what
 /// the banner leaves, one at least.
-pub fn outbox_rows(s: Shell, k: Look, room: u64, mut v: ui.slab.View<Act>) {
+pub fn outbox_rows(s: Shell, k: Look, room: u64, mut v: ui.View<Act>) {
     let taken = om_banner(s, k, mut v)
     let fit: u64 = if room > taken { room - taken } else { 1 }
     let n = s.palette.items.len()
-    let list = v.col("rows", .Fill, .Hug, 0.0)
-    v.pad(insets(ROW_INSET, ROW_INSET, ROW_INSET, 6.0))
+    let list = v.open_col("rows", ui.Box { w: .Fill, h: .Hug, gap: 0.0 })
+    paper.v_pad(mut v, insets(ROW_INSET, ROW_INSET, ROW_INSET, 6.0))
     if n == 0 {
-        let cell = v.col("none", .Fill, .Fixed(PALETTE_ROW_H), 0.0)
-        v.pad(insets(PAL_WORDS_X, 13.5, PAL_WORDS_X, 0.0))
+        let cell = v.open_col("none", ui.Box { w: .Fill, h: .Fixed(PALETTE_ROW_H), gap: 0.0 })
+        paper.v_pad(mut v, insets(PAL_WORDS_X, 13.5, PAL_WORDS_X, 0.0))
         line(mut v, "why", om_quiet(s), .Fill, LH_CONTROL, font(PT_CONTROL, ui.FACE_REGULAR), k.muted)
         v.end(move cell)
     } else {
@@ -456,7 +456,7 @@ fn om_said(item: PaletteItem, status: str) -> str {
 /// message stands, in that standing's tone, read as it is painted since it counts down; the
 /// status keeps its whole width and the detail, then the subject, give way to it. Any other
 /// row ends in its keys: Backspace as a keycap, a time as a quiet date.
-fn om_row(s: Shell, k: Look, item: PaletteItem, index: u64, under: bool, mut v: ui.slab.View<Act>) {
+fn om_row(s: Shell, k: Look, item: PaletteItem, index: u64, under: bool, mut v: ui.View<Act>) {
     let status = ""
     let mood = Mood.Quiet
     if om_message(s, item) is .Some(i) {
@@ -465,13 +465,13 @@ fn om_row(s: Shell, k: Look, item: PaletteItem, index: u64, under: bool, mut v: 
     }
     let f = font(PT_CONTROL, ui.FACE_REGULAR)
     let tone = if under { k.text } else { k.muted }
-    let cell = v.col_ix(index, .Fill, .Fixed(PALETTE_ROW_H), 0.0)
-    let box = v.stack("row", .Fill, .Fill)
+    let cell = v.open_col_ix(index, ui.Box { w: .Fill, h: .Fixed(PALETTE_ROW_H), gap: 0.0 })
+    let box = v.open_stack("row", ui.Box { w: .Fill, h: .Fill })
     let _ = hit(mut v, "pick", om_said(item, status), if under { k.sheet_lift } else { ui.Color.clear() }, k.sheet_lift,
         s.hover, R_SHEET_ROW, Act.PalettePick { index })
-    let words = v.aligned("words", .Fill, .Fill, 10.0, .Baseline)
+    let words = v.open_row("words", ui.Box { w: .Fill, h: .Fill, gap: 10.0, align: .Baseline })
     v.decorative()
-    v.pad(insets(PAL_WORDS_X, 13.5, 12.0, 0.0))
+    paper.v_pad(mut v, insets(PAL_WORDS_X, 13.5, 12.0, 0.0))
     if status.len() > 0 {
         // The status is whole wherever it fits beside the least the subject keeps; only a
         // longer one is cut. That choice leans wide, so a face that sets wider than guessed
@@ -485,12 +485,12 @@ fn om_row(s: Shell, k: Look, item: PaletteItem, index: u64, under: bool, mut v: 
         let rest = lead_w - std.num.min<f32>(title_w, lead_w) - 10.0
         let whole = om_wide(item.detail, PT_CONTROL) <= rest
         let part = om_part(if whole { item.detail.clone() } else { om_shorter(item.detail) }, PT_CONTROL, rest)
-        let lead = v.aligned("lead", .Fill, .Hug, 10.0, .Baseline)
+        let lead = v.open_row("lead", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Baseline })
         line(mut v, "title", item.title, .Hug, LH_CONTROL, f, tone)
         if part.len() > 0 { line(mut v, "detail", part, .Fill, LH_CONTROL, f, k.faint) }
         v.end(move lead)
         // A small line's own height: what does not fit is cut whole, never shown from its top.
-        let wide: ui.slab.Len = if cut { .Fixed(most) } else { .Hug }
+        let wide: ui.Sizing = if cut { .Fixed(most) } else { .Hug }
         line(mut v, "status", status, wide, OM_NOTE_LH, font_end(PT_META, ui.FACE_REGULAR), om_ink(k, mood, k.faint))
     } else {
         line(mut v, "title", item.title, .Hug, LH_CONTROL, f, tone)
@@ -588,7 +588,7 @@ fn om_note_lines(note: str, room: f32) -> u64 {
 /// nothing in it is pressed, and a screen reader hears it once, as one sentence. Its second
 /// line wraps rather than cut a failure's words. Returns the row slots it takes: none in the
 /// outbox itself, one as a rule, more when its second line needs them.
-fn om_banner(s: Shell, k: Look, mut v: ui.slab.View<Act>) -> u64 {
+fn om_banner(s: Shell, k: Look, mut v: ui.View<Act>) -> u64 {
     if s.palette.mode == PaletteMode.Outbox { return 0 }
     let a = om_about(s)
     let room = om_room(s)
@@ -599,14 +599,14 @@ fn om_banner(s: Shell, k: Look, mut v: ui.slab.View<Act>) -> u64 {
     let note_h = lines.to_f32() * OM_NOTE_LH + slack
     if head_h + note_h == 0.0 { return 0 }
     let tall = std.num.max<f32>(PALETTE_ROW_H, head_h + note_h + 2.0 * OM_ABOUT_PAD)
-    let box = v.col("about", .Fill, .Fixed(tall), 0.0)
-    v.pad(insets(ROW_INSET + PAL_WORDS_X, (tall - head_h - note_h) / 2.0, ROW_INSET + 12.0, 0.0))
+    let box = v.open_col("about", ui.Box { w: .Fill, h: .Fixed(tall), gap: 0.0 })
+    paper.v_pad(mut v, insets(ROW_INSET + PAL_WORDS_X, (tall - head_h - note_h) / 2.0, ROW_INSET + 12.0, 0.0))
     v.describe(0, om_about_said(a))
-    let words = v.col("words", .Fill, .Fill, 0.0)
+    let words = v.open_col("words", ui.Box { w: .Fill, h: .Fill, gap: 0.0 })
     v.decorative()
     if a.head.len() > 0 {
         let tail = om_part(a.tail, PT_CONTROL, room - std.num.min<f32>(om_wide(a.head, PT_CONTROL), room) - 10.0)
-        let first = v.aligned("first", .Fill, .Hug, 10.0, .Baseline)
+        let first = v.open_row("first", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Baseline })
         line(mut v, "head", a.head, .Hug, LH_ROW, font(PT_CONTROL, ui.FACE_MEDIUM), k.text)
         if tail.len() > 0 {
             let tone = if a.verb { k.muted } else { k.faint }
@@ -793,7 +793,7 @@ fn om_waiting(it: OutItem, now: i64, c: Clock, z: Vec<ZoneStep>) -> str {
         .Checking => "Checking whether it went"
         .Offline => "Waiting to send · offline"
         .SignIn => "Couldn't send · sign in to this account again"
-        .Storage => "Couldn't send · no space left on this Mac to keep it"
+        .Storage => "Couldn't send · no space left on this device to keep it"
         .Manual => "Waiting to send · it won't go by itself"
         .Refusing => om_again("Waiting to send · the server refused it", it, now, c, z)
         .RateLimited => om_again("Waiting to send · the server asked Crypt to slow down", it, now, c, z)
@@ -871,7 +871,7 @@ fn om_refused_any(kind: OutFault, reading: bool) -> str {
         .Closed => if reading { "Crypt's service stopped." } else { "No answer came. Check the outbox." }
         .Busy => "Crypt is busy. Try again in a moment."
         .Unread => if reading { "" } else { "Unreadable answer. Check the outbox." }
-        .Storage => if reading { "" } else { "Mail couldn't be saved on this Mac." }
+        .Storage => if reading { "" } else { "Mail couldn't be saved on this device." }
         _ => ""
     }
 }

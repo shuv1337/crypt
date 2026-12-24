@@ -247,7 +247,7 @@ fn rs_key(s: Shell, m: Metrics, index: u64) -> u64 {
 }
 
 /// The node declared with `id` among the nodes `from..to` of the frame the window holds.
-pub fn rs_find(w: ui.slab.Window<Act>, from: u64, to: u64, id: ui.Id) -> Option<u64> {
+pub fn rs_find(w: ui.Scene<Act>, from: u64, to: u64, id: ui.Id) -> Option<u64> {
     let stop = std.num.min<u64>(to, w.slab.v.decl.len())
     if from >= stop { return .None }
     for i in from..stop {
@@ -260,7 +260,7 @@ pub fn rs_find(w: ui.slab.Window<Act>, from: u64, to: u64, id: ui.Id) -> Option<
 /// of its marks' group, whose corner is the corner the part's `RsNode`, `RsLine` and `RsRect`
 /// are measured from. None when the frame doesn't hold it (the message is folded, or its
 /// document is not drawn).
-pub fn rs_origin(s: Shell, w: ui.slab.Window<Act>, m: Metrics, index: u64, part: u64) -> Option<ui.Rect> {
+pub fn rs_origin(s: Shell, w: ui.Scene<Act>, m: Metrics, index: u64, part: u64) -> Option<ui.Rect> {
     let .Some(found) = w.slab.v.decl.find(rd_message_id(s, m, index)) else { return .None }
     let box = found.to_u64()
     if box >= w.slab.v.decl.end.len() { return .None }
@@ -271,7 +271,7 @@ pub fn rs_origin(s: Shell, w: ui.slab.Window<Act>, m: Metrics, index: u64, part:
 
 /// The unfolded message whose document the window point `(x, y)` is in, where the
 /// conversation's scroll view shows it; none when the point is over anything else.
-fn rs_at(s: Shell, w: ui.slab.Window<Act>, m: Metrics, x: f32, y: f32) -> Option<u64> {
+fn rs_at(s: Shell, w: ui.Scene<Act>, m: Metrics, x: f32, y: f32) -> Option<u64> {
     let .Some(found) = w.slab.v.decl.find(rd_scroll_id(s, m)) else { return .None }
     let view = found.to_u64()
     let shown = w.slab.shown.presented.len()
@@ -306,7 +306,7 @@ fn rs_at(s: Shell, w: ui.slab.Window<Act>, m: Metrics, x: f32, y: f32) -> Option
 /// has is carried to the point. Anywhere else the selection goes. The window is given the
 /// press either way: a link under it is pressed as ever, and opens if it is let go without a
 /// drag.
-pub fn rs_press(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell, ev: ui.HostEvent) needs { ui.WindowHost } {
+pub fn rs_press(mut s: Shell, mut w: ui.Scene<Act>, mut sh: ui.Window, ev: ui.engine.HostEvent) needs { ui.WindowHost } {
     let x = ev.a.to_f32() / 16.0
     let y = ev.b.to_f32() / 16.0
     let had = s.reader.sel.on
@@ -314,7 +314,7 @@ pub fn rs_press(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell
     s.reader.sel.drag = false
     advance(mut s, mut w, ev.t_ns)
     let m = metrics(s)
-    let shift = ui.mac_mods(ev.mods).shift
+    let shift = ui.engine.mac_mods(ev.mods).shift
     let hit: Option<u32> = .None
     let index: u64 = 0
     let key: u64 = 0
@@ -366,7 +366,7 @@ pub fn rs_press(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell
 /// where it went down it is a drag: the window lets its own press go, so a link the drag
 /// began on or crosses is never followed, and the selection runs to the words under the
 /// pointer in the message it began in. True when the move was the selection's.
-pub fn rs_drag(mut s: Shell, mut w: ui.slab.Window<Act>, sh: ui.WindowShell, ev: ui.HostEvent) -> bool needs { ui.WindowHost } {
+pub fn rs_drag(mut s: Shell, mut w: ui.Scene<Act>, sh: ui.Window, ev: ui.engine.HostEvent) -> bool needs { ui.WindowHost } {
     if !s.reader.sel.held { return false }
     if !rs_valid(s) {
         s.reader.sel.held = false
@@ -382,7 +382,7 @@ pub fn rs_drag(mut s: Shell, mut w: ui.slab.Window<Act>, sh: ui.WindowShell, ev:
         if dx * dx + dy * dy < RS_SLOP * RS_SLOP { return false }
         s.reader.sel.drag = true
         advance(mut s, mut w, ev.t_ns)
-        w.input(mut s, ui.slab.Input.Cancel)
+        w.input(mut s, ui.Input.Cancel)
     }
     let index = s.reader.sel.msg
     let m = metrics(s)
@@ -555,7 +555,7 @@ fn rs_join(text: str, mut rects: Vec<RsRect>) {
 /// laid out first and the words are read again where they stand; the selection is kept to
 /// the words that are drawn, and its marks are made again. True when the window is to be
 /// drawn again.
-pub fn rs_sync(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell) -> bool needs { ui.WindowHost } {
+pub fn rs_sync(mut s: Shell, mut w: ui.Scene<Act>, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
     // A capture draws offscreen: nothing it is asked to copy reaches the pasteboard.
     s.reader.sel.quiet = sh.mode is .Headless { .. }
     if !s.reader.sel.on { return false }
@@ -658,14 +658,14 @@ fn rs_wash(k: Look) -> ui.Color {
 /// through. It is declared whether or not anything is selected, so the document's place in
 /// the frame never depends on a selection. The marks are painted only while they were made
 /// for the document as it is declared now: `stamp` is its memo's.
-pub fn rs_draw(s: Shell, k: Look, index: u64, part: u8, stamp: u64, mut v: ui.slab.View<Act>) {
-    let over = v.col("sel", .Fill, .Fill, 0.0)
+pub fn rs_draw(s: Shell, k: Look, index: u64, part: u8, stamp: u64, mut v: ui.View<Act>) {
+    let over = v.open_col("sel", ui.Box { w: .Fill, h: .Fill, gap: 0.0 })
     rs_paint(s, k, k, index, part, stamp, mut v)
     v.end(move over)
 }
 
 /// Those marks, on the group that is open: in `night`'s wash where the words stand on something dark.
-fn rs_paint(s: Shell, k: Look, night: Look, index: u64, part: u8, stamp: u64, mut v: ui.slab.View<Act>) {
+fn rs_paint(s: Shell, k: Look, night: Look, index: u64, part: u8, stamp: u64, mut v: ui.View<Act>) {
     if s.reader.sel.on && s.reader.sel.msg == index && index < s.reader.messages.len() && s.reader.messages[index].id == s.reader.sel.id && s.reader.sel.key == stamp && s.reader.sel.anchor != s.reader.sel.focus {
         let light = rs_wash(k)
         let dark = rs_wash(night)

@@ -1,5 +1,5 @@
 /// Where a wrapped paragraph's lines start (reader_selection.blood): once by layout's own
-/// greedy word and space rule (`ui.HostText.wrap`, `ct == false`) so the reader can check that
+/// greedy word and space rule (`ui.engine.HostText.wrap`, `ct == false`) so the reader can check that
 /// its measurements agree with the laid box, and once as CoreText's framesetter breaks the
 /// same UTF-8 bytes in that width (`ct == true`, or 0 when a break depends on shaping or a
 /// boundary this table leaves uncertain).
@@ -8,7 +8,7 @@ namespace crypt
 /// Pushes each wrapped line's first byte offset in `text` into `starts` (cleared first; the
 /// first line starts at 0) and returns the line count (`starts.len()`), or 0 with `starts`
 /// cleared in `ct` mode when the break positions cannot be told.
-pub fn rs_wrap(sh: ui.WindowShell, text: [u8], size_pt: f32, sc: f32, face: u8, width: f32, ct: bool, mut starts: Vec<u32>) -> u64 needs { ui.WindowHost } {
+pub fn rs_wrap(sh: ui.Window, text: [u8], size_pt: f32, sc: f32, face: u8, width: f32, ct: bool, mut starts: Vec<u32>) -> u64 needs { ui.WindowHost } {
     let lim = ui.nonneg_f32(width)
     if ct && !(lim > 0.0) {
         starts.clear()
@@ -31,9 +31,9 @@ pub fn rs_wrap(sh: ui.WindowShell, text: [u8], size_pt: f32, sc: f32, face: u8, 
     }
 }
 
-/// Width in points of `text[lo..hi]`, mirroring `ui.HostText`'s span measurement (`7.8 * sc`
+/// Width in points of `text[lo..hi]`, mirroring `ui.engine.HostText`'s span measurement (`7.8 * sc`
 /// per UTF-8 lead byte when the host has no positive answer).
-fn rsw_measure(sh: ui.WindowShell, text: [u8], lo: u64, hi: u64, size_pt: f32, sc: f32, face: u8) -> f32 needs { ui.WindowHost } {
+fn rsw_measure(sh: ui.Window, text: [u8], lo: u64, hi: u64, size_pt: f32, sc: f32, face: u8) -> f32 needs { ui.WindowHost } {
     let n = text.len
     let a = if lo <= n { lo } else { n }
     let b = if hi <= n { hi } else { n }
@@ -96,7 +96,7 @@ fn rsw_break_spaces(
 
 /// `host_place_word` with line-start recording for `text[w0..w1]`.
 fn rsw_place_word(
-    sh: ui.WindowShell,
+    sh: ui.Window,
     text: [u8],
     size_pt: f32,
     sc: f32,
@@ -141,9 +141,9 @@ fn rsw_place_word(
     cur_w = prev_w
 }
 
-/// `ui.HostText.wrap` over `text`, recording each line's start byte in `starts`.
+/// `ui.engine.HostText.wrap` over `text`, recording each line's start byte in `starts`.
 fn rsw_layout(
-    sh: ui.WindowShell,
+    sh: ui.Window,
     text: [u8],
     size_pt: f32,
     sc: f32,
@@ -342,7 +342,7 @@ fn rsw_has_uncertain(text: [u8], w0: u64, w1: u64) -> bool {
 /// when none does. With `with_prefix`, tests `!(prefix_w + measure(w0..b) > lim)`; otherwise
 /// tests `measure(start..b) <= lim`.
 fn rsw_last_break_fit(
-    sh: ui.WindowShell,
+    sh: ui.Window,
     text: [u8],
     w0: u64,
     start: u64,
@@ -388,7 +388,7 @@ fn rsw_last_break_fit(
 /// rule, pushing any continuation line starts into `starts` and updating `cur_w`. False when an
 /// overlong piece contains an uncertain edge.
 fn rsw_ct_word_start(
-    sh: ui.WindowShell,
+    sh: ui.Window,
     text: [u8],
     w0: u64,
     seg0: u64,
@@ -443,7 +443,7 @@ fn rsw_ct_word_start(
 /// Breaks one newline-free span `text[p0..p1]` under CoreText's greedy rule, pushing wrapped
 /// line starts after `p0` into `starts`. False when any break decision cannot be told.
 fn rsw_ct_line(
-    sh: ui.WindowShell,
+    sh: ui.Window,
     text: [u8],
     p0: u64,
     p1: u64,
@@ -531,7 +531,7 @@ fn rsw_ct_line(
 /// CoreText line-start solver over `text`: returns `starts.len()` on success, or 0 with
 /// `starts` cleared when `!(lim > 0.0)` or any break is uncertain.
 fn rsw_ct(
-    sh: ui.WindowShell,
+    sh: ui.Window,
     text: [u8],
     size_pt: f32,
     sc: f32,

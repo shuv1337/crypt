@@ -121,7 +121,7 @@ pub struct cal_Stamp {
 }
 
 /// A time as the file gives it.
-@derive(Eq, Clone)
+@derive(Eq)
 pub struct cal_When {
     /// The instant in UTC milliseconds for `Utc` and `Zone`. For `Date`, `Floating` and
     /// `Unplaced` the wall time read as if it were UTC (a date is its midnight): nominal, to be
@@ -136,20 +136,20 @@ pub struct cal_When {
 }
 
 /// A time read from one property: where it lies, and its date and clock as written.
-@derive(Eq, Clone)
+@derive(Eq)
 pub struct cal_Timed {
     at: cal_When
     civil: cal_Civil
 }
 
 /// The organizer: their name (CN) and address (without "mailto:").
-@derive(Eq, Clone)
+@derive(Eq)
 pub struct cal_Person {
     name: str
     address: str
 }
 
-@derive(Eq, Clone)
+@derive(Eq)
 pub struct cal_Attendee {
     name: str
     address: str
@@ -162,7 +162,7 @@ pub struct cal_Attendee {
     rsvp: bool = false
 }
 
-@derive(Eq, Clone)
+@derive(Eq)
 pub struct cal_Recurrence {
     /// The RRULE as written.
     rule: str
@@ -177,7 +177,7 @@ pub struct cal_Recurrence {
 }
 
 /// One event of a calendar file.
-@derive(Eq, Clone)
+@derive(Eq)
 pub struct cal_Invitation {
     method: cal_Method
     /// The METHOD as written, uppercased, when `method` is `Other`; "" otherwise.
@@ -214,7 +214,7 @@ pub struct cal_Invitation {
 
 /// One event of one calendar file of one message of an account, as the store sees it: what
 /// tells versions of the same event apart (`cal_current`).
-@derive(Eq, Clone)
+@derive(Eq)
 pub struct cal_Seen {
     /// The conversation and the message that carry the file.
     thread: str
@@ -235,14 +235,14 @@ pub struct cal_Seen {
 }
 
 /// One parameter of a content line: its name uppercased, its value unquoted.
-@derive(Eq, Clone)
+@derive(Eq)
 pub struct cal_Param {
     name: str
     value: str
 }
 
 /// One property (content line): its name uppercased, its parameters, and its value as written.
-@derive(Eq, Clone)
+@derive(Eq)
 pub struct cal_Prop {
     name: str
     params: Vec<cal_Param>
@@ -251,7 +251,7 @@ pub struct cal_Prop {
 
 /// One STANDARD or DAYLIGHT observance of a VTIMEZONE as read: its properties, and their lines
 /// as written (unfolded), to repeat in a reply.
-@derive(Eq, Clone)
+@derive(Eq)
 pub struct cal_RawObs {
     daylight: bool
     props: Vec<cal_Prop> = []
@@ -259,7 +259,7 @@ pub struct cal_RawObs {
 }
 
 /// One VTIMEZONE as read.
-@derive(Eq, Clone)
+@derive(Eq)
 pub struct cal_RawZone {
     /// Its TZID (the first one), control characters dropped, at most 256 bytes; "" for none.
     tzid: str = ""

@@ -1,0 +1,53 @@
+/// Parsed lifecycle status of the open draft so logic never branches on UI prose.
+namespace crypt
+
+@derive(Copy, Eq)
+pub enum DraftStatus {
+    Empty
+    Saving
+    NotSaved
+    Saved
+    SavedLocal
+    SavedRemote
+    PendingSync
+    WaitingSave
+    Unconfirmed
+    Conflict
+    DeletedElsewhere
+    SentElsewhere
+}
+
+pub fn DraftStatus.label(s: DraftStatus) -> str {
+    match s {
+        .Empty => ""
+        .Saving => "Saving…"
+        .NotSaved => "Not saved"
+        .Saved => "Saved"
+        .SavedLocal => "Saved locally"
+        .SavedRemote => "Saved on server"
+        .PendingSync => "Waiting to sync"
+        .WaitingSave => "Waiting to save"
+        .Unconfirmed => "Server save unconfirmed"
+        .Conflict => "Changed elsewhere"
+        .DeletedElsewhere => "Deleted elsewhere"
+        .SentElsewhere => "Sent elsewhere"
+    }
+}
+
+pub fn DraftStatus.elsewhere(s: DraftStatus) -> bool {
+    s is .Conflict | .SentElsewhere | .DeletedElsewhere
+}
+
+fn wire_status(server: std.json.Value) -> DraftStatus {
+    let value = wire_string(server)
+    if value == "Pending" { return .PendingSync }
+    if value == "Saving" { return .Saving }
+    if value == "DeletedElsewhere" { return .DeletedElsewhere }
+    if value == "SentElsewhere" { return .SentElsewhere }
+    if !(field(server, "Saved") is .Null) { return .SavedRemote }
+    if !(field(server, "Off") is .Null) { return .SavedLocal }
+    if word(field(server, "Waiting"), "reason") == "checking" { return .Unconfirmed }
+    if value == "Waiting" || !(field(server, "Waiting") is .Null) { return .WaitingSave }
+    if value == "Conflict" || !(field(server, "Conflict") is .Null) { return .Conflict }
+    .Saved
+}

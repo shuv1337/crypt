@@ -210,74 +210,74 @@ pub fn metrics(s: Shell) -> Metrics {
     Metrics { band_extra, nav, width, height, tray, split, list_shown, list, reader_shown: reading || split, reader }
 }
 
-pub fn font(pt: f32, face: u8) -> ui.slab.Font { ui.slab.Font.sized(pt, ui_face(face)) }
+pub fn font(pt: f32, face: u8) -> ui.Font { ui.Font.sized(pt, ui_face(face)) }
 
-pub fn font_end(pt: f32, face: u8) -> ui.slab.Font { ui.slab.Font.aligned(pt, ui_face(face), ui.TextAlign.Right) }
+pub fn font_end(pt: f32, face: u8) -> ui.Font { ui.Font.aligned(pt, ui_face(face), ui.TextAlign.Right) }
 
-pub fn font_mid(pt: f32, face: u8) -> ui.slab.Font { ui.slab.Font.aligned(pt, ui_face(face), ui.TextAlign.Center) }
+pub fn font_mid(pt: f32, face: u8) -> ui.Font { ui.Font.aligned(pt, ui_face(face), ui.TextAlign.Center) }
 
-pub fn insets(left: f32, top: f32, right: f32, bottom: f32) -> ui.slab.Insets {
-    ui.slab.Insets { left, top, right, bottom }
+pub fn insets(left: f32, top: f32, right: f32, bottom: f32) -> ui.Insets {
+    ui.Insets { left, top, right, bottom }
 }
 
 /// Colours the text node declared last. `View.style` replaces a node's style (it keeps only its
 /// pad and clip), so call this on text and icon leaves alone.
-pub fn ink(mut v: ui.slab.View<Act>, color: ui.Color) {
-    v.style(ui.slab.Style { ink_color: .Some(color) })
+pub fn ink(mut v: ui.View<Act>, color: ui.Color) {
+    paper.v_style(mut v, ui.Style { color: .Some(color) })
 }
 
 /// A short label that hugs its words.
-pub fn label(mut v: ui.slab.View<Act>, key: str, text: str, f: ui.slab.Font, color: ui.Color) {
+pub fn label(mut v: ui.View<Act>, key: str, text: str, f: ui.Font, color: ui.Color) {
     if emoji_in(text) {
         emoji_line(mut v, key, text, .Hug, .Hug, f, color)
         return
     }
-    v.text_box(key, text, .Hug, .Hug, f)
+    v.text_box(key, text, .Hug, .Hug, v.style(ui.Style { font: f }))
     ink(mut v, color)
 }
 
 /// One line that never wraps into view: `w` wide and `h` tall, with what doesn't fit cut at a
 /// word. Every sender, subject, preview, name and address goes through this, since the toolkit
 /// wraps long text instead of cutting it.
-pub fn line(mut v: ui.slab.View<Act>, key: str, text: str, w: ui.slab.Len, h: f32, f: ui.slab.Font, color: ui.Color) {
+pub fn line(mut v: ui.View<Act>, key: str, text: str, w: ui.Sizing, h: f32, f: ui.Font, color: ui.Color) {
     if emoji_in(text) {
         emoji_line(mut v, key, text, w, .Fixed(h), f, color)
         return
     }
-    let cell = v.col(key, w, .Fixed(h), 0.0)
-    v.style(ui.slab.Style { clip_children: true })
-    v.text_box("t", text, .Fill, .Hug, f)
+    let cell = v.open_col(key, ui.Box { w: w, h: .Fixed(h), gap: 0.0 })
+    paper.v_style(mut v, ui.Style { clip_children: true })
+    v.text_box("t", text, .Fill, .Hug, v.style(ui.Style { font: f }))
     ink(mut v, color)
     v.end(move cell)
 }
 
 /// The same square art slot on every desktop.
-pub fn symbol(mut v: ui.slab.View<Act>, key: str, name: str, box_pt: f32, pt: f32, color: ui.Color) {
+pub fn symbol(mut v: ui.View<Act>, key: str, name: str, box_pt: f32, pt: f32, color: ui.Color) {
     if std.os.macos() {
-        v.sf_symbol(key, name, box_pt, pt, ui.FACE_REGULAR, .Color { color })
+        v.icon(key, name, ui.Size { w: box_pt, h: box_pt }, ui.IconSpec { kind: .Symbol, weight: ui.FACE_REGULAR, pt_size: pt, tint: .Color { color } })
         return
     }
     let stroke = ui.canvas.StrokeStyle { width: std.num.max<f32>(1.15, pt * 0.092), ink: color }
     let mark = DeskMark { name: name.clone(), origin: (box_pt - pt) * 0.5, scale: pt / 20.0, stroke }
-    v.canvas(key, ui.slab.Size { w: box_pt, h: box_pt }, mark, desk_mark)
+    v.canvas_static(key, ui.Size { w: box_pt, h: box_pt }, |mut c| { c = desk_mark(mark, mut c) })
 }
 
 /// A one-point hairline across the open column.
-pub fn rule(mut v: ui.slab.View<Act>, key: str, color: ui.Color) {
+pub fn rule(mut v: ui.View<Act>, key: str, color: ui.Color) {
     v.spacer(key, .Fill, .Fixed(1.0))
-    v.style(ui.slab.Style { fill_color: .Some(color) })
+    paper.v_style(mut v, ui.Style { bg: .Some(color) })
 }
 
 /// The whole box of the open stack as one press target under decorative content: declare this
 /// first in a `v.stack`, then the content in a group marked `v.decorative()`. `lit` is
 /// `s.hover` (the control under the pointer), `rest` and `hover` its two fills, `name` what a
 /// screen reader says. Returns the control's id, to compare with `s.hover` or `s.focus`.
-pub fn hit(mut v: ui.slab.View<Act>, key: str, name: str, rest: ui.Color, hover: ui.Color, lit: ui.Id,
+pub fn hit(mut v: ui.View<Act>, key: str, name: str, rest: ui.Color, hover: ui.Color, lit: ui.Id,
     radius: f32, move msg: Act) -> ui.Id {
-    v.button_box(key, "", .Fill, .Fill, ui.slab.Font.body(), move msg)
+    v.button_box(key, "", .Fill, .Fill, v.style(ui.Style { font: ui.Font.body() }), move msg)
     let id = v.last_id()
-    v.style(ui.slab.Style {
-        fill_color: .Some(if id == lit { hover } else { rest }), ink_color: .Some(ui.Color.clear())
+    paper.v_style(mut v, ui.Style {
+        bg: .Some(if id == lit { hover } else { rest }), color: .Some(ui.Color.clear())
         radius, focus_for: id
     })
     v.describe(0, name)
@@ -285,9 +285,9 @@ pub fn hit(mut v: ui.slab.View<Act>, key: str, name: str, rest: ui.Color, hover:
 }
 
 /// Tier 1: the tray. Apply to the tray's own container.
-pub fn tray_style(k: Look) -> ui.slab.Style {
-    ui.slab.Style {
-        fill_color: .Some(k.tray), border_w: 1.0, border_color: .Some(k.tray_edge), radius: R_TRAY
+pub fn tray_style(k: Look) -> ui.Style {
+    ui.Style {
+        bg: .Some(k.tray), border_w: 1.0, border: .Some(k.tray_edge), radius: R_TRAY
         clip_children: true
         shadow_blur: if k.dark { 0.0 } else { 2.0 }, shadow_dy: if k.dark { 0.0 } else { 1.0 }
         shadow_alpha: if k.dark { 0.0 } else { 0.05 }
@@ -295,10 +295,10 @@ pub fn tray_style(k: Look) -> ui.slab.Style {
 }
 
 /// Tier 2: what floats over the tray and takes no keys (the notice).
-pub fn float_style(k: Look) -> ui.slab.Style {
-    ui.slab.Style {
+pub fn float_style(k: Look) -> ui.Style {
+    ui.Style {
         overlay: true, blocks_input: true
-        fill_color: .Some(k.float), border_w: 1.0, border_color: .Some(k.float_edge), radius: R_FLOAT
+        bg: .Some(k.float), border_w: 1.0, border: .Some(k.float_edge), radius: R_FLOAT
         clip_children: true
         shadow_blur: 28.0, shadow_dy: 10.0, shadow_alpha: if k.dark { 0.42 } else { 0.10 }
     }
@@ -306,10 +306,10 @@ pub fn float_style(k: Look) -> ui.slab.Style {
 
 /// Tier 3: what takes the keys (the command menu, the folders, settings). Apply to the sheet's
 /// own container inside a `sheet_layer`.
-pub fn sheet_style(k: Look) -> ui.slab.Style {
-    ui.slab.Style {
+pub fn sheet_style(k: Look) -> ui.Style {
+    ui.Style {
         overlay: true, blocks_input: true
-        fill_color: .Some(k.sheet), border_w: 1.0, border_color: .Some(k.sheet_edge), radius: R_SHEET
+        bg: .Some(k.sheet), border_w: 1.0, border: .Some(k.sheet_edge), radius: R_SHEET
         clip_children: true
         shadow_blur: 72.0, shadow_dy: 28.0, shadow_alpha: if k.dark { 0.56 } else { 0.17 }
     }
@@ -318,33 +318,33 @@ pub fn sheet_style(k: Look) -> ui.slab.Style {
 /// The modal layer a sheet stands in: a window-sized stack on the overlay layer that dims and
 /// blocks the tiers under it. Declare it as a direct child of the root stack, put a `hit` in it
 /// that closes the sheet, then the sheet. Close it with `v.end`.
-pub fn sheet_layer(mut v: ui.slab.View<Act>, key: str, k: Look) -> ui.slab.Group {
-    let layer = v.stack(key, .Fill, .Fill)
-    v.style(ui.slab.Style { overlay: true, blocks_input: true, fill_color: .Some(k.scrim) })
+pub fn sheet_layer(mut v: ui.View<Act>, key: str, k: Look) -> ui.Group {
+    let layer = v.open_stack(key, ui.Box { w: .Fill, h: .Fill })
+    paper.v_style(mut v, ui.Style { overlay: true, blocks_input: true, bg: .Some(k.scrim) })
     layer
 }
 
 /// A well: what is typed in or slides. `floor` is `k.well_canvas`, `k.well_tray` or `k.well_sheet`
 /// by the ground it is cut into.
-pub fn well_style(k: Look, floor: ui.Color, radius: f32) -> ui.slab.Style {
-    ui.slab.Style { fill_color: .Some(floor), border_w: 1.0, border_color: .Some(k.well_edge), radius }
+pub fn well_style(k: Look, floor: ui.Color, radius: f32) -> ui.Style {
+    ui.Style { bg: .Some(floor), border_w: 1.0, border: .Some(k.well_edge), radius }
 }
 
 /// A key: what is pressed. `lit` is whether the pointer is on it, `down` whether it is held.
-pub fn key_style(k: Look, lit: bool, down: bool, radius: f32) -> ui.slab.Style {
+pub fn key_style(k: Look, lit: bool, down: bool, radius: f32) -> ui.Style {
     let face = if down { k.key_press } else if lit { k.key_hover } else { k.key }
-    ui.slab.Style {
-        fill_color: .Some(face), border_w: 1.0, border_color: .Some(k.key_edge), radius
-        ink_color: .Some(k.text)
+    ui.Style {
+        bg: .Some(face), border_w: 1.0, border: .Some(k.key_edge), radius
+        color: .Some(k.text)
         shadow_blur: 1.5, shadow_dy: 1.0, shadow_alpha: if k.dark { 0.5 } else { 0.11 }
     }
 }
 
 /// A surface's one solid action (Send).
-pub fn primary_style(k: Look, lit: bool, radius: f32) -> ui.slab.Style {
-    ui.slab.Style {
-        fill_color: .Some(k.primary), border_w: 1.0, border_color: .Some(if lit { k.muted } else { k.key_edge }), radius
-        ink_color: .Some(k.on_primary)
+pub fn primary_style(k: Look, lit: bool, radius: f32) -> ui.Style {
+    ui.Style {
+        bg: .Some(k.primary), border_w: 1.0, border: .Some(if lit { k.muted } else { k.key_edge }), radius
+        color: .Some(k.on_primary)
         shadow_blur: 1.5, shadow_dy: 1.0, shadow_alpha: if k.dark { 0.5 } else { 0.11 }
     }
 }
@@ -363,30 +363,30 @@ fn cap_title(text: str) -> str {
 }
 
 /// A keycap ("⌘", "K", "Esc") at a letter's size. Decorative: it takes no input.
-pub fn keycap(mut v: ui.slab.View<Act>, key: str, text: str, k: Look) {
-    let cap = v.aligned(key, .Hug, .Fixed(20.0), 0.0, .Center)
-    v.style(ui.slab.Style {
-        fill_color: .Some(k.key), border_w: 1.0, border_color: .Some(k.key_edge), radius: R_KEYCAP
-        pad: ui.slab.Insets.xy(6.0, 0.0)
+pub fn keycap(mut v: ui.View<Act>, key: str, text: str, k: Look) {
+    let cap = v.open_row(key, ui.Box { w: .Hug, h: .Fixed(20.0), gap: 0.0, align: .Center })
+    paper.v_style(mut v, ui.Style {
+        bg: .Some(k.key), border_w: 1.0, border: .Some(k.key_edge), radius: R_KEYCAP
+        pad: ui.Insets.xy(6.0, 0.0)
     })
-    v.text_box("t", cap_title(text), .Hug, .Hug, font(PT_SMALL, ui.FACE_MEDIUM))
+    v.text_box("t", cap_title(text), .Hug, .Hug, v.style(ui.Style { font: font(PT_SMALL, ui.FACE_MEDIUM) }))
     ink(mut v, k.muted)
     v.end(move cap)
 }
 
 /// A labelled key the pointer presses (band and sheet buttons): `label` on a key face, `height`
 /// tall, hugging its words and vertically centred on one line. Returns its id.
-pub fn key_button(mut v: ui.slab.View<Act>, key: str, text: str, height: f32, s: Shell, move msg: Act) -> ui.Id {
+pub fn key_button(mut v: ui.View<Act>, key: str, text: str, height: f32, s: Shell, move msg: Act) -> ui.Id {
     key_button_in(mut v, key, text, height, s, s.look(), move msg)
 }
 
 /// `key_button` in the look `k`: the reader's may not be the app's (pane_tone.blood).
-pub fn key_button_in(mut v: ui.slab.View<Act>, key: str, text: str, height: f32, s: Shell, k: Look, move msg: Act) -> ui.Id {
-    v.button_box(key, text, .Hug, .Fixed(height), font_mid(PT_CONTROL, ui.FACE_MEDIUM), move msg)
+pub fn key_button_in(mut v: ui.View<Act>, key: str, text: str, height: f32, s: Shell, k: Look, move msg: Act) -> ui.Id {
+    v.button_box(key, text, .Hug, .Fixed(height), v.style(ui.Style { font: font_mid(PT_CONTROL, ui.FACE_MEDIUM) }), move msg)
     let id = v.last_id()
     let y = ui.nonneg_f32((height - LH_CONTROL) / 2.0)
     let st = key_style(k, id == s.hover, id == s.press, R_KEY)
-    v.style(ui.slab.Style { pad: ui.slab.Insets.xy(12.0, y), focus_for: id, ..st })
+    paper.v_style(mut v, ui.Style { pad: ui.Insets.xy(12.0, y), focus_for: id, ..st })
     id
 }
 
@@ -400,7 +400,7 @@ fn keycap_in_key(ix: u64) -> str {
 }
 
 /// A compact keycap nested inside a button's face, using flat opaque surface tokens.
-fn keycap_in(mut v: ui.slab.View<Act>, key: str, text: str, k: Look, primary: bool) {
+fn keycap_in(mut v: ui.View<Act>, key: str, text: str, k: Look, primary: bool) {
     let fill = if primary {
         if k.dark { k.key } else { rgb(0x2c2c2c) }
     } else if k.dark {
@@ -418,20 +418,20 @@ fn keycap_in(mut v: ui.slab.View<Act>, key: str, text: str, k: Look, primary: bo
     } else {
         k.muted
     }
-    let cap = v.aligned(key, .Hug, .Fixed(18.0), 0.0, .Center)
-    v.style(ui.slab.Style {
-        fill_color: .Some(fill), border_w: 1.0, border_color: .Some(edge), radius: 4.0
-        pad: ui.slab.Insets.xy(5.0, 0.0)
+    let cap = v.open_row(key, ui.Box { w: .Hug, h: .Fixed(18.0), gap: 0.0, align: .Center })
+    paper.v_style(mut v, ui.Style {
+        bg: .Some(fill), border_w: 1.0, border: .Some(edge), radius: 4.0
+        pad: ui.Insets.xy(5.0, 0.0)
     })
-    v.text_box("t", cap_title(text), .Hug, .Hug, font(11.0, ui.FACE_MEDIUM))
+    v.text_box("t", cap_title(text), .Hug, .Hug, v.style(ui.Style { font: font(11.0, ui.FACE_MEDIUM) }))
     ink(mut v, fg)
     v.end(move cap)
 }
 
-fn keycaps_inline(mut v: ui.slab.View<Act>, caps: str, k: Look, primary: bool) {
+fn keycaps_inline(mut v: ui.View<Act>, caps: str, k: Look, primary: bool) {
     let n = caps.len()
     if n == 0 { return }
-    let row = v.aligned("caps", .Hug, .Fixed(18.0), 3.0, .Center)
+    let row = v.open_row("caps", ui.Box { w: .Hug, h: .Fixed(18.0), gap: 3.0, align: .Center })
     let lo: u64 = 0
     let made: u64 = 0
     for i in 0..n + 1 {
@@ -446,21 +446,21 @@ fn keycaps_inline(mut v: ui.slab.View<Act>, caps: str, k: Look, primary: bool) {
     v.end(move row)
 }
 
-fn cap_button(mut v: ui.slab.View<Act>, key: str, text: str, height: f32, pad_x: f32, caps: str, primary: bool, s: Shell, k: Look, move msg: Act) -> ui.Id {
-    let box = v.stack(key, .Hug, .Fixed(height))
-    v.button_box("hit", "", .Fill, .Fill, ui.slab.Font.body(), move msg)
+fn cap_button(mut v: ui.View<Act>, key: str, text: str, height: f32, pad_x: f32, caps: str, primary: bool, s: Shell, k: Look, move msg: Act) -> ui.Id {
+    let box = v.open_stack(key, ui.Box { w: .Hug, h: .Fixed(height) })
+    v.button_box("hit", "", .Fill, .Fill, v.style(ui.Style { font: ui.Font.body() }), move msg)
     let id = v.last_id()
     let st = if primary { primary_style(k, id == s.hover, R_KEY) } else { key_style(k, id == s.hover, id == s.press, R_KEY) }
-    v.style(ui.slab.Style { ink_color: .Some(ui.Color.clear()), focus_for: id, ..st })
+    paper.v_style(mut v, ui.Style { color: .Some(ui.Color.clear()), focus_for: id, ..st })
     v.describe(0, text)
-    let row = v.aligned("row", .Hug, .Fill, 8.0, .Center)
+    let row = v.open_row("row", ui.Box { w: .Hug, h: .Fill, gap: 8.0, align: .Center })
     v.decorative()
     let right = if pad_x > 4.0 { pad_x - 4.0 } else { pad_x }
-    v.pad(insets(pad_x, 0.0, right, 0.0))
+    paper.v_pad(mut v, insets(pad_x, 0.0, right, 0.0))
     let weight = if primary { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }
     let fg = if primary { k.on_primary } else { k.text }
-    v.text_box("label", text, .Hug, .Fixed(LH_ROW), font(PT_CONTROL, weight))
-    v.style(ui.slab.Style { ink_color: .Some(fg), pad: insets(0.0, 0.0, 0.5, 0.0) })
+    v.text_box("label", text, .Hug, .Fixed(LH_ROW), v.style(ui.Style { font: font(PT_CONTROL, weight) }))
+    paper.v_style(mut v, ui.Style { color: .Some(fg), pad: insets(0.0, 0.0, 0.5, 0.0) })
     keycaps_inline(mut v, caps, k, primary)
     v.end(move row)
     v.end(move box)
@@ -468,17 +468,17 @@ fn cap_button(mut v: ui.slab.View<Act>, key: str, text: str, height: f32, pad_x:
 }
 
 /// A secondary key with optional space-separated shortcut caps nested inside its right edge.
-pub fn key_button_caps(mut v: ui.slab.View<Act>, key: str, text: str, height: f32, pad_x: f32, caps: str, s: Shell, move msg: Act) -> ui.Id {
+pub fn key_button_caps(mut v: ui.View<Act>, key: str, text: str, height: f32, pad_x: f32, caps: str, s: Shell, move msg: Act) -> ui.Id {
     key_button_caps_in(mut v, key, text, height, pad_x, caps, s, s.look(), move msg)
 }
 
 /// `key_button_caps` in the look `k`.
-pub fn key_button_caps_in(mut v: ui.slab.View<Act>, key: str, text: str, height: f32, pad_x: f32, caps: str, s: Shell, k: Look, move msg: Act) -> ui.Id {
+pub fn key_button_caps_in(mut v: ui.View<Act>, key: str, text: str, height: f32, pad_x: f32, caps: str, s: Shell, k: Look, move msg: Act) -> ui.Id {
     if caps.len() == 0 {
         let id = key_button_in(mut v, key, text, height, s, k, move msg)
         if pad_x != 12.0 {
             let y = ui.nonneg_f32((height - LH_CONTROL) / 2.0)
-            v.pad(ui.slab.Insets.xy(pad_x, y))
+            paper.v_pad(mut v, ui.Insets.xy(pad_x, y))
         }
         return id
     }
@@ -486,14 +486,14 @@ pub fn key_button_caps_in(mut v: ui.slab.View<Act>, key: str, text: str, height:
 }
 
 /// A primary solid button with optional space-separated shortcut caps nested inside its right edge.
-pub fn primary_button_caps(mut v: ui.slab.View<Act>, key: str, text: str, height: f32, pad_x: f32, caps: str, s: Shell, move msg: Act) -> ui.Id {
+pub fn primary_button_caps(mut v: ui.View<Act>, key: str, text: str, height: f32, pad_x: f32, caps: str, s: Shell, move msg: Act) -> ui.Id {
     if caps.len() == 0 {
         let k = s.look()
-        v.button_box(key, text, .Hug, .Fixed(height), font_mid(PT_CONTROL, ui.FACE_SEMIBOLD), move msg)
+        v.button_box(key, text, .Hug, .Fixed(height), v.style(ui.Style { font: font_mid(PT_CONTROL, ui.FACE_SEMIBOLD) }), move msg)
         let id = v.last_id()
         let y = ui.nonneg_f32((height - LH_CONTROL) / 2.0)
         let solid = primary_style(k, id == s.hover, R_KEY)
-        v.style(ui.slab.Style { pad: insets(pad_x, y, pad_x, y), focus_for: id, ..solid })
+        paper.v_style(mut v, ui.Style { pad: insets(pad_x, y, pad_x, y), focus_for: id, ..solid })
         return id
     }
     cap_button(mut v, key, text, height, pad_x, caps, true, s, s.look(), move msg)

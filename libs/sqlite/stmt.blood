@@ -1,0 +1,240 @@
+/// A linear prepared statement owns its row state; getters never escape a raw row handle.
+namespace sqlite;
+
+/// SQLite's `SQLITE_RANGE`: a bind parameter index outside `1..=stmt.parameter_count`.
+priv const SQLITE_RANGE: i32 = 25;
+
+pub enum Value {
+    Null,
+    Int { value: i64 },
+    UInt { value: u64 },
+    Real { value: f64 },
+    Bool { value: bool },
+    Text { value: str },
+    Blob { value: std.Vec<u8> },
+}
+
+pub linear struct Stmt {
+    priv raw: u64,
+    priv db_raw: u64,
+}
+
+/// Prepares `sql` on connection `raw`; the companion keeps `Stmt`'s fields sealed.
+priv fn prepare_stmt(raw: u64, sql: str) -> Stmt needs { SqliteSys } fails { SqliteError } {
+    Stmt { raw: prepare_sql(raw, sql)?, db_raw: raw }
+}
+
+/// Prepares a strictly read-only statement, rejecting non-authorizer writes like `VACUUM`.
+priv fn prepare_read_stmt(raw: u64, sql: str) -> Stmt needs { SqliteSys } fails { SqliteError } {
+    let st: u64 = prepare_sql(raw, sql)?;
+    if SqliteSys.stmt_readonly(st) == 0i32 {
+        let _ = SqliteSys.finalize(st);
+        fail own_error(ErrorKind.ReadOnly, "statement is not read-only")
+    }
+    Stmt { raw: st, db_raw: raw }
+}
+
+pub fn Stmt.prepare(mut db: Db, sql: str) -> Stmt needs { SqliteSys } fails { SqliteError } {
+    prepare_stmt(db.raw, sql)?
+}
+
+pub fn Db.prepare(mut db: Db, sql: str) -> Stmt needs { SqliteSys } fails { SqliteError } {
+    Stmt.prepare(mut db, sql)?
+}
+
+priv fn check_u64(value: u64) -> i64 fails { SqliteError } {
+    if value > std.i64.MAX.to_u64() { fail own_error(ErrorKind.RangeOverflow, "u64 value does not fit SQLite's signed 64-bit INTEGER") }
+    value.to_i64()
+}
+
+/// A bind result code: `SQLITE_RANGE` names the bind parameter, while SQLite's own message
+/// for it says "column index", which this API never binds.
+priv fn bind_rc(db: u64, rc: i32) needs { SqliteSys } fails { SqliteError } {
+    if rc == SQLITE_RANGE { fail own_error(ErrorKind.RangeOverflow, "bind parameter index is out of range") }
+    check_rc(db, rc)?
+}
+
+@inline
+pub fn Stmt.bind_int(mut s: Stmt, index: u32, value: i64) -> () needs { SqliteSys } fails { SqliteError } {
+    bind_rc(s.db_raw, sys_bind_int64(s.raw, index.to_i32(), value))?
+}
+
+pub fn Stmt.bind_u64(mut s: Stmt, index: u32, value: u64) -> () needs { SqliteSys } fails { SqliteError } {
+    Stmt.bind_int(mut s, index, check_u64(value)?)?
+}
+
+@inline
+pub fn Stmt.bind_bool(mut s: Stmt, index: u32, value: bool) -> () needs { SqliteSys } fails { SqliteError } {
+    Stmt.bind_int(mut s, index, if value { 1i64 } else { 0i64 })?
+}
+
+@inline
+pub fn Stmt.bind_real(mut s: Stmt, index: u32, value: f64) -> () needs { SqliteSys } fails { SqliteError } {
+    bind_rc(s.db_raw, sys_bind_double(s.raw, index.to_i32(), value))?
+}
+
+@inline
+pub fn Stmt.bind_text(mut s: Stmt, index: u32, text: str) -> () needs { SqliteSys } fails { SqliteError } {
+    bind_rc(s.db_raw, sys_bind_text(s.raw, index.to_i32(), text))?
+}
+
+@inline
+pub fn Stmt.bind_blob(mut s: Stmt, index: u32, bytes: [u8]) -> () needs { SqliteSys } fails { SqliteError } {
+    bind_rc(s.db_raw, sys_bind_blob(s.raw, index.to_i32(), bytes))?
+}
+
+@inline
+pub fn Stmt.bind_null(mut s: Stmt, index: u32) -> () needs { SqliteSys } fails { SqliteError } {
+    bind_rc(s.db_raw, sys_bind_null(s.raw, index.to_i32()))?
+}
+
+@inline
+pub fn Stmt.step(mut s: Stmt) -> bool needs { SqliteSys } fails { SqliteError } {
+    let rc: i32 = sys_step(s.raw);
+    if rc == SQLITE_ROW { return true }
+    if rc == SQLITE_DONE { return false }
+    fail error_of(s.db_raw, rc)
+}
+
+@inline
+pub fn Stmt.reset(mut s: Stmt) -> () needs { SqliteSys } fails { SqliteError } {
+    check_rc(s.db_raw, sys_reset(s.raw))?
+}
+
+pub fn Stmt.close(move s: Stmt) -> () needs { SqliteSys } fails { SqliteError } {
+    let Stmt { raw, db_raw: _ } = s
+    check_rc(0u64, sys_finalize(raw))?
+}
+
+pub fn Stmt.col_count(s: Stmt) -> u32 needs { SqliteSys } {
+    sys_column_count(s.raw).to_u32()
+}
+
+@inline
+pub fn Stmt.is_null(s: Stmt, col: u32) -> bool needs { SqliteSys } fails { SqliteError } {
+    let rc: i32 = sys_col_is_null(s.raw, col);
+    if rc < 0i32 { fail col_error(rc) }
+    rc != 0i32
+}
+
+@inline
+pub fn Stmt.int(r: Stmt, col: u32) -> i64 needs { SqliteSys } fails { SqliteError } {
+    let out: i64 = 0i64;
+    let rc: i32 = sys_col_int64(r.raw, col, mut out);
+    if rc != SQLITE_OK { fail col_error(rc) }
+    out
+}
+
+pub fn Stmt.u64(r: Stmt, col: u32) -> u64 needs { SqliteSys } fails { SqliteError } {
+    let n: i64 = Stmt.int(r, col)?
+    if n < 0i64 { fail own_error(ErrorKind.RangeOverflow, "negative INTEGER read as u64") }
+    n.to_u64()
+}
+
+@inline
+pub fn Stmt.real(r: Stmt, col: u32) -> f64 needs { SqliteSys } fails { SqliteError } {
+    let out: f64 = 0.0;
+    let rc: i32 = sys_col_double(r.raw, col, mut out);
+    if rc != SQLITE_OK { fail col_error(rc) }
+    out
+}
+
+pub fn Stmt.bool(r: Stmt, col: u32) -> bool needs { SqliteSys } fails { SqliteError } {
+    let n: i64 = Stmt.int(r, col)?
+    if n == 0i64 { false } else if n == 1i64 { true } else { fail own_error(ErrorKind.ColumnType, "BOOLEAN column is not 0 or 1") }
+}
+
+@inline
+pub fn Stmt.text(r: Stmt, col: u32) -> str needs { SqliteSys } fails { SqliteError } {
+    read_text_col(r.raw, col)?
+}
+
+@inline
+pub fn Stmt.blob(r: Stmt, col: u32) -> std.Vec<u8> needs { SqliteSys } fails { SqliteError } {
+    read_blob_col(r.raw, col)?
+}
+
+pub fn Stmt.col_name(r: Stmt, col: u32) -> str needs { SqliteSys } fails { SqliteError } {
+    let status: i32 = 0i32;
+    match sys_col_name_cstr(r.raw, col, mut status) {
+        Option.Some { value } => value,
+        Option.None => if status == 0i32 { "" } else { fail col_error(status) },
+    }
+}
+
+priv fn sys_col_name_cstr(st: u64, col: u32, mut status: i32) -> Option<str> needs { SqliteSys } {
+    SqliteSys.col_name_cstr(st, col, mut status)
+}
+
+priv fn col_error(code: i32) -> SqliteError {
+    if code == COL_NO_ROW { own_error(ErrorKind.Sql { primary: 21u32 }, "statement has no active row") }
+    else if code == COL_OUT_OF_RANGE { own_error(ErrorKind.RangeOverflow, "column index is out of range") }
+    else if code == COL_TYPE_MISMATCH { own_error(ErrorKind.ColumnType, "column has a different SQLite type") }
+    else if code == COL_NOMEM { own_error(ErrorKind.Sql { primary: 7u32 }, "out of memory reading a column") }
+    else if code == COL_BAD_UTF8 { own_error(ErrorKind.MalformedUtf8, "column text is not valid UTF-8") }
+    else { own_error(ErrorKind.Corrupt, "column could not be copied completely") }
+}
+
+priv fn read_text_exact(st: u64, col: u32, n: i32) -> str needs { SqliteSys } fails { SqliteError } {
+    let len: u64 = n.to_u64();
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.zeroed(len);
+    let got: i32 = {
+        let dst: [u8] = bytes.slice_mut(0u64, len);
+        SqliteSys.col_text_copy(st, col, mut dst)
+    };
+    if got < 0i32 { fail col_error(got) }
+    if got != n { fail own_error(ErrorKind.Corrupt, "column could not be copied completely") }
+    try {
+        bytes.to_str()?
+    } catch {
+        std.Malformed { .. } => fail own_error(ErrorKind.MalformedUtf8, "column text is not valid UTF-8"),
+    }
+}
+
+priv fn read_text_col(st: u64, col: u32) -> str needs { SqliteSys } fails { SqliteError } {
+    let status: i32 = 0i32;
+    match SqliteSys.col_text_cstr(st, col, mut status) {
+        Option.Some { value } => value,
+        Option.None => if status == 0i32 { "" } else if status > 0i32 { read_text_exact(st, col, status)? } else { fail col_error(status) },
+    }
+}
+
+priv fn read_blob_col(st: u64, col: u32) -> std.Vec<u8> needs { SqliteSys } fails { SqliteError } {
+    let n: i32 = SqliteSys.col_blob_len(st, col);
+    if n < 0i32 { fail col_error(n) }
+    if n == 0i32 { return std.Vec.new<u8>() }
+    let len: u64 = n.to_u64();
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.zeroed(len);
+    let got: i32 = {
+        let dst: [u8] = bytes.slice_mut(0u64, len);
+        SqliteSys.col_blob_copy(st, col, mut dst)
+    };
+    if got < 0i32 { fail col_error(got) }
+    if got != n { fail own_error(ErrorKind.Corrupt, "column could not be copied completely") }
+    bytes.into_vec()
+}
+
+priv fn bind_all(st: u64, db_raw: u64, params: std.Vec<Value>) -> () needs { SqliteSys } fails { SqliteError } {
+    let ps: [Value] = params.view_of();
+    if ps.len > std.i32.MAX.to_u64() {
+        fail own_error(ErrorKind.RangeOverflow, "too many bound parameters")
+    }
+    for i: u64 in 0..ps.len {
+        bind_value(st, db_raw, i.to_u32() + 1u32, ps[i])?;
+    }
+    ()
+}
+
+priv fn bind_value(st: u64, db_raw: u64, index: u32, value: Value) -> () needs { SqliteSys } fails { SqliteError } {
+    let idx: i32 = index.to_i32();
+    let rc: i32 = match value {
+        Value.Null => SqliteSys.bind_null(st, idx),
+        Value.Int { value: n } => SqliteSys.bind_int64(st, idx, n),
+        Value.UInt { value: n } => SqliteSys.bind_int64(st, idx, check_u64(n)?),
+        Value.Real { value: x } => SqliteSys.bind_double(st, idx, x),
+        Value.Bool { value: flag } => SqliteSys.bind_int64(st, idx, if flag { 1i64 } else { 0i64 }),
+        Value.Text { value: text } => SqliteSys.bind_text(st, idx, text),
+        Value.Blob { value: content } => SqliteSys.bind_blob(st, idx, content.view_of()),
+    };
+    bind_rc(db_raw, rc)?
+}

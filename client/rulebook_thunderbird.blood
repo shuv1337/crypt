@@ -20,7 +20,6 @@ priv const TB_BROKEN: str = "Incomplete filter"
 priv const TB_MAX_BYTES: u64 = 1048576
 
 /// One `key="value"` line, its value unescaped; `ok` is false for a line that is not one.
-@derive(Clone)
 priv struct TbAttr {
     ok: bool = false
     key: str = ""

@@ -19,7 +19,7 @@ priv enum cz_OptInt {
 }
 
 /// An expandable daily or weekly recurrence series in the invitation's own time zone.
-@derive(Eq, Clone)
+@derive(Eq)
 pub struct cal_Series {
     wall: i64
     zoned: bool

@@ -17,18 +17,20 @@ $manifest = Join-Path $IrDir 'MANIFEST.txt'
 if (-not (Test-Path -LiteralPath $manifest -PathType Leaf)) { throw "Missing $manifest" }
 $manifestLines = @(Get-Content -LiteralPath $manifest)
 
-# Guard POSIX-only VACUUM INTO cleanup in SDK 3e3a92ed sqlite shim.c (matches scripts/build-win.ps1).
+# Switch sqlite shim.c off winsqlite3.h (which lacks localtime/utc); POSIX staging guards live in libs/sqlite/shim.c.
 $shim = Join-Path $IrDir 'native\p0002\shim.c'
-if (Test-Path -LiteralPath $shim -PathType Leaf) {
-    $src = [IO.File]::ReadAllText($shim).Replace("`r`n", "`n")
-    $sha = [Security.Cryptography.SHA256]::Create()
-    try { $dig = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($src))).Replace('-', '').ToLowerInvariant() }
-    finally { $sha.Dispose() }
-    if ($dig -eq 'e9368f53b188f62f129f4dd0adc7938f3e8745b748fd953774535f56c4ef6976') {
-        $src = $src -replace '(?ms)^( +)if \(staging != NULL\) \{\n.*?\n\1\}', "#ifndef _WIN32`n`$0`n#endif"
-        [IO.File]::WriteAllText($shim, $src, [Text.UTF8Encoding]::new($false))
-        Write-Host 'Patched native/p0002/shim.c for _WIN32'
-    }
+if (-not (Test-Path -LiteralPath $shim -PathType Leaf)) { throw "Missing expected sqlite shim: $shim" }
+$origSrc = [IO.File]::ReadAllText($shim).Replace("`r`n", "`n")
+$src = $origSrc
+$hadWinHdr = $src -match '#include <winsqlite/winsqlite3\.h>'
+if ($hadWinHdr) {
+    $src = $src -replace '#include <winsqlite/winsqlite3\.h>', '#include <sqlite3.h>'
+} elseif ($src -notmatch '#include <sqlite3\.h>') {
+    throw "Unexpected SQLite header in $shim (neither winsqlite3.h nor sqlite3.h found)"
+}
+if ($src -ne $origSrc) {
+    [IO.File]::WriteAllText($shim, $src, [Text.UTF8Encoding]::new($false))
+    Write-Host 'Patched native/p0002/shim.c for _WIN32 amalgamation'
 }
 
 $objDir = Join-Path $env:RUNNER_TEMP ('crypt-win-obj-' + [Guid]::NewGuid().ToString('N'))
@@ -48,7 +50,7 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "clang failed on $_ ($LASTEXITCODE)" }
     } -ThrottleLimit ([Environment]::ProcessorCount)
 
-    $rVer = if ($env:CRYPT_RELEASE_VERSION) { $env:CRYPT_RELEASE_VERSION } else { '0.3.1' }
+    $rVer = if ($env:CRYPT_RELEASE_VERSION) { $env:CRYPT_RELEASE_VERSION } else { '0.3.2' }
     $rBld = if ($env:CRYPT_BUILD_NUMBER) { $env:CRYPT_BUILD_NUMBER } else { '0' }
     $rPk  = if ($env:CRYPT_UPDATE_PUBLIC_KEY) { $env:CRYPT_UPDATE_PUBLIC_KEY } else { '' }
     function Esc-C([string]$s) { return ($s -replace '\\', '\\' -replace '"', '\"') }
@@ -60,7 +62,32 @@ try {
     foreach ($line in $manifestLines) {
         if ($line -match '^native-src: ([^ ]+) [0-9]') { $nativeSrcs += $Matches[1] }
     }
+    # Download (inside $objDir so finally cleans up) and compile the pinned SQLite 3.54.0 amalgamation.
+    $sqliteVer = '3540000'
+    $sqliteZipName = "sqlite-amalgamation-$sqliteVer.zip"
+    $sqliteSha = '68e913b0fe8ec6b4e5f391c594a28872884e80d6cd042a1e50c957be46b5aa4d'
+    $sqliteZip = Join-Path $objDir $sqliteZipName
+    Write-Host "Downloading $sqliteZipName..."
+    & curl.exe --proto '=https' -fsSL --retry 3 --retry-delay 5 --connect-timeout 15 --max-time 180 `
+        -o $sqliteZip "https://sqlite.org/2026/$sqliteZipName"
+    if ($LASTEXITCODE -ne 0) { throw "curl failed downloading $sqliteZipName ($LASTEXITCODE)" }
+    $gotSha = (Get-FileHash -LiteralPath $sqliteZip -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($gotSha -ne $sqliteSha) { throw "SQLite amalgamation SHA-256 mismatch: got $gotSha, expected $sqliteSha" }
+    Expand-Archive -LiteralPath $sqliteZip -DestinationPath $objDir -Force
+    $sqliteDir = Join-Path $objDir "sqlite-amalgamation-$sqliteVer"
+    if (-not (Test-Path -LiteralPath (Join-Path $sqliteDir 'sqlite3.c') -PathType Leaf)) {
+        throw "Extracted SQLite archive missing sqlite3.c under $sqliteDir"
+    }
+    Write-Host 'Compiling sqlite3.c amalgamation (FTS5, JSON, threadsafe)...'
+    & clang.exe -c -O2 -Wno-everything -ffunction-sections -fdata-sections -march=x86-64-v3 `
+        -fms-runtime-lib=dll --target=x86_64-pc-windows-msvc `
+        -DSQLITE_THREADSAFE=1 -DSQLITE_ENABLE_FTS5 -DSQLITE_DQS=0 -DSQLITE_DEFAULT_MEMSTATUS=0 `
+        -DSQLITE_OMIT_DEPRECATED -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_USE_URI=1 `
+        (Join-Path $sqliteDir 'sqlite3.c') -o (Join-Path $objDir 'sqlite3.obj')
+    if ($LASTEXITCODE -ne 0) { throw "clang failed on sqlite3.c ($LASTEXITCODE)" }
+
     $incFlags = @(
+        ('-I' + $sqliteDir),
         ('-I' + (Join-Path $IrDir 'native\p0001')),
         ('-I' + (Join-Path $IrDir 'native\p0001\win')),
         ('-I' + (Join-Path $IrDir 'native\p0001\mac')),
@@ -98,7 +125,7 @@ try {
         'kernel32.lib', 'synchronization.lib', 'bcrypt.lib', 'ws2_32.lib', 'secur32.lib',
         'comdlg32.lib', 'shell32.lib', 'user32.lib', 'gdi32.lib', 'ole32.lib', 'oleaut32.lib',
         'advapi32.lib', 'd3d12.lib', 'dxgi.lib', 'dwrite.lib', 'dcomp.lib', 'dwmapi.lib',
-        'imm32.lib', 'dxguid.lib', 'winsqlite3.lib',
+        'imm32.lib', 'dxguid.lib',
         'legacy_stdio_definitions.lib', 'msvcrt.lib', 'ucrt.lib', 'vcruntime.lib'
     )
 
@@ -126,6 +153,7 @@ try {
             Sort-Object -Unique)
         $mingw = @($dlls | Where-Object { $_ -match '(?i)^(libgcc|libstdc|libwinpthread|msys|mingwm|zlib1|libssp|libc\+\+)' })
         if ($mingw.Count -gt 0) { throw "Zero-MinGW gate failed for $($exe): $($mingw -join ', ')" }
+        if ($dlls -match '(?i)^winsqlite3\.dll$') { throw "winsqlite3.dll import forbidden for $($exe)" }
         Write-Host ("Verified {0}: {1} bytes, {2} DLLs: {3}" -f (Split-Path -Leaf $exe), $b.Length, $dlls.Count, ($dlls -join ', '))
     }
 
@@ -261,6 +289,14 @@ int main(int argc, char **argv) {
     New-Item -ItemType Directory -Force -Path $demoProf | Out-Null
     $ri = Run-Iso $ctlExe @('--profile', $demoProf, 'demo', 'init')
     if ($ri.Code -ne 0) { throw "demo init failed (rc=$($ri.Code)): $($ri.Out)" }
+    # Verify SQLite localtime/utc modifiers work (regression test for winsqlite3.dll returning NULL).
+    $rvSplit = Run-Iso $ctlExe @('--profile', $demoProf, 'view', '--preset', 'splits', '--limit', '5')
+    if ($rvSplit.Code -ne 0) { throw "demo view --preset splits failed (rc=$($rvSplit.Code)): $($rvSplit.Out)" }
+    $parsedSplit = $rvSplit.Out | ConvertFrom-Json -ErrorAction Stop
+    if ($null -eq $parsedSplit.View -or [int]$parsedSplit.View.rows_total -le 0) {
+        throw "demo view --preset splits returned empty/invalid View: $($rvSplit.Out)"
+    }
+    Write-Host 'Live demo view --preset splits (SQLite localtime) OK'
     $saveJson = '{"SaveAttachment":{"key":{"account":"studio","id":"demo:studio:1"},"message":"demo:studio:1:5","part":"1","to":"' + ($demoOut.Replace('\', '\\')) + '","overwrite":true}}'
     $psiS = New-Object System.Diagnostics.ProcessStartInfo
     $psiS.FileName = $guiExe

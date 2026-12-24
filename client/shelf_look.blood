@@ -376,7 +376,7 @@ fn sl_target(face: letter.PicFace) -> (u64, u64) {
 /// Decodes the picture that waits, uploads its texels and shows it. It is refused instead
 /// when the system's decoder refuses the bytes: they are not the whole picture their header
 /// says. They are decoded as that kind, in memory, and as nothing else (native.blood).
-fn sl_show(mut s: Shell, mut sh: ui.WindowShell) needs { ui.WindowHost, NativeDesktop } {
+fn sl_show(mut s: Shell, mut sh: ui.Window) needs { ui.WindowHost, NativeDesktop } {
     let face = s.shelf_look.face
     let bytes: Vec<u8> = []
     std.mem.swap(mut bytes, mut s.shelf_look.bytes)
@@ -409,7 +409,7 @@ fn sl_show(mut s: Shell, mut sh: ui.WindowShell) needs { ui.WindowHost, NativeDe
 /// One turn of the host's loop, before the frame: textures no longer shown are freed, a look
 /// nobody shows any longer is let go whole, and a picture that arrived is decoded and uploaded.
 /// True when anything moved: the window is then invalid. Cheap when nothing changed.
-pub fn shelf_look_turn(mut s: Shell, mut sh: ui.WindowShell) -> bool needs { ui.WindowHost, NativeDesktop } {
+pub fn shelf_look_turn(mut s: Shell, mut sh: ui.Window) -> bool needs { ui.WindowHost, NativeDesktop } {
     let moved = s.shelf_look.spent.len() > 0
     if s.shelf_look.phase != SlPhase.Closed && !sl_held(s) {
         sl_unqueue(mut s)
@@ -429,7 +429,7 @@ pub fn shelf_look_turn(mut s: Shell, mut sh: ui.WindowShell) -> bool needs { ui.
 
 /// The keys' move of a text, in the frame that holds it (shell.blood `prepare`): the scroll
 /// view the look's text stands in is the one under the tray's middle. True when the text moved.
-pub fn shelf_look_scroll(mut s: Shell, mut w: ui.slab.Window<Act>) -> bool {
+pub fn shelf_look_scroll(mut s: Shell, mut w: ui.Scene<Act>) -> bool {
     let .Some(how) = s.shelf_look.scroll else { return false }
     s.shelf_look.scroll = .None
     if s.shelf_look.phase != SlPhase.Text || !sl_held(s) || pane_sheet_up(s) { return false }

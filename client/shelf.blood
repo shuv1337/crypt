@@ -30,7 +30,6 @@ pub const SHELF_CURSOR_MAX: u64 = 4096
 
 /// One file as the service lists it (`FileHit`): what it is, and the message it came with.
 /// Metadata only: nothing here is opened, run or fetched.
-@derive(Clone)
 pub struct ShelfFile {
     /// The conversation it is in, the message it came with and its part: what `Attachment` takes.
     key: Key = Key {}
@@ -68,7 +67,6 @@ pub struct ShelfPage {
 /// Whose files a listing is, when it is one sender's: the account their mail is in and their
 /// address as the service keys it (quiet_mail_wire.blood `quiet_address`), never a name.
 /// `name` is only what the place calls them. No address: every sender's files.
-@derive(Clone)
 pub struct ShelfSender {
     account: str = ""
     address: str = ""
@@ -123,7 +121,6 @@ pub struct Shelf {
 }
 
 /// Actions from the file list, filter and menu. Escape is `Act.Back`.
-@derive(Clone)
 pub enum ShelfAct {
     /// Files, as every file in All mail.
     Open
@@ -561,7 +558,7 @@ pub fn shelf_command(s: Shell, more: bool) -> str {
 pub fn shelf_waiting(s: Shell) -> bool { shelf_showing(s) && (s.shelf.busy || shelf_look_waiting(s)) }
 
 /// Every `ShelfAct` (`reduce`).
-pub fn shelf_reduce(mut s: Shell, act: ShelfAct) -> ui.Cmd<Act> {
+pub fn shelf_reduce(mut s: Shell, act: ShelfAct) -> Cmd<Act> {
     match act {
         .Open => shelf_open(mut s, Key {}, "Files")
         .OpenConversation => shelf_open_conversation(mut s)
@@ -611,7 +608,7 @@ pub fn shelf_reduce(mut s: Shell, act: ShelfAct) -> ui.Cmd<Act> {
     }
     // A look that is up goes with the cursor to the file it moved to, or goes when Files did.
     shelf_look_follow(mut s)
-    ui.Cmd<Act>.None
+    Cmd<Act>.None
 }
 
 /// Whether a command of the menu may run while Files covers the list: Files' own, and the

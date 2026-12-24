@@ -60,7 +60,7 @@ cp -L "$WGPU_SO" "$WGPU_OUT/libwgpu_native.so"
 c_esc() {
   printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
 }
-R_VER="$(c_esc "${CRYPT_RELEASE_VERSION:-0.3.1}")"
+R_VER="$(c_esc "${CRYPT_RELEASE_VERSION:-0.3.2}")"
 R_BLD="$(c_esc "${CRYPT_BUILD_NUMBER:-0}")"
 R_PK="$(c_esc "${CRYPT_UPDATE_PUBLIC_KEY:-}")"
 

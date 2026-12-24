@@ -7,7 +7,6 @@ pub const SVC_FILE: str = "service.json"
 pub const SVC_URL_PREFIX: str = "http://127.0.0.1:"
 
 /// Contents of `<profile_dir>/service.json`.
-@derive(Clone)
 pub struct ServiceReg {
     /// 32 lowercase hex characters, fresh at every start.
     id: str = ""
@@ -28,7 +27,6 @@ pub struct ServiceReg {
 }
 
 /// Result of probing `GET /api/info` on a registered service.
-@derive(Clone)
 pub struct ServiceInfo {
     version: str = ""
     protocol: u64 = 0
@@ -168,7 +166,7 @@ priv fn svc_read_info(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> bool needs { s
         std.sys.Net.set_nonblocking(fd, true)?
         let poller = std.sys.Poll.open()?
         defer { let _ = try std.sys.Poll.close(mut poller) }
-        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 0 }, std.sys.interest(std.sys.READABLE))?
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
         let ready: Vec<std.sys.PollEvent> = []
         loop {
             if buf.len() >= 16_384 { return true }
@@ -197,13 +195,13 @@ priv fn svc_read_info(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> bool needs { s
 pub fn svc_info(reg: ServiceReg) -> Option<ServiceInfo> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let port = svc_url_port(reg.url)?
     let timeout = std.os.Timespec { sec: 0, nsec: 400_000_000 }
-    let fd = try { std.sys.Net.connect(0x7f000001u32, port, .Some(timeout))? } catch {
+    let fd = try { std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(timeout))? } catch {
         std.sys.IoError { .. } => return .None
     }
     let req = "GET /api/info HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer ${reg.secret}\r\nConnection: close\r\n\r\n"
     let buf = std.bytes.Bytes.new()
     let sent = try {
-        let req_bytes = std.text.to_bytes(req)
+        let req_bytes = std.bytes.of_str(req)
         std.sys.Net.send(fd, req_bytes.view_of())?
         true
     } catch {
@@ -246,7 +244,7 @@ pub fn svc_read_live(profile_dir: str) -> Option<ServiceReg> needs { std.sys.Fs,
 
 /// Sends SIGTERM to a running registered service and waits up to ~5s for exit.
 /// Returns `true` if the process exited (or was already gone).
-pub fn svc_stop(profile_dir: str, reg: ServiceReg) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Sleep, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn svc_stop(profile_dir: str, reg: ServiceReg) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll } {
     if !svc_pid_alive(reg.pid) {
         svc_remove_if_ours(profile_dir, reg)
         return true
@@ -276,7 +274,7 @@ pub fn svc_stop(profile_dir: str, reg: ServiceReg) -> bool needs { std.sys.Fs, s
             if gone { svc_remove_if_ours(profile_dir, reg) }
             return true
         }
-        std.sys.Sleep.sleep(50_000_000)
+        std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000i64 })
     }
     false
 }

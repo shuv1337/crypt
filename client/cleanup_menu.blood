@@ -116,7 +116,7 @@ fn cleanup_about(s: Shell) -> SuggestAbout {
 /// hairline under it. It is no row: nothing in it is pressed, and a screen reader hears it
 /// once, as one sentence. Its second line wraps; in a short window it gives lines up so a
 /// row always has its place. Returns the row slots it takes of `room`.
-fn cleanup_banner(s: Shell, k: Look, room: u64, mut v: ui.slab.View<Act>) -> u64 {
+fn cleanup_banner(s: Shell, k: Look, room: u64, mut v: ui.View<Act>) -> u64 {
     let a = cleanup_about(s)
     if a.head.len() == 0 { return 0 }
     let wide = om_room(s)
@@ -128,17 +128,17 @@ fn cleanup_banner(s: Shell, k: Look, room: u64, mut v: ui.slab.View<Act>) -> u64
         tall = suggest_banner_h(lines)
     }
     let note_h = lav_note_h(lines)
-    let box = v.col("about", .Fill, .Fixed(tall), 0.0)
-    v.pad(insets(ROW_INSET + PAL_WORDS_X, (tall - LH_ROW - note_h) / 2.0, ROW_INSET + 12.0, 0.0))
+    let box = v.open_col("about", ui.Box { w: .Fill, h: .Fixed(tall), gap: 0.0 })
+    paper.v_pad(mut v, insets(ROW_INSET + PAL_WORDS_X, (tall - LH_ROW - note_h) / 2.0, ROW_INSET + 12.0, 0.0))
     v.describe(0, suggest_about_said(a))
-    let words = v.col("words", .Fill, .Fill, 0.0)
+    let words = v.open_col("words", ui.Box { w: .Fill, h: .Fill, gap: 0.0 })
     v.decorative()
     // In a narrow window the name keeps the line to itself, cut where it ends.
     let head_w = om_wide(a.head, PT_CONTROL)
     let whole = head_w <= wide
-    let head_len: ui.slab.Len = if whole { .Hug } else { .Fill }
+    let head_len: ui.Sizing = if whole { .Hug } else { .Fill }
     let tail = if whole { om_part(a.tail, PT_CONTROL, wide - head_w - 10.0) } else { "" }
-    let first = v.aligned("first", .Fill, .Hug, 10.0, .Baseline)
+    let first = v.open_row("first", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Baseline })
     line(mut v, "head", a.head, head_len, LH_ROW, font(PT_CONTROL, ui.FACE_MEDIUM), k.text)
     if tail.len() > 0 { line(mut v, "tail", tail, .Fill, LH_ROW, font(PT_CONTROL, ui.FACE_REGULAR), k.faint) }
     v.end(move first)
@@ -155,15 +155,15 @@ fn cleanup_banner(s: Shell, k: Look, room: u64, mut v: ui.slab.View<Act>) -> u64
 /// banner, then the menu's own column of rows (`pal_row`) with the same pads and the window
 /// that follows the cursor. `room` is how many row slots fit; the rows get what the banner
 /// leaves, one at least.
-pub fn cleanup_draw(s: Shell, k: Look, room: u64, mut v: ui.slab.View<Act>) {
+pub fn cleanup_draw(s: Shell, k: Look, room: u64, mut v: ui.View<Act>) {
     let taken = cleanup_banner(s, k, room, mut v)
     let fit: u64 = if room > taken { room - taken } else { 1 }
     let n = s.palette.items.len()
-    let list = v.col("rows", .Fill, .Hug, 0.0)
-    v.pad(insets(ROW_INSET, ROW_INSET, ROW_INSET, 6.0))
+    let list = v.open_col("rows", ui.Box { w: .Fill, h: .Hug, gap: 0.0 })
+    paper.v_pad(mut v, insets(ROW_INSET, ROW_INSET, ROW_INSET, 6.0))
     if n == 0 {
-        let cell = v.col("none", .Fill, .Fixed(PALETTE_ROW_H), 0.0)
-        v.pad(insets(PAL_WORDS_X, 13.5, PAL_WORDS_X, 0.0))
+        let cell = v.open_col("none", ui.Box { w: .Fill, h: .Fixed(PALETTE_ROW_H), gap: 0.0 })
+        paper.v_pad(mut v, insets(PAL_WORDS_X, 13.5, PAL_WORDS_X, 0.0))
         line(mut v, "why", CLEANUP_CHECKING, .Fill, LH_CONTROL, font(PT_CONTROL, ui.FACE_REGULAR), k.muted)
         v.end(move cell)
     } else {

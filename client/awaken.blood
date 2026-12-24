@@ -88,7 +88,7 @@ priv fn awaken_lock(lock: std.os.Fd) -> bool needs { std.sys.Fs } {
 
 /// Takes the profile behind `lock`, or hands this launch to the copy that holds it. Called
 /// before the mailbox is opened, so a launch that is handed on never touches it.
-pub fn awaken_claim(l: Launch, lock: std.os.Fd) -> AwakenClaim needs { NativeDesktop, std.sys.Fs, std.sys.Sleep } {
+pub fn awaken_claim(l: Launch, lock: std.os.Fd) -> AwakenClaim needs { NativeDesktop, std.sys.Fs, std.sys.Clock } {
     let .Some(key) = awaken_key(l, lock) else {
         if awaken_lock(lock) { return .Held }
         return .Busy
@@ -109,7 +109,7 @@ pub fn awaken_claim(l: Launch, lock: std.os.Fd) -> AwakenClaim needs { NativeDes
         if verdict == AWAKEN_SHOWN { return .Handed }
         if verdict == AWAKEN_LEAVING {
             // That copy is closing: the profile is this launch's once it lets go.
-            std.sys.Sleep.sleep(AWAKEN_PAUSE_NS)
+            std.sys.Clock.sleep(std.time.Duration { ns: AWAKEN_PAUSE_NS.to_i64() })
         } else {
             // Not reached, or it would not. The copy that held the profile may have left
             // meanwhile: the lock is tried once more before this launch says "already open".
@@ -129,7 +129,7 @@ pub fn awaken_release(l: Launch) needs { NativeDesktop } {
 /// every later one, wake it as the mail worker does (bridge.blood `emit_mail`).
 pub fn awaken_serve(l: Launch, host: u64) needs { NativeDesktop } {
     if !awaken_native() || !awaken_plain(l) { return }
-    let _ = NativeDesktop.awaken_attach(host, ui.EV_TICK.to_u64())
+    let _ = NativeDesktop.awaken_attach(host, ui.engine.EV_TICK.to_u64())
 }
 
 /// The oldest launch not yet looked at. Its link is read as a launch's own argument is
@@ -175,7 +175,7 @@ priv fn awaken_keep(mut s: Shell, mut handed: Vec<str>, link: str) {
 /// screen; while this copy is closing, it hears that the profile will be its own. A link is
 /// kept only once its launch has heard: a launch that gave up says "already open", and its
 /// link stays its own to open. True when the window came forward or has something to say.
-pub fn awaken_turn(mut s: Shell, mut sh: ui.WindowShell, mut handed: Vec<str>, closing: bool) -> bool
+pub fn awaken_turn(mut s: Shell, mut sh: ui.Window, mut handed: Vec<str>, closing: bool) -> bool
     needs { NativeDesktop, ui.WindowHost } {
     if !awaken_native() || NativeDesktop.awaken_waiting() == 0 { return false }
     let changed = false

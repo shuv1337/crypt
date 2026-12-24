@@ -73,8 +73,12 @@ pub const SIGN_IN_TRIES: u64 = 6
 
 /// Try an account that is waiting to be signed in to once more: one further refusal asks again.
 pub fn sign_in_again(mut db: sqlite.Db, account: str) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    require_current(mut db)?
+    db.exec("BEGIN IMMEDIATE")?
+    errdefer rollback_quiet(mut db)
     exec(mut db, "UPDATE inbox_trouble SET kind='ServerRefusing',attempts=?2 WHERE account=?1 AND kind='SignIn'",
         [.Text(account.clone()), .UInt(SIGN_IN_TRIES - 1)])?
+    db.exec("COMMIT")?
 }
 
 /// A server refused a saved sign-in. Servers also do that when they are busy or were asked too often, and say it in the
@@ -82,20 +86,23 @@ pub fn sign_in_again(mut db: sqlite.Db, account: str) needs { sqlite.SqliteSys }
 /// every further try.
 pub fn sign_in_refused(mut db: sqlite.Db, account: str, now_ms: u64)
     needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
-    let prior = find_int(mut db, "SELECT CASE kind WHEN 'SignIn' THEN ?2 WHEN 'ServerRefusing' THEN attempts ELSE 0 END
-        FROM inbox_trouble WHERE account=?1", [.Text(account.clone()), .UInt(SIGN_IN_TRIES)])? ?? 0
-    if prior + 1 >= SIGN_IN_TRIES.to_i64() { sync_outcome(mut db, account, "SignIn", now_ms)?; return }
-    sync_outcome(mut db, account, "ServerRefusing", now_ms)?
-    // What went before was another trouble: its tries aren't refusals.
-    if prior == 0 { exec(mut db, "UPDATE inbox_trouble SET attempts=1 WHERE account=?1", [.Text(account.clone())])? }
-}
-
-/// A failed check is still the same incident on the next attempt. Keep the
-/// counter and the watch transition atomic, never the server's diagnostic.
-pub fn sync_outcome(mut db: sqlite.Db, account: str, trouble: str, now_ms: u64)
-    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    require_current(mut db)?
     db.exec("BEGIN IMMEDIATE")?
     errdefer rollback_quiet(mut db)
+    let prior = find_int(mut db, "SELECT CASE kind WHEN 'SignIn' THEN ?2 WHEN 'ServerRefusing' THEN attempts ELSE 0 END
+        FROM inbox_trouble WHERE account=?1", [.Text(account.clone()), .UInt(SIGN_IN_TRIES)])? ?? 0
+    if prior + 1 >= SIGN_IN_TRIES.to_i64() {
+        sync_outcome_in_tx(mut db, account, "SignIn", now_ms)?
+    } else {
+        sync_outcome_in_tx(mut db, account, "ServerRefusing", now_ms)?
+        // What went before was another trouble: its tries aren't refusals.
+        if prior == 0 { exec(mut db, "UPDATE inbox_trouble SET attempts=1 WHERE account=?1", [.Text(account.clone())])? }
+    }
+    db.exec("COMMIT")?
+}
+
+priv fn sync_outcome_in_tx(mut db: sqlite.Db, account: str, trouble: str, now_ms: u64)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
     if trouble == "" {
         exec(mut db, "DELETE FROM inbox_trouble WHERE account=?1", [.Text(account.clone())])?
         let _ = activity_note_sync(mut db, account, .None, now_ms)?
@@ -106,6 +113,16 @@ pub fn sync_outcome(mut db: sqlite.Db, account: str, trouble: str, now_ms: u64)
             [.Text(account.clone()), .Text(trouble.clone()), .UInt(now_ms)])?
         let _ = activity_note_sync(mut db, account, .Some("syncFailed"), now_ms)?
     }
+}
+
+/// A failed check is still the same incident on the next attempt. Keep the
+/// counter and the watch transition atomic, never the server's diagnostic.
+pub fn sync_outcome(mut db: sqlite.Db, account: str, trouble: str, now_ms: u64)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    require_current(mut db)?
+    db.exec("BEGIN IMMEDIATE")?
+    errdefer rollback_quiet(mut db)
+    sync_outcome_in_tx(mut db, account, trouble, now_ms)?
     db.exec("COMMIT")?
 }
 

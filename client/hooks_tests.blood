@@ -1,0 +1,100 @@
+namespace crypt
+
+priv fn hook_test_sig(key_bytes: [u8], id: str, ts: str, body: [u8]) -> str {
+    let mac = tls.Hmac.new(tls.HashAlg.Sha256, key_bytes)
+    let id_b: [u8] = id
+    let ts_b: [u8] = ts
+    mac.update(id_b)
+    mac.update(b".")
+    mac.update(ts_b)
+    mac.update(b".")
+    mac.update(body)
+    let out: [u8; 32] = [0; 32]
+    mac.finish_into_wipe(mut out)
+    mac.wipe()
+    let b64 = ""
+    std.enc.push_base64(mut b64, out, 32, std.enc.Base64.Standard)
+    "v1,${b64}"
+}
+
+test "hooks_verify_bearer and identifier validators reject malformed inputs" {
+    assert hooks_verify_bearer("Bearer topsecret", "topsecret")
+    assert hooks_verify_bearer("bearer topsecret", "topsecret")
+    assert !hooks_verify_bearer("Bearer topsecret ", "topsecret")
+    assert !hooks_verify_bearer("Bearer wrong", "topsecret")
+    assert !hooks_verify_bearer("Basic topsecret", "topsecret")
+    assert !hooks_verify_bearer("Bearer ", "")
+
+    assert hooks_valid_provider("resend") && hooks_valid_provider("cloudflare") && hooks_valid_provider("nightmail")
+    assert !hooks_valid_provider("other") && !hooks_valid_provider("Resend")
+    assert hooks_valid_id("abc_123-XYZ") && !hooks_valid_id("") && !hooks_valid_id("bad/id")
+    assert hooks_valid_route_name("a") && hooks_valid_route_name("mail-hook-1")
+    assert !hooks_valid_route_name("") && !hooks_valid_route_name("-bad") && !hooks_valid_route_name("bad-") && !hooks_valid_route_name("Bad")
+}
+
+test "hooks_verify_standard_webhooks enforces signature, multi-sig, key length, and 300s window" {
+    let key: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    let key_b64 = ""
+    std.enc.push_base64(mut key_b64, key, 16, std.enc.Base64.Standard)
+    let secret = "whsec_${key_b64}"
+    let body = b"{\"type\":\"email.received\"}"
+    let ts = "1700000000"
+    let sig = hook_test_sig(key, "msg_1", ts, body)
+
+    assert hooks_verify_standard_webhooks(secret, "msg_1", ts, sig, body, 1700000000)
+    assert hooks_verify_standard_webhooks(secret, "msg_1", ts, "v1,AAAA ${sig}", body, 1700000000)
+    assert hooks_verify_standard_webhooks(secret, "msg_1", ts, sig, body, 1700000300)
+    assert hooks_verify_standard_webhooks(secret, "msg_1", ts, sig, body, 1699999700)
+    assert !hooks_verify_standard_webhooks(secret, "msg_1", ts, sig, body, 1700000301)
+    assert !hooks_verify_standard_webhooks(secret, "msg_1", ts, sig, body, 1699999699)
+    assert !hooks_verify_standard_webhooks("bad_${key_b64}", "msg_1", ts, sig, body, 1700000000)
+    assert !hooks_verify_standard_webhooks(secret, "", ts, sig, body, 1700000000)
+    assert !hooks_verify_standard_webhooks(secret, "msg_1", "abc", sig, body, 1700000000)
+    assert !hooks_verify_standard_webhooks("whsec_not!base64", "msg_1", ts, sig, body, 1700000000)
+    assert !hooks_verify_standard_webhooks(secret, "msg_1", ts, sig, b"tampered", 1700000000)
+
+    let short_b64 = ""
+    let short_key: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8]
+    std.enc.push_base64(mut short_b64, short_key, 8, std.enc.Base64.Standard)
+    let short_sig = hook_test_sig(short_key, "msg_1", ts, body)
+    assert !hooks_verify_standard_webhooks("whsec_${short_b64}", "msg_1", ts, short_sig, body, 1700000000)
+}
+
+test "hooks_load_checked distinguishes missing from corrupt or loose-mode webhooks.json" {
+    provide { std.sys.Host } {
+        let dir = mcp_test_dir("hooks")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        match hooks_load_checked(dir) {
+            .Ok(cfg) => assert cfg.hooks.len() == 0
+            .Err(msg) => assert msg == ""
+        }
+        let path = hooks_path(dir)
+        assert fs_write_atomic_0600(path, "{bad json")
+        assert hooks_load_checked(dir) is .Err(_)
+        assert fs_write_atomic_0600(path, "[]")
+        assert hooks_load_checked(dir) is .Err(_)
+        assert fs_write_atomic_0600(path, "{\"version\":1,\"hooks\":{}}")
+        assert hooks_load_checked(dir) is .Err(_)
+        assert fs_write_atomic_0600(path, "{\"version\":1,\"hooks\":[{\"id\":\"bad id!\",\"provider\":\"resend\",\"account\":\"a\"}]}")
+        assert hooks_load_checked(dir) is .Err(_)
+        if !std.os.windows() {
+            let _ = try std.sys.Fs.remove(path)
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 420u32)?
+            let payload = std.bytes.of_str("{\"version\":1,\"hooks\":[]}")
+            let _ = try std.sys.Fs.write_all(fd, payload.view_of())
+            let _ = try std.sys.Fs.close(move fd)
+            assert hooks_load_checked(dir) is .Err(_)
+        }
+    }
+}
+
+test "mcp_method_asks_mail decodes JSON method escapes and ignores params data" {
+    assert mcp_method_asks_mail("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\"}")
+    assert mcp_method_asks_mail("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools\\/call\"}")
+    assert mcp_method_asks_mail("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"resources/read\"}")
+    assert mcp_method_asks_mail("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"events/stream\"}")
+    assert !mcp_method_asks_mail("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"ping\",\"params\":{\"note\":\"tools/call\"}}")
+    assert !mcp_method_asks_mail("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"initialize\"}")
+    assert !mcp_method_asks_mail("{\"method\":\"ping\",\"method\":\"tools/call\"}")
+    assert !mcp_method_asks_mail("{not json")
+}

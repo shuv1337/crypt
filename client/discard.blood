@@ -127,7 +127,7 @@ fn discard_restored(mut s: Shell, id: str, revision: i64, d: std.json.Value) -> 
     s.draft.revision = wire_signed(d, "revision")
     s.draft.files = wire_files(field(d, "attachments"))
     s.draft.other_version = word(d, "other_version")
-    s.draft.status = if s.draft.dirty { "" } else { wire_status(field(d, "server")) }
+    s.draft.status = if s.draft.dirty { .Empty } else { wire_status(field(d, "server")) }
     s.draft.fresh = false
     s.draft.fault = ""
     discard_focus(mut s)

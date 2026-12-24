@@ -130,7 +130,7 @@ pub fn le_refusal_words(ask: LabelAsk, fault: LabelFault) -> str {
         .Busy => "Crypt is busy. Try again in a moment."
         .Unsupported => LE_NOT_HERE
         .ReadOnly => "This account is read-only."
-        .Storage => "Mail couldn't be saved on this Mac."
+        .Storage => "Mail couldn't be saved on this device."
         .Stale => if ask is .Undo { .. } { "That change can't be undone anymore." } else { "That label is gone already." }
         .Invalid => if ask is .Rename { name, .. } { "“${name}” can't be a label's name." } else { LE_FAILED }
         .Exists => {

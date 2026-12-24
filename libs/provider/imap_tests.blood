@@ -1,0 +1,145 @@
+namespace provider
+
+test "ImapCheckpoint parses valid tokens and rejects malformed inputs" {
+    let ck = ImapCheckpoint.parse("42:100:9001")?
+    assert ck.validity == 42 && ck.high == 100 && ck.modseq == 9001
+    assert ck.token() == "42:100:9001"
+    for bad in ["", "1:2", "1:2:3:4", "abc:1:2", "1:-1:2", "4294967296:1:2", "1:2:3x"] {
+        let rej = try { let _ = ImapCheckpoint.parse(bad)?; false } catch { ProviderError.InvalidCheckpoint => true, _ => ? }
+        assert rej
+    }
+}
+
+test "imap_plan picks Full, Reset, Unchanged, and Incremental across mailbox states" {
+    let mb = ImapMailbox { validity: 10, exists: 5, uid_next: .Some(20), highest_modseq: .Some(100) }
+    assert imap_plan(.None, mb, 0) == .Full
+    assert imap_plan(.Some(ImapCheckpoint { validity: 9, high: 15, modseq: 100 }), mb, 5) == .Reset
+    assert imap_plan(.Some(ImapCheckpoint { validity: 10, high: 20, modseq: 100 }), mb, 5) == .Reset
+    assert imap_plan(.Some(ImapCheckpoint { validity: 10, high: 15, modseq: 100 }), mb, 5) == .Unchanged
+    assert imap_plan(.Some(ImapCheckpoint { validity: 10, high: 15, modseq: 90 }), mb, 5) == .Incremental { high: 15, modseq: 90 }
+    assert imap_plan(.Some(ImapCheckpoint { validity: 10, high: 15, modseq: 101 }), mb, 5) == .Full
+    let sticky_off = ImapMailbox { validity: 10, exists: 5, uid_next: .Some(20), highest_modseq: .Some(100), uid_not_sticky: true }
+    assert imap_plan(.Some(ImapCheckpoint { validity: 10, high: 15, modseq: 100 }), sticky_off, 5) == .Full
+}
+
+test "imap_reconcile requires positive evidence for removals and imap_flag_plan partitions targets" {
+    let mb = ImapMailbox { validity: 7, exists: 2 }
+    let known: Vec<ImapSeen> = [
+        ImapSeen { uid: 1, unread: true, starred: false },
+        ImapSeen { uid: 2, unread: false, starred: false },
+    ]
+    let obs_partial = ImapObserved { rows: [ImapSeen { uid: 1, unread: false, starred: true }], complete: false }
+    let d_partial = imap_reconcile(mb, known, obs_partial)
+    assert d_partial.removed.len() == 0 && d_partial.changed.len() == 1
+
+    let mb_one = ImapMailbox { validity: 7, exists: 2 }
+    let obs_full = ImapObserved {
+        rows: [ImapSeen { uid: 1, unread: false, starred: true }, ImapSeen { uid: 3, unread: true, starred: false }],
+        complete: true,
+    }
+    let d_full = imap_reconcile(mb_one, known, obs_full)
+    assert d_full.arrived.len() == 1 && d_full.changed.len() == 1 && d_full.removed.len() == 1 && d_full.removed[0] == 2
+    let changes = imap_delta_changes("INBOX", 7, d_full)
+    assert changes.len() == 4
+
+    let fp = imap_flag_plan([1, 2, 9], known, .SetRead(true))?
+    assert fp.gone.len() == 1 && fp.gone[0] == 9
+    assert fp.unchanged.len() == 1 && fp.unchanged[0] == 2
+    assert fp.todo.len() == 1 && fp.todo[0].lo == 1 && fp.todo[0].hi == 1
+    let bad_mut = try { let _ = imap_flag_plan([1], known, .Archive)?; false } catch { ProviderError.Unsupported => true, _ => ? }
+    assert bad_mut
+}
+
+test "imapw_status_tail keeps valid PERMANENTFLAGS when a keyword contains brackets (#71)" {
+    let line = b"* OK [PERMANENTFLAGS (\\Answered \\Flagged OIB-Seen-[Gmail]/All Mail \\*)] Flags permitted."
+    let tail = imapw_status_tail(line, 4)
+    match tail.code {
+        .PermanentFlags(flags) => {
+            assert flags.contains("\\Answered") && flags.contains("\\Flagged") && flags.contains("\\*")
+            assert !flags.contains("OIB-Seen-[Gmail]/All")
+        }
+        _ => assert false
+    }
+    // Non-PERMANENTFLAGS with unbalanced '(' still stops at the first ']' per RFC 3501.
+    let unavail = imapw_status_tail(b"A1 NO [UNAVAILABLE (maint] retry later", 5)
+    assert unavail.code is .Other { .. } && unavail.text == "retry later"
+}
+
+test "imapf_read_take ignores mismatched RFC822.SIZE, caps actual bytes, and rejects empty initial body (#93)" {
+    // Over-reported RFC822.SIZE > max_bytes succeeds when actual bytes fit within max_bytes.
+    let r = ImapRead.new(ImapPlace { mailbox: "INBOX", key: "INBOX", validity: 1 }, 7, 20)
+    let done = ImapDone {
+        kind: .FetchRaw,
+        status: .Ok,
+        fetched: [ImapFetch {
+            uid: .Some(7),
+            size: .Some(999),
+            bodies: [ImapBody { section: "", origin: .Some(0), data: .Some(b"From: a@b\r\n\r\nhi".to_vec()) }],
+        }],
+    }
+    assert imapf_read_take(mut r, done)?
+    assert r.raw.bytes.len() == 15
+
+    // Actual bytes exceeding max_bytes fail .Limit even when RFC822.SIZE is tiny.
+    let r_big = ImapRead.new(ImapPlace { mailbox: "INBOX", key: "INBOX", validity: 1 }, 8, 4)
+    let done_big = ImapDone {
+        kind: .FetchRaw,
+        status: .Ok,
+        fetched: [ImapFetch {
+            uid: .Some(8),
+            size: .Some(2),
+            bodies: [ImapBody { section: "", origin: .Some(0), data: .Some(b"12345".to_vec()) }],
+        }],
+    }
+    let hit_limit = try { let _ = imapf_read_take(mut r_big, done_big)?; false } catch { ProviderError.Limit => true, _ => ? }
+    assert hit_limit
+
+    // Empty initial body with non-zero RFC822.SIZE fails instead of returning empty message.
+    let r_empty = ImapRead.new(ImapPlace { mailbox: "INBOX", key: "INBOX", validity: 1 }, 9, 100)
+    let done_empty = ImapDone {
+        kind: .FetchRaw,
+        status: .Ok,
+        fetched: [ImapFetch {
+            uid: .Some(9),
+            size: .Some(42),
+            bodies: [ImapBody { section: "", origin: .Some(0), data: .Some([]) }],
+        }],
+    }
+    let bad_empty = try { let _ = imapf_read_take(mut r_empty, done_empty)?; false } catch { ProviderError.Provider { .. } => true, _ => ? }
+    assert bad_empty
+}
+
+test "ImapSession.login requires TLS, rejects LOGINDISABLED, and quotes credentials (#73)" {
+    let plain = ImapSession.new(ImapLimits {}, false)
+    plain.receive(b"* OK [CAPABILITY IMAP4rev1] ready\r\n")?
+    let no_tls = try { plain.login("u", "p")?; false } catch { ProviderError.Tls => true, _ => ? }
+    assert no_tls
+
+    let dis = ImapSession.new(ImapLimits {}, true)
+    dis.receive(b"* OK [CAPABILITY IMAP4rev1 LOGINDISABLED] ready\r\n")?
+    let blocked = try { dis.login("u", "p")?; false } catch { ProviderError.Unsupported => true, _ => ? }
+    assert blocked
+
+    // Empty capabilities fail closed until CAPABILITY is received.
+    let nocap = ImapSession.new(ImapLimits {}, true)
+    nocap.receive(b"* OK ready\r\n")?
+    let no_caps_err = try { nocap.login("u", "p")?; false } catch { ProviderError.Unsupported => true, _ => ? }
+    assert no_caps_err
+
+    let ok = ImapSession.new(ImapLimits {}, true)
+    ok.receive(b"* OK [CAPABILITY IMAP4rev1] ready\r\n")?
+    ok.login("alice@example.invalid", "p\"a\\s")?
+    let wire = ok.take_output()
+    let ws = std.text.from_utf8_slice(wire.view_of())?
+    assert ws == "A1 LOGIN \"alice@example.invalid\" \"p\\\"a\\\\s\"\r\n"
+    // Unexpected '+' continuation during quoted LOGIN fails .Protocol.
+    let bad_cont = try { ok.receive(b"+ continue\r\n")?; false } catch { ProviderError.Protocol => true, _ => ? }
+    assert bad_cont
+
+    let ok2 = ImapSession.new(ImapLimits {}, true)
+    ok2.receive(b"* OK [CAPABILITY IMAP4rev1] ready\r\n")?
+    ok2.login("alice@example.invalid", "secret")?
+    let _ = ok2.take_output()
+    ok2.receive(b"A1 OK logged in\r\n")?
+    assert ok2.state() == .Authenticated
+}

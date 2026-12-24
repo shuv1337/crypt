@@ -720,11 +720,11 @@ fn rbi_alarm(s: Shell) -> bool {
 
 /// The quiet line over the rows, spoken once and taking one row slot (spaces_menu.blood
 /// `spm_heading`'s box and type).
-fn rbi_heading_line(text: str, color: ui.Color, mut v: ui.slab.View<Act>) {
-    let box = v.col("heading", .Fill, .Fixed(HEADING_H - ROW_INSET), 0.0)
-    v.pad(insets(ROW_INSET + PAL_WORDS_X, 16.0, ROW_INSET + 12.0, 0.0))
+fn rbi_heading_line(text: str, color: ui.Color, mut v: ui.View<Act>) {
+    let box = v.open_col("heading", ui.Box { w: .Fill, h: .Fixed(HEADING_H - ROW_INSET), gap: 0.0 })
+    paper.v_pad(mut v, insets(ROW_INSET + PAL_WORDS_X, 16.0, ROW_INSET + 12.0, 0.0))
     v.describe(0, text)
-    let words = v.col("words", .Fill, .Fill, 0.0)
+    let words = v.open_col("words", ui.Box { w: .Fill, h: .Fill, gap: 0.0 })
     v.decorative()
     line(mut v, "title", text, .Fill, 16.0, font(PT_DAY, ui.FACE_SEMIBOLD), color)
     v.end(move words)
@@ -733,17 +733,17 @@ fn rbi_heading_line(text: str, color: ui.Color, mut v: ui.slab.View<Act>) {
 
 /// A filter the account can take: `pal_row`'s layout with switch semantics and a check mark
 /// at its end while it is ticked (spaces_menu.blood `spm_row`).
-fn rbi_tick_row(s: Shell, k: Look, item: PaletteItem, filter: u64, index: u64, under: bool, mut v: ui.slab.View<Act>) {
+fn rbi_tick_row(s: Shell, k: Look, item: PaletteItem, filter: u64, index: u64, under: bool, mut v: ui.View<Act>) {
     let ticked = filter < s.rulebook.intake.filters.len() && s.rulebook.intake.filters[filter].picked
     let said = if item.detail.len() > 0 { "${item.title}. ${item.detail}" } else { item.title.clone() }
-    let cell = v.col_ix(index, .Fill, .Fixed(PALETTE_ROW_H), 0.0)
-    let box = v.stack("row", .Fill, .Fill)
+    let cell = v.open_col_ix(index, ui.Box { w: .Fill, h: .Fixed(PALETTE_ROW_H), gap: 0.0 })
+    let box = v.open_stack("row", ui.Box { w: .Fill, h: .Fill })
     let _ = hit(mut v, "pick", said, if under { k.sheet_lift } else { ui.Color.clear() }, k.sheet_lift, s.hover,
         R_SHEET_ROW, Act.PalettePick { index })
     v.describe_switch(ticked)
-    let words = v.aligned("words", .Fill, .Fill, 10.0, .Baseline)
+    let words = v.open_row("words", ui.Box { w: .Fill, h: .Fill, gap: 10.0, align: .Baseline })
     v.decorative()
-    v.pad(insets(PAL_WORDS_X, 13.5, 12.0, 0.0))
+    paper.v_pad(mut v, insets(PAL_WORDS_X, 13.5, 12.0, 0.0))
     line(mut v, "title", item.title, .Hug, LH_CONTROL, font(PT_CONTROL, ui.FACE_REGULAR),
         if under || ticked { k.text } else { k.muted })
     line(mut v, "detail", item.detail, .Fill, LH_CONTROL, font(PT_CONTROL, ui.FACE_REGULAR), k.faint)
@@ -755,20 +755,20 @@ fn rbi_tick_row(s: Shell, k: Look, item: PaletteItem, filter: u64, index: u64, u
 
 /// A skipped filter: the same line a tone back, with nothing to press. The keys can rest on
 /// it, and a screen reader hears its name and why it was skipped as one sentence.
-fn rbi_skipped_row(k: Look, item: PaletteItem, index: u64, under: bool, mut v: ui.slab.View<Act>) {
-    let cell = v.col_ix(index, .Fill, .Fixed(PALETTE_ROW_H), 0.0)
-    if under { v.style(ui.slab.Style { fill_color: .Some(k.sheet_lift), radius: R_SHEET_ROW }) }
+fn rbi_skipped_row(k: Look, item: PaletteItem, index: u64, under: bool, mut v: ui.View<Act>) {
+    let cell = v.open_col_ix(index, ui.Box { w: .Fill, h: .Fixed(PALETTE_ROW_H), gap: 0.0 })
+    if under { paper.v_style(mut v, ui.Style { bg: .Some(k.sheet_lift), radius: R_SHEET_ROW }) }
     v.describe(0, "${item.title}. ${item.detail}")
-    let words = v.aligned("words", .Fill, .Fill, 10.0, .Baseline)
+    let words = v.open_row("words", ui.Box { w: .Fill, h: .Fill, gap: 10.0, align: .Baseline })
     v.decorative()
-    v.pad(insets(PAL_WORDS_X, 13.5, 12.0, 0.0))
+    paper.v_pad(mut v, insets(PAL_WORDS_X, 13.5, 12.0, 0.0))
     line(mut v, "title", item.title, .Hug, LH_CONTROL, font(PT_CONTROL, ui.FACE_REGULAR), if under { k.muted } else { k.faint })
     line(mut v, "detail", item.detail, .Fill, LH_CONTROL, font(PT_CONTROL, ui.FACE_REGULAR), k.faint)
     v.end(move words)
     v.end(move cell)
 }
 
-fn rbi_draw_row(s: Shell, k: Look, item: PaletteItem, index: u64, under: bool, mut v: ui.slab.View<Act>) {
+fn rbi_draw_row(s: Shell, k: Look, item: PaletteItem, index: u64, under: bool, mut v: ui.View<Act>) {
     if item.act is .Rule { go: .ImportToggle { filter } } {
         rbi_tick_row(s, k, item, filter, index, under, mut v)
     } else if item.act is .Noop {
@@ -781,15 +781,15 @@ fn rbi_draw_row(s: Shell, k: Look, item: PaletteItem, index: u64, under: bool, m
 /// The rows' block of the sheet on an import's review (`pal_rows`): the line that says what
 /// will happen, then the menu's own column of rows with the window that follows the cursor,
 /// or one quiet line while the file is read or nothing typed is found.
-pub fn rule_import_rows(s: Shell, k: Look, room: u64, mut v: ui.slab.View<Act>) {
+pub fn rule_import_rows(s: Shell, k: Look, room: u64, mut v: ui.View<Act>) {
     rbi_heading_line(rbi_heading(s), if rbi_alarm(s) { k.warn } else { k.faint }, mut v)
     let fit: u64 = if room > 1 { room - 1 } else { 1 }
     let n = s.palette.items.len()
-    let list = v.col("rows", .Fill, .Hug, 0.0)
-    v.pad(insets(ROW_INSET, ROW_INSET, ROW_INSET, 6.0))
+    let list = v.open_col("rows", ui.Box { w: .Fill, h: .Hug, gap: 0.0 })
+    paper.v_pad(mut v, insets(ROW_INSET, ROW_INSET, ROW_INSET, 6.0))
     if n == 0 {
-        let cell = v.col("none", .Fill, .Fixed(PALETTE_ROW_H), 0.0)
-        v.pad(insets(PAL_WORDS_X, 13.5, PAL_WORDS_X, 0.0))
+        let cell = v.open_col("none", ui.Box { w: .Fill, h: .Fixed(PALETTE_ROW_H), gap: 0.0 })
+        paper.v_pad(mut v, insets(PAL_WORDS_X, 13.5, PAL_WORDS_X, 0.0))
         line(mut v, "why", rule_menu_empty(s), .Fill, LH_CONTROL, font(PT_CONTROL, ui.FACE_REGULAR), k.muted)
         v.end(move cell)
     } else {

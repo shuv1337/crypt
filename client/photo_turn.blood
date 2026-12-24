@@ -242,7 +242,7 @@ fn photo_turn(mut s: Shell, tx: std.sync.Sink<PhotoJob>) {
 
 /// Dropping the grant also drops the old texture, including an image owned
 /// by a folded message. No press on the previous document can restore it.
-fn photo_retire(mut s: Shell, mut sh: ui.WindowShell) needs { ui.WindowHost } {
+fn photo_retire(mut s: Shell, mut sh: ui.Window) needs { ui.WindowHost } {
     let i = s.pictures.items.len()
     while i > 0 {
         i -= 1
@@ -267,7 +267,7 @@ fn photo_retire(mut s: Shell, mut sh: ui.WindowShell) needs { ui.WindowHost } {
 
 /// A headless capture can show a picture already present in this profile.
 /// The worker also checks its own host handle and never opens a stream.
-fn photo_capture(mut s: Shell, mut sh: ui.WindowShell,
+fn photo_capture(mut s: Shell, mut sh: ui.Window,
     tx: std.sync.Sink<PhotoJob>, rx: std.sync.Channel<PhotoReply>,
     look: std.sync.Sink<PhotoLook>, known: std.sync.Channel<PhotoKnown>) needs { ui.WindowHost, NativeDesktop } {
     if !s.photos.local || !s.photos.capture || !s.reader.open { return }

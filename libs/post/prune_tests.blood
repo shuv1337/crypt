@@ -1,0 +1,274 @@
+namespace post
+
+const PRUNE_TEST_NOW: u64 = 1_800_000_000_000
+const PRUNE_OLD: u64 = PRUNE_TEST_NOW - 10 * 86_400_000
+
+priv fn pt_db() -> sqlite.Db needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let db = sqlite.Db.open_memory()?
+    errdefer { sqlite.Db.close(move db) ?? () }
+    init(mut db)?
+    let _ = ensure_account(mut db, "a", "A", "local", "", "a@example.invalid", PRUNE_OLD)?
+    db
+}
+
+test "prune removes expired discarded drafts and BLOBs while keeping active or referenced drafts" {
+    provide { sqlite.SqliteSys } {
+        let db = pt_db()?
+        defer { sqlite.Db.close(move db) ?? () }
+        exec(mut db, "INSERT INTO drafts(id, account, revision, mode, state, saved_ms, discarded_ms) VALUES
+            ('old_disc', 'a', 1, 'new', 'discarded', ?1, ?1),
+            ('fresh_disc', 'a', 1, 'new', 'discarded', ?2, ?2),
+            ('open_d', 'a', 1, 'new', 'open', ?1, NULL),
+            ('remote_d', 'a', 1, 'new', 'discarded', ?1, ?1)",
+            [.UInt(PRUNE_OLD), .UInt(PRUNE_TEST_NOW - 1_000)])?
+        exec(mut db, "INSERT INTO draft_files(draft, id, ordinal, name, mime, size, sha256, taken_ms, data)
+            VALUES ('old_disc', 'f1', 0, 'a.bin', 'application/octet-stream', 2, '00', ?1, X'0102')", [.UInt(PRUNE_OLD)])?
+        exec(mut db, "INSERT INTO draft_remote(draft, account, state, claim) VALUES ('remote_d', 'a', 'deleted', 'save')", [])?
+        exec(mut db, "INSERT INTO drafts(id, account, revision, mode, state, saved_ms, discarded_ms) VALUES ('local_disc', 'a', 1, 'new', 'discarded', ?1, ?1)", [.UInt(PRUNE_OLD)])?
+        exec(mut db, "INSERT INTO draft_remote(draft, account, state, claim) VALUES ('local_disc', 'a', 'local', '')", [])?
+
+        let rep = prune(mut db, PRUNE_TEST_NOW)?
+        assert rep.drafts == 2
+        assert !has_row(mut db, "SELECT 1 FROM drafts WHERE id = 'old_disc'", [])?
+        assert !has_row(mut db, "SELECT 1 FROM drafts WHERE id = 'local_disc'", [])?
+        assert get_int(mut db, "SELECT count(*) FROM draft_files", [])? == 0
+        assert has_row(mut db, "SELECT 1 FROM drafts WHERE id = 'fresh_disc'", [])?
+        assert has_row(mut db, "SELECT 1 FROM drafts WHERE id = 'open_d'", [])?
+        assert has_row(mut db, "SELECT 1 FROM drafts WHERE id = 'remote_d'", [])?
+    }
+}
+
+test "prune trims watch_events, arrivals, terminal intents, returned snoozes, and preserves sqlite_sequence" {
+    provide { sqlite.SqliteSys } {
+        let db = pt_db()?
+        defer { sqlite.Db.close(move db) ?? () }
+        let m = in_Mail { account: "a", id: "m1", thread: "t1", sender: "S", address: "s@example.invalid",
+            recipients: "a@example.invalid", cc: "", subject: "Sub", date: PRUNE_OLD.to_i64(),
+            text: "hi", html: "", unread: true, starred: false, mailbox: "inbox", files: [] }
+        assert in_store(mut db, m, PRUNE_OLD, true)?
+        let .Some(rid) = message_rid(mut db, "a", "m1")? else { assert false; return }
+        // Insert 5,005 old arrivals and watch_events; prune must keep exactly 5,000 and preserve sqlite_sequence.
+        db.exec("BEGIN")?
+        for _i in 0..5004u64 {
+            exec(mut db, "INSERT INTO arrivals(rid, arrived_ms) VALUES (?1, ?2)", [.Int(rid), .UInt(PRUNE_OLD)])?
+            exec(mut db, "INSERT INTO watch_events(account, kind, at_ms) VALUES ('a', 'message.sent', ?1)", [.UInt(PRUNE_OLD)])?
+        }
+        db.exec("COMMIT")?
+        // Returned snooze on a thread still in :inbox is kept; one outside :inbox is pruned.
+        exec(mut db, "INSERT INTO org_snoozes(account, thread, until_ms, at_ms, label, state, returned_ms)
+            VALUES ('a', 't1', ?1, ?1, 'L', 'returned', ?1)", [.UInt(PRUNE_OLD)])?
+        let m2 = in_Mail { account: "a", id: "m2", thread: "t2", sender: "S", address: "s@example.invalid",
+            recipients: "a@example.invalid", cc: "", subject: "Sub2", date: PRUNE_OLD.to_i64(),
+            text: "hi", html: "", unread: false, starred: false, mailbox: "archive", files: [] }
+        assert in_store(mut db, m2, PRUNE_OLD, false)?
+        exec(mut db, "INSERT INTO org_snoozes(account, thread, until_ms, at_ms, label, state, returned_ms)
+            VALUES ('a', 't2', ?1, ?1, 'L', 'returned', ?1)", [.UInt(PRUNE_OLD)])?
+
+        // Ops kept within 500 retain their terminal intents; screened ops are preserved even past 500.
+        db.exec("BEGIN")?
+        for i in 1..504i64 {
+            exec(mut db, "INSERT INTO ops(id, kind, verb, at_ms) VALUES (?1, 'mail', 'read', ?2)", [.Int(i), .UInt(PRUNE_OLD)])?
+        }
+        db.exec("COMMIT")?
+        exec(mut db, "INSERT INTO intents(account, op, rid, cid, verb, state, created_ms, settled_ms) VALUES
+            ('a', 1, ?1, 1, 'read', 'done', ?2, ?2),
+            ('a', 2, ?1, 1, 'read', 'done', ?2, ?2),
+            ('a', 503, ?1, 1, 'read', 'done', ?2, ?2)", [.Int(rid), .UInt(PRUNE_OLD)])?
+        exec(mut db, "INSERT INTO screened(rid, account, thread, sender, boxes_before, boxes_after, op, at_ms) VALUES (?1, 'a', 't1', 'hold@example.invalid', 'a:inbox', '', 2, ?2)", [.Int(rid), .UInt(PRUNE_OLD)])?
+
+        let rep = prune(mut db, PRUNE_TEST_NOW)?
+        assert rep.watch_events == 5
+        assert rep.arrivals == 5
+        assert rep.snoozes == 1
+        assert has_row(mut db, "SELECT 1 FROM org_snoozes WHERE thread = 't1'", [])?
+        assert !has_row(mut db, "SELECT 1 FROM org_snoozes WHERE thread = 't2'", [])?
+        // op 1 & 3 are pruned (op 1's done intent cascades); op 2 (screened) and op 503 (recent) stay with their intents.
+        assert rep.ops == 2
+        assert !has_row(mut db, "SELECT 1 FROM ops WHERE id = 1", [])?
+        assert !has_row(mut db, "SELECT 1 FROM intents WHERE op = 1", [])?
+        assert has_row(mut db, "SELECT 1 FROM ops WHERE id = 2", [])?
+        assert has_row(mut db, "SELECT 1 FROM intents WHERE op = 2", [])?
+        assert has_row(mut db, "SELECT 1 FROM intents WHERE op = 503", [])?
+        assert get_int(mut db, "SELECT count(*) FROM watch_events", [])? == PRUNE_EVENTS_KEPT
+        assert get_int(mut db, "SELECT count(*) FROM arrivals", [])? == PRUNE_ARRIVALS_KEPT
+        // NewMail watermark stays at sqlite_sequence even if all rows are later removed.
+        exec(mut db, "DELETE FROM arrivals", [])?
+        let nm = run(mut db, "{\"NewMail\":{\"after\":0,\"limit\":10}}", PRUNE_TEST_NOW)?
+        assert nm.contains("\"last\":5005")
+    }
+}
+
+test "in_remove cleans org_pin_items and orphaned org_pin_ops" {
+    provide { sqlite.SqliteSys } {
+        let db = pt_db()?
+        defer { sqlite.Db.close(move db) ?? () }
+        exec(mut db, "INSERT INTO org_pin_ops(id, at_ms) VALUES (1, ?1)", [.UInt(PRUNE_OLD)])?
+        exec(mut db, "INSERT INTO org_pin_items(op, account, thread, pinned) VALUES (1, 'a', 't1', 1)", [])?
+        let res = run(mut db, "{\"Remove\":\"a\"}", PRUNE_TEST_NOW)?
+        assert res.contains("\"Removed\"")
+        assert get_int(mut db, "SELECT count(*) FROM org_pin_items", [])? == 0
+        assert get_int(mut db, "SELECT count(*) FROM org_pin_ops", [])? == 0
+    }
+}
+
+test "org_quiet_undone only removes mutes and blocks linked to the undone op" {
+    provide { sqlite.SqliteSys } {
+        let db = pt_db()?
+        defer { sqlite.Db.close(move db) ?? () }
+        let m = in_Mail { account: "a", id: "m1", thread: "t1", sender: "S", address: "spam@example.invalid",
+            recipients: "a@example.invalid", cc: "", subject: "Sub", date: PRUNE_TEST_NOW.to_i64(),
+            text: "hi", html: "", unread: true, starred: false, mailbox: "inbox", files: [] }
+        assert in_store(mut db, m, PRUNE_TEST_NOW, true)?
+
+        // Unrelated Open/read op 1s earlier must NOT be paired with Block or undo it.
+        exec(mut db, "INSERT INTO ops(id, kind, verb, at_ms) VALUES (10, 'local', 'read', ?1)", [.UInt(PRUNE_TEST_NOW - 1_000)])?
+        exec(mut db, "INSERT INTO op_items(op, account, thread, rid, message, boxes_before, boxes_after, unread_before, unread_after, starred_before, starred_after, outcome)
+            VALUES (10, 'a', 't1', 1, 'm1', 'a:inbox', 'a:inbox', 1, 0, 0, 0, 'done')", [])?
+        let bres = run(mut db, "{\"Block\":{\"address\":\"spam@example.invalid\",\"name\":\"S\",\"on\":true,\"from\":{\"account\":\"a\",\"id\":\"t1\"}}}", PRUNE_TEST_NOW)?
+        assert bres.contains("Configured")
+        org_quiet_undone(mut db, 10)?
+        assert has_row(mut db, "SELECT 1 FROM org_blocked WHERE address = 'spam@example.invalid'", [])?
+
+        // Paired archive op immediately before Mute IS linked and IS undone with that op.
+        exec(mut db, "INSERT INTO ops(id, kind, verb, at_ms) VALUES (11, 'mail', 'archive', ?1)", [.UInt(PRUNE_TEST_NOW - 500)])?
+        exec(mut db, "INSERT INTO op_items(op, account, thread, rid, message, boxes_before, boxes_after, unread_before, unread_after, starred_before, starred_after, outcome)
+            VALUES (11, 'a', 't1', 1, 'm1', 'a:inbox', '', 0, 0, 0, 0, 'done')", [])?
+        let mres = run(mut db, "{\"Mute\":{\"key\":{\"account\":\"a\",\"id\":\"t1\"},\"on\":true}}", PRUNE_TEST_NOW)?
+        assert mres.contains("Configured")
+        assert org_is_muted(mut db, "a", "t1")?
+        org_quiet_undone(mut db, 11)?
+        assert !org_is_muted(mut db, "a", "t1")?
+
+        // Unknown/unowned explicit op ids are rejected; a matching undone op succeeds.
+        assert run(mut db, "{\"Mute\":{\"key\":{\"account\":\"a\",\"id\":\"t1\"},\"on\":true,\"op\":99}}", PRUNE_TEST_NOW)?.contains("\"err\":\"Invalid\"")
+        exec(mut db, "INSERT INTO ops(id, kind, verb, at_ms) VALUES (12, 'mail', 'archive', ?1)", [.UInt(PRUNE_TEST_NOW - 100)])?
+        exec(mut db, "INSERT INTO op_items(op, account, thread, rid, message, boxes_before, boxes_after, unread_before, unread_after, starred_before, starred_after, outcome)
+            VALUES (12, 'a', 't1', 1, 'm1', 'a:inbox', '', 0, 0, 0, 0, 'done')", [])?
+        let m_exp = run(mut db, "{\"Mute\":{\"key\":{\"account\":\"a\",\"id\":\"t1\"},\"on\":true,\"op\":12}}", PRUNE_TEST_NOW)?
+        assert m_exp.contains("Configured")
+        org_quiet_undone(mut db, 11)?
+        assert org_is_muted(mut db, "a", "t1")?
+        org_quiet_undone(mut db, 12)?
+        assert !org_is_muted(mut db, "a", "t1")?
+        assert run(mut db, "{\"Mute\":{\"key\":{\"account\":\"a\",\"id\":\"t1\"},\"on\":true,\"op\":0}}", PRUNE_TEST_NOW)?.contains("\"err\":\"Invalid\"")
+    }
+}
+
+test "transient empty thread retains user metadata across IMAP move and prunes after retention" {
+    provide { sqlite.SqliteSys } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        init(mut db)?
+        let _ = account_put(mut db, Remote {
+            account: "im", kind: .Imap, address: "u@example.invalid", owner: "u@example.invalid", name: "U",
+            imap: Endpoint { host: "imap.example.invalid", port: 993, user: "u" },
+            smtp: Endpoint { host: "smtp.example.invalid", port: 465, user: "u" },
+        }, PRUNE_OLD)?
+        let _ = sy_places(mut db, "im", [
+            Place { key: "INBOX", remote: "INBOX", role: .Inbox, name: "Inbox" },
+            Place { key: "Work", remote: "Work", role: .Custom, name: "Work" },
+        ], true, PRUNE_OLD)?
+        let _ = sy_apply(mut db, SyncBatch {
+            account: "im", place: "INBOX", validity: 1,
+            items: [.Mail { mail: SyncMail {
+                key: "in-1", uid: 1, mid: "move-1@example.invalid",
+                sender: "S", address: "s@example.invalid", to: "u@example.invalid",
+                subject: "Important", date: PRUNE_OLD.to_i64(), text: "Hi", unread: true,
+            } }],
+            end: .Complete { checkpoint: "1:1:1" },
+        }, PRUNE_OLD)?
+        let tid = "move-1@example.invalid"
+        exec(mut db, "INSERT INTO org_pins(account, thread, at_ms) VALUES ('im', ?1, ?2)", [.Text(tid.clone()), .UInt(PRUNE_OLD)])?
+        exec(mut db, "INSERT INTO mail_tasks(account, thread, title, due) VALUES ('im', ?1, 'Follow up', '')", [.Text(tid.clone())])?
+        exec(mut db, "INSERT INTO watched(account, thread, at_ms) VALUES ('im', ?1, ?2)", [.Text(tid.clone()), .UInt(PRUNE_OLD)])?
+        exec(mut db, "INSERT INTO org_muted(account, thread, at_ms) VALUES ('im', ?1, ?2)", [.Text(tid.clone()), .UInt(PRUNE_OLD)])?
+        exec(mut db, "INSERT INTO org_followups(account, thread, after_ms, until_ms, at_ms, state) VALUES ('im', ?1, ?2, ?2, ?2, 'waiting')", [.Text(tid.clone()), .UInt(PRUNE_OLD)])?
+        exec(mut db, "INSERT INTO org_snoozes(account, thread, until_ms, at_ms, label, state) VALUES ('im', ?1, ?2, ?2, 'im:work', 'away')", [.Text(tid.clone()), .UInt(PRUNE_OLD)])?
+
+        // Source folder removes the message before destination delivers it.
+        let _ = sy_apply(mut db, SyncBatch {
+            account: "im", place: "INBOX", validity: 1,
+            items: [.Removed { key: "in-1" }],
+            end: .Complete { checkpoint: "1:1:2" },
+        }, PRUNE_OLD + 100)?
+        assert !thread_exists(mut db, "im", tid)?
+        assert has_row(mut db, "SELECT 1 FROM thread_empty WHERE account = 'im' AND thread = ?1 AND emptied_ms = ?2", [.Text(tid.clone()), .UInt(PRUNE_OLD + 100)])?
+        // Empty thread is hidden from org_later_next/tick (without poisoning org_looked), listing commands, and org_snooze_end.
+        assert org_later_next(mut db)? is .None
+        assert org_later_tick(mut db, PRUNE_OLD + 1_000)? == 0
+        assert get_int(mut db, "SELECT coalesce((SELECT n FROM meta WHERE k = 'org_looked'), 0)", [])? == 0
+        assert !org_snooze_end(mut db, "im", tid, PRUNE_OLD + 1_000)?
+        assert !run(mut db, "\"Pinned\"", PRUNE_OLD + 1_000)?.contains(tid)
+        assert !run(mut db, "\"WatchedThreads\"", PRUNE_OLD + 1_000)?.contains(tid)
+        assert !run(mut db, "\"Quiet\"", PRUNE_OLD + 1_000)?.contains(tid)
+        assert !run(mut db, "{\"Snoozes\":null}", PRUNE_OLD + 1_000)?.contains(tid)
+        assert !run(mut db, "{\"FollowUps\":null}", PRUNE_OLD + 1_000)?.contains(tid)
+
+        // Destination folder delivers the moved message with the same Message-ID.
+        let _ = sy_apply(mut db, SyncBatch {
+            account: "im", place: "Work", validity: 2,
+            items: [.Mail { mail: SyncMail {
+                key: "work-1", uid: 1, mid: "move-1@example.invalid",
+                sender: "S", address: "s@example.invalid", to: "u@example.invalid",
+                subject: "Important", date: PRUNE_OLD.to_i64(), text: "Hi", unread: true,
+            } }],
+            end: .Complete { checkpoint: "2:1:1" },
+        }, PRUNE_OLD + 200)?
+        assert thread_exists(mut db, "im", tid)?
+        assert !has_row(mut db, "SELECT 1 FROM thread_empty WHERE account = 'im' AND thread = ?1", [.Text(tid.clone())])?
+        assert has_row(mut db, "SELECT 1 FROM org_pins WHERE account = 'im' AND thread = ?1", [.Text(tid.clone())])?
+        assert has_row(mut db, "SELECT 1 FROM mail_tasks WHERE account = 'im' AND thread = ?1", [.Text(tid.clone())])?
+        assert has_row(mut db, "SELECT 1 FROM watched WHERE account = 'im' AND thread = ?1", [.Text(tid.clone())])?
+        assert has_row(mut db, "SELECT 1 FROM org_snoozes WHERE account = 'im' AND thread = ?1 AND state = 'away'", [.Text(tid.clone())])?
+
+        // Permanent removal is kept within retention and cascaded once past retention.
+        let _ = sy_apply(mut db, SyncBatch {
+            account: "im", place: "Work", validity: 2,
+            items: [.Removed { key: "work-1" }],
+            end: .Complete { checkpoint: "2:1:2" },
+        }, PRUNE_OLD + 300)?
+        assert prune(mut db, PRUNE_OLD + 86_400_000)?.threads == 0
+        assert has_row(mut db, "SELECT 1 FROM mail_tasks WHERE account = 'im' AND thread = ?1", [.Text(tid.clone())])?
+        assert prune(mut db, PRUNE_TEST_NOW)?.threads == 1
+        assert !has_row(mut db, "SELECT 1 FROM mail_tasks WHERE account = 'im' AND thread = ?1", [.Text(tid.clone())])?
+        assert !has_row(mut db, "SELECT 1 FROM thread_empty WHERE account = 'im' AND thread = ?1", [.Text(tid.clone())])?
+
+        // A thread without user metadata is deleted immediately on removal (no thread_empty row).
+        let _ = sy_apply(mut db, SyncBatch {
+            account: "im", place: "INBOX", validity: 1,
+            items: [.Mail { mail: SyncMail {
+                key: "plain-1", uid: 2, mid: "plain-1@example.invalid",
+                sender: "S", address: "s@example.invalid", to: "u@example.invalid",
+                subject: "Plain", date: PRUNE_OLD.to_i64(), text: "Hi",
+            } }],
+            end: .Open,
+        }, PRUNE_OLD + 400)?
+        let _ = sy_apply(mut db, SyncBatch {
+            account: "im", place: "INBOX", validity: 1,
+            items: [.Removed { key: "plain-1" }],
+            end: .Open,
+        }, PRUNE_OLD + 500)?
+        assert !thread_row_exists(mut db, "im", "plain-1@example.invalid")?
+
+        // Clearing metadata on a retained empty thread allows immediate pruning, while resetting=1 defers it.
+        let _ = sy_apply(mut db, SyncBatch {
+            account: "im", place: "INBOX", validity: 1,
+            items: [.Mail { mail: SyncMail {
+                key: "rst-1", uid: 3, mid: "rst-1@example.invalid",
+                sender: "S", address: "s@example.invalid", to: "u@example.invalid",
+                subject: "Rst", date: PRUNE_OLD.to_i64(), text: "Hi",
+            } }],
+            end: .Open,
+        }, PRUNE_OLD + 600)?
+        exec(mut db, "INSERT INTO watched(account, thread, at_ms) VALUES ('im', 'rst-1@example.invalid', ?1)", [.UInt(PRUNE_OLD)])?
+        let _ = sy_apply(mut db, SyncBatch {
+            account: "im", place: "INBOX", validity: 1,
+            items: [.Removed { key: "rst-1" }],
+            end: .Open,
+        }, PRUNE_OLD + 700)?
+        exec(mut db, "UPDATE streams SET resetting = 1 WHERE account = 'im' AND place = 'INBOX'", [])?
+        assert prune(mut db, PRUNE_TEST_NOW)?.threads == 0
+        exec(mut db, "UPDATE streams SET resetting = 0 WHERE account = 'im' AND place = 'INBOX'", [])?
+        assert prune(mut db, PRUNE_TEST_NOW)?.threads == 1
+    }
+}

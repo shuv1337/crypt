@@ -53,7 +53,7 @@ pub struct q_ParsedSearch {
     require_starred: bool
     require_unstarred: bool
     in_roles: Vec<str>
-    in_labels: Vec<str>
+    in_labels: Vec<Vec<str>>
     before_ms: Vec<i64>
     after_ms: Vec<i64>
     rejected: Vec<q_Rejected>
@@ -268,7 +268,11 @@ pub fn q_parse_search(mut db: sqlite.Db, text: str, now_ms: u64) -> q_ParsedSear
     let require_unstarred: bool = false
     let marks: Vec<q_Mark> = []
     let in_roles: Vec<str> = []
-    let in_labels: Vec<str> = []
+    let in_labels: Vec<Vec<str>> = []
+    let seen_in_labels: Vec<str> = []
+    let custom_loaded: bool = false
+    let custom_ids: Vec<str> = []
+    let custom_low: Vec<str> = []
     let before_ms: Vec<i64> = []
     let after_ms: Vec<i64> = []
     let rejected: Vec<q_Rejected> = []
@@ -350,12 +354,32 @@ pub fn q_parse_search(mut db: sqlite.Db, text: str, now_ms: u64) -> q_ParsedSear
                         rejected.push(q_Rejected { token: tk.raw.clone(), reason: "unknownIs" })
                     }
                 } else if op == "in" {
-                    let lv: str = lower(val)
+                    let lv: str = val.lower()
+                    while lv.ends_with("/") { lv = lv[0..lv.len() - 1].clone() }
                     let role_word: str = q_in_role_word(lv)
                     if role_word.len() > 0 {
                         in_roles.push(role_word)
-                    } else if lv.len() > 0 && has_row(mut db, "SELECT 1 FROM mailboxes WHERE role = 'custom' AND lower(name) = ?1", [.Text(lv.clone())])? {
-                        in_labels.push(lv)
+                    } else if lv.len() > 0 {
+                        if !seen_in_labels.contains(lv) {
+                            seen_in_labels.push(lv.clone())
+                            if !custom_loaded {
+                                custom_loaded = true
+                                let st = db.prepare("SELECT id, name FROM mailboxes WHERE role = 'custom'")?
+                                defer { let _ = try st.close() }
+                                while st.step()? {
+                                    custom_ids.push(st.text(0)?)
+                                    custom_low.push(st.text(1)?.lower())
+                                }
+                            }
+                            let prefix: str = "${lv}/"
+                            let matched: Vec<str> = []
+                            for ci in 0..custom_ids.len() {
+                                let mn = custom_low[ci]
+                                if mn == lv || mn.starts_with(prefix) { matched.push(custom_ids[ci].clone()) }
+                            }
+                            if matched.len() > 0 { in_labels.push(move matched) }
+                            else { rejected.push(q_Rejected { token: tk.raw.clone(), reason: "noSuchMailbox" }) }
+                        }
                     } else {
                         rejected.push(q_Rejected { token: tk.raw.clone(), reason: "noSuchMailbox" })
                     }
@@ -531,10 +555,12 @@ pub fn q_build_search_sql(ss: q_SearchScope, p: q_ParsedSearch) -> (str, str, Ve
             conds.push("EXISTS (SELECT 1 FROM shown pr JOIN mailboxes br ON br.id = pr.mailbox WHERE pr.rid = m.rid AND br.role = ?${idx})")
         }
     }
-    for lb in p.in_labels {
-        params.push(.Text(lb.clone()))
-        let idx: u64 = params.len()
-        conds.push("EXISTS (SELECT 1 FROM shown pl JOIN mailboxes bl ON bl.id = pl.mailbox WHERE pl.rid = m.rid AND bl.role = 'custom' AND lower(bl.name) = ?${idx})")
+    for group in p.in_labels {
+        if group.len() > 0 {
+            params.push(.Text(texts_json(group)))
+            let idx: u64 = params.len()
+            conds.push("EXISTS (SELECT 1 FROM shown pl WHERE pl.rid = m.rid AND pl.mailbox IN (SELECT value FROM json_each(?${idx})))")
+        }
     }
     for bm in p.before_ms {
         params.push(.Int(bm))
@@ -962,7 +988,7 @@ priv fn q_anywhere() -> q_SearchScope {
 /// `Command::Locate`: which account has the conversation `id` (the first, in sidebar order).
 pub fn q_locate(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     let id: str = as_text(args)?
-    let owner: Option<str> = find_text(mut db, "SELECT t.account FROM threads t JOIN accounts a ON a.id = t.account WHERE t.id = ?1 ORDER BY a.ordinal LIMIT 1", [.Text(id.clone())])?
+    let owner: Option<str> = find_text(mut db, "SELECT t.account FROM threads t JOIN accounts a ON a.id = t.account WHERE t.id = ?1 AND t.messages > 0 ORDER BY a.ordinal LIMIT 1", [.Text(id.clone())])?
     let .Some(account) = owner else { fail invalid() }
     out.obj()
     out.key("Located")

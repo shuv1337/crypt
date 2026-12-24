@@ -20,7 +20,7 @@ priv fn siw_holds(book: ClientBook, id: str, name: str) -> bool {
 
 /// A window's own book. Removal checks the sessions again at the time of the request.
 priv fn siw_live(mut db: sqlite.Db, mut book: ClientBook, logins: Vec<SignIn>, ask: SignInAppsAsk) -> str
-    needs { sqlite.SqliteSys, std.sys.Time, std.sys.Random } fails { post.Fault, sqlite.SqliteError } {
+    needs { sqlite.SqliteSys, std.sys.Clock, std.sys.Random } fails { post.Fault, sqlite.SqliteError } {
     match ask {
         .List { .. } => {
             book_command(mut db, mut book, logins, false, "\"SignInClients\"") ?? "{\"err\":\"Invalid\"}"
@@ -55,7 +55,7 @@ priv fn siw_live(mut db: sqlite.Db, mut book: ClientBook, logins: Vec<SignIn>, a
 
 /// The demo, a capture and --setup-stdio have no window's book to offer here.
 fn signin_apps_work(mut db: sqlite.Db, mut book: ClientBook, logins: Vec<SignIn>, live: bool, ask: SignInAppsAsk) -> str
-    needs { sqlite.SqliteSys, std.sys.Time, std.sys.Random } {
+    needs { sqlite.SqliteSys, std.sys.Clock, std.sys.Random } {
     if !live {
         if ask is .List { .. } { return "{\"ok\":{\"SignInClients\":[]}}" }
         return "{\"err\":\"Invalid\"}"

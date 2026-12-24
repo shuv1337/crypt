@@ -72,7 +72,6 @@ pub enum LabelTally {
 }
 
 /// A label change the service made, kept so Z can take it back.
-@derive(Clone)
 pub struct LabelDone {
     /// Orders it among everything Z takes back (`Shell.next_ticket`, taken when the person
     /// asked for the change).
@@ -93,7 +92,6 @@ pub struct LabelDone {
 /// One request of the service about a label (`ReqKind.LabelEdit`). The command's JSON is
 /// written when it is sent (label_editor_wire.blood `label_editor_command`). `ticket` is a
 /// change's place among what Z takes back.
-@derive(Clone)
 pub enum LabelAsk {
     /// `{"LabelImpact":{"account":…,"label":…}}`, answered
     /// `{"LabelImpact":{"conversations":…,"messages":…,"only_here":…}}`. `asked` is the
@@ -115,8 +113,7 @@ pub enum LabelAsk {
 
 /// Every workflow of the lane (`Act.LabelEdit`). The command menu's rows send these, and a
 /// headless driver sends the same ones:
-/// `ui.slab.dispatch(mut w, mut s, Act.LabelEdit { act: LabelAct.Choose { delete: false } })`.
-@derive(Clone)
+/// `ui.dispatch(mut w, mut s, Act.LabelEdit { act: LabelAct.Choose { delete: false } })`.
 pub enum LabelAct {
     /// The command menu as the labels that can be renamed, or (`delete`) deleted.
     Choose { delete: bool }
@@ -279,7 +276,7 @@ fn le_show(mut s: Shell) {
 /// time by itself.
 fn le_ask(mut s: Shell, move ask: LabelAsk) {
     let tries: u8 = if ask is .Impact { .. } || ask is .Recount { .. } { 1 } else { 2 }
-    s.net.queue.push(Req { kind: ReqKind.LabelEdit { ask: move ask }, epoch: 0, tries })
+    request_with(mut s, ReqKind.LabelEdit { ask: move ask }, tries)
 }
 
 /// After a label changed: the directory and the list on screen are read again, and a menu

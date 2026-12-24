@@ -2,7 +2,6 @@ namespace crypt
 
 /// Only files selected by the person in a local panel, drop, paste or
 /// command-line argument may become a filesystem operation.
-@derive(Clone)
 pub enum FileJob {
     Add { path: str }
     Original { item: Original }
@@ -472,7 +471,7 @@ pub fn file_finished(mut s: Shell, result: str) {
 /// Only a process holding the mailbox lock has local file capabilities.
 /// None of these commands are routed through the HTTP or WebSocket server.
 priv fn copy_into_draft(mut db: sqlite.Db, draft: str, revision: Option<i64>, path: str, label: str, mime: str) -> str
-    needs { sqlite.SqliteSys, std.sys.Fs, std.sys.Time } fails { sqlite.SqliteError, post.Fault } {
+    needs { sqlite.SqliteSys, std.sys.Fs, std.sys.Clock } fails { sqlite.SqliteError, post.Fault } {
     let .Some(bytes) = read_bounded(path, 67_108_864) else {
         let size = try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0u64 }
         if size > 67_108_864 { fail post.over_limit("attachmentTooLarge") }
@@ -521,7 +520,7 @@ priv fn save_part(mut db: sqlite.Db, key: post.Key, message: str, part: str, pat
     out.finish()
 }
 
-pub fn local_file(mut db: sqlite.Db, job: FileJob, draft: str, revision: Option<i64>) -> str needs { NativeKeychain, sqlite.SqliteSys, std.sys.Time, std.sys.Fs } {
+pub fn local_file(mut db: sqlite.Db, job: FileJob, draft: str, revision: Option<i64>) -> str needs { NativeKeychain, sqlite.SqliteSys, std.sys.Clock, std.sys.Fs } {
     try {
         match job {
             .Add { path } => copy_into_draft(mut db, draft, revision, path, "", "")?
@@ -542,7 +541,7 @@ pub fn local_file(mut db: sqlite.Db, job: FileJob, draft: str, revision: Option<
     }
 }
 
-pub fn local_request(mut db: sqlite.Db, cmd: str) -> str needs { NativeKeychain, sqlite.SqliteSys, std.sys.Time, std.sys.Fs } {
+pub fn local_request(mut db: sqlite.Db, cmd: str) -> str needs { NativeKeychain, sqlite.SqliteSys, std.sys.Clock, std.sys.Fs } {
     let scan = std.json.Cursor.new(cmd)
     let .Some(f) = (scan.next_field() ?? .None) else { return local_command(mut db, cmd) }
     if !(f.key_eq("ExportMessages") || f.key_eq("AttachFile") || f.key_eq("SaveAttachment")) {

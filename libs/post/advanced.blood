@@ -184,15 +184,29 @@ pub fn adv_own_addresses(mut db: sqlite.Db) -> Vec<str> needs { sqlite.SqliteSys
 
 /// Whether one of the person's own addresses stands on a To or Cc line (`column`): the line's
 /// addresses stand alone once its brackets, commas, semicolons and quotes are spaces.
-priv fn adv_me_sql(column: str) -> str {
-    "EXISTS (SELECT 1 FROM accounts o WHERE o.address != '' AND instr(' ' || replace(replace(replace(replace(replace(lower(${column}), '<', ' '), '>', ' '), ',', ' '), ';', ' '), '\"', ' ') || ' ', ' ' || o.address || ' ') > 0)"
+/// Uses the already-loaded `own` address list instead of a correlated scan over `accounts`.
+priv fn adv_join_or_balanced(parts: Vec<str>, lo: u64, hi: u64) -> str {
+    if hi - lo == 1 { return parts[lo].clone() }
+    let mid = lo + (hi - lo) / 2
+    "(${adv_join_or_balanced(parts, lo, mid)} OR ${adv_join_or_balanced(parts, mid, hi)})"
 }
 
-priv fn adv_extra(mut s: adv_Search, e: adv_Extra) {
+priv fn adv_me_narrow(mut s: adv_Search, column: str, own: Vec<str>, mut own_slots: Vec<u64>) {
+    if own.len() == 0 { adv_narrow(mut s, "0"); return }
+    if own_slots.len() == 0 {
+        for addr in own { own_slots.push(adv_bind(mut s, .Text(" ${addr} "))) }
+    }
+    let norm = "' ' || replace(replace(replace(replace(replace(lower(${column}), '<', ' '), '>', ' '), ',', ' '), ';', ' '), '\"', ' ') || ' '"
+    let parts: Vec<str> = []
+    for at in own_slots { parts.push("instr(${norm}, ?${at}) > 0") }
+    adv_narrow(mut s, adv_join_or_balanced(parts, 0, parts.len()))
+}
+
+priv fn adv_extra(mut s: adv_Search, e: adv_Extra, own: Vec<str>, mut own_slots: Vec<u64>) {
     match e {
         .FromMe => adv_narrow(mut s, "m.from_me = 1"),
-        .ToMe => adv_narrow(mut s, adv_me_sql("m.recipients")),
-        .CcMe => adv_narrow(mut s, adv_me_sql("m.cc")),
+        .ToMe => adv_me_narrow(mut s, "m.recipients", own, mut own_slots),
+        .CcMe => adv_me_narrow(mut s, "m.cc", own, mut own_slots),
         .Filename { needle } => {
             let at: u64 = adv_bind(mut s, .Text(lower(needle)))
             adv_narrow(mut s, "EXISTS (SELECT 1 FROM attachments f WHERE f.rid = m.rid AND instr(lower(f.name), ?${at}) > 0)")
@@ -232,8 +246,20 @@ pub fn adv_search(mut db: sqlite.Db, move ss: q_SearchScope, text: str, now_ms: 
     }
     let s: adv_Search = adv_built(move ss, parsed, low.order, low.ordered, low.ordered || low.never)
     for r in low.rejected { s.rejected.push(q_Rejected { token: r.token.clone(), reason: r.reason.clone() }) }
-    for e in low.extras { adv_extra(mut s, e) }
-    if low.never { adv_narrow(mut s, "0") }
+    if low.never {
+        adv_narrow(mut s, "0")
+    } else {
+        let seen_from_me = false
+        let seen_to_me = false
+        let seen_cc_me = false
+        let own_slots: Vec<u64> = []
+        for e in low.extras {
+            if e is .FromMe { if seen_from_me { continue }; seen_from_me = true }
+            else if e is .ToMe { if seen_to_me { continue }; seen_to_me = true }
+            else if e is .CcMe { if seen_cc_me { continue }; seen_cc_me = true }
+            adv_extra(mut s, e, own, mut own_slots)
+        }
+    }
     s
 }
 

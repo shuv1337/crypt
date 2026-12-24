@@ -1,0 +1,36 @@
+namespace crypt
+
+test "esc_open_allowed permits safe document extensions and blocks executables and traversal tricks" {
+    assert esc_open_allowed("report.pdf")
+    assert esc_open_allowed("photo.PNG")
+    assert esc_open_allowed("/tmp/notes.md")
+    assert !esc_open_allowed("run.sh")
+    assert !esc_open_allowed("app.command")
+    assert !esc_open_allowed("evil.app")
+    assert !esc_open_allowed("macro.exe")
+    assert !esc_open_allowed("noext")
+    assert !esc_open_allowed(".hidden")
+    assert !esc_open_allowed("a:stream.pdf")
+}
+
+test "esc_sanitize_html strips scripts, event handlers, and javascript URLs, and esc_wrap_html sets CSP" {
+    let dirty = "<p onclick=\"alert(1)\">Hello<script>evil()</script><iframe src=\"https://x.example\">no</iframe><a href=\"javascript:alert(2)\">click</a><img srcdoc=\"x\" srcset=\"y\"></p>"
+    let clean = esc_sanitize_html(dirty)
+    assert clean.contains("Hello")
+    assert !clean.contains("<script") && !clean.contains("evil()")
+    assert !clean.contains("<iframe") && !clean.contains("srcdoc") && !clean.contains("srcset")
+    assert !clean.contains("onclick") && !clean.contains("javascript:")
+    let wrapped = esc_wrap_html("Hi <script>", dirty)
+    assert wrapped.contains("default-src 'none'; img-src data:") && wrapped.contains("Hi &lt;script&gt;")
+}
+
+test "wire_command outputs for core requests are accepted by post.run" {
+    provide { sqlite.SqliteSys } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        let s = Shell {}
+        let dir = post.run(mut db, wire_command(s, Req { kind: .Directory }), 1_800_000_000_000)?
+        assert dir.starts_with("{\"ok\":")
+    }
+}

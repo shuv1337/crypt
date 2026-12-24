@@ -53,9 +53,9 @@ fn mpv_stamp(key: u64, p: MailPage, slot: u64) -> u64 {
 }
 
 /// Message `index`'s page, `measure` wide, with the key to its quoted history where that starts.
-fn rd_page(s: Shell, k: Look, msg: Message, p: MailPage, index: u64, slot: u64, measure: f32, mut v: ui.slab.View<Act>) {
+fn rd_page(s: Shell, k: Look, msg: Message, p: MailPage, index: u64, slot: u64, measure: f32, mut v: ui.View<Act>) {
     if v.decl.len() + msg.nodes + 2048 > NODE_CEILING {
-        v.text_box("full", "Fold another message to read this one.", .Fill, .Hug, font(PT_BODY, ui.FACE_REGULAR))
+        v.text_box("full", "Fold another message to read this one.", .Fill, .Hug, v.style(ui.Style { font: font(PT_BODY, ui.FACE_REGULAR) }))
         ink(mut v, k.faint)
         return
     }
@@ -66,10 +66,10 @@ fn rd_page(s: Shell, k: Look, msg: Message, p: MailPage, index: u64, slot: u64, 
     let over = mpv_look(s, k, sheet)
     let key = mpv_key(msg, measure, tone_dark(s))
     let wide = std.num.max<f32>(measure, p.made.page.reach)
-    let lay = v.stack("lay", .Fill, .Fixed(all))
+    let lay = v.open_stack("lay", ui.Box { w: .Fill, h: .Fixed(all) })
     // One that needs a light pane waits unseen in its place until the pane turns.
     let lit = mp_lit(p)
-    if lit && tone_holds(s) { v.style(ui.slab.Style { opacity: 0.0 }) }
+    if lit && tone_holds(s) { paper.v_style(mut v, ui.Style { opacity: 0.0 }) }
     let turns = lit || !(p.night is .Some(.LightOnly))
     if turns && tone_cover(s, lit) is .Some(_) {
         let _ = v.paint_rect(ui.PaintRect { at: mpv_across(s, measure, all), fill: tone_base(s, lit) })
@@ -78,11 +78,11 @@ fn rd_page(s: Shell, k: Look, msg: Message, p: MailPage, index: u64, slot: u64, 
         let _ = v.paint_rect(ui.PaintRect { at: mpv_across(s, measure, all), fill: page.tint(ground, 1.0) })
     }
     // What is put away is cut off at the fold: a ground may run on under it.
-    let cut = v.stack("cut", .Fixed(wide), .Fixed(tall))
+    let cut = v.open_stack("cut", ui.Box { w: .Fixed(wide), h: .Fixed(tall) })
     // The toolkit weighs its letters by the ground of the box they stand in, and does not see one that is painted.
     let ground: Option<ui.Color> = if sheet is .Some(c) { .Some(page.tint(c, 1.0)) } else if lit { .Some(tone_base(s, true)) } else { .None }
-    if ground is .Some(_) { v.style(ui.slab.Style { fill_color: ground }) }
-    if folded { v.clip() }
+    if ground is .Some(_) { paper.v_style(mut v, ui.Style { bg: ground }) }
+    if folded { paper.v_clip(mut v) }
     if v.begin_memo("doc", mpv_stamp(key, p, slot)) is .Some(g) {
         let band = page.Band { top: p.band.top, bottom: std.num.min<f32>(p.band.bottom, tall) }
         page.draw(mut v, p.made.page, band, NoLinks {})
@@ -91,7 +91,7 @@ fn rd_page(s: Shell, k: Look, msg: Message, p: MailPage, index: u64, slot: u64, 
         v.end_memo(move g)
     }
     v.end(move cut)
-    let marks = v.col("sel", .Fill, .Fill, 0.0)
+    let marks = v.open_col("sel", ui.Box { w: .Fill, h: .Fill, gap: 0.0 })
     let day = look_of(s.prefs.theme, s.prefs.accent, false)
     let night = look_of(s.prefs.theme, s.prefs.accent, true)
     for i in 0..p.found.len() {
@@ -103,8 +103,8 @@ fn rd_page(s: Shell, k: Look, msg: Message, p: MailPage, index: u64, slot: u64, 
     rs_paint(s, day, night, index, 0, key, mut v)
     v.end(move marks)
     if msg.quote.found {
-        let place = v.col("fold", .Fill, .Fill, 0.0)
-        v.pad(insets(0.0, p.cut, 0.0, 0.0))
+        let place = v.open_col("fold", ui.Box { w: .Fill, h: .Fill, gap: 0.0 })
+        paper.v_pad(mut v, insets(0.0, p.cut, 0.0, 0.0))
         rd_quote_key(s, over, msg, index, measure, mut v)
         v.end(move place)
     }
@@ -122,11 +122,11 @@ fn mpv_across(s: Shell, measure: f32, all: f32) -> ui.Rect {
 /// What lies over a page while the pane eases (pane_tone.blood `tone_cover`). A page that only changes its
 /// colours keeps its pictures over it, so they stand still while the rest changes round them; one with
 /// something of the page on it goes with the page.
-fn mpv_cover(s: Shell, p: MailPage, lit: bool, measure: f32, all: f32, tall: f32, mut v: ui.slab.View<Act>) {
+fn mpv_cover(s: Shell, p: MailPage, lit: bool, measure: f32, all: f32, tall: f32, mut v: ui.View<Act>) {
     let .Some(film) = tone_cover(s, lit) else { return }
-    let over = v.stack("cover", .Fill, .Fill)
+    let over = v.open_stack("cover", ui.Box { w: .Fill, h: .Fill })
     v.decorative()
-    v.style(ui.slab.Style { overlay: true, blocks_input: false, fill_color: .Some(ui.Color.clear()) })
+    paper.v_style(mut v, ui.Style { overlay: true, blocks_input: false, bg: .Some(ui.Color.clear()) })
     let _ = v.paint_rect(ui.PaintRect { at: mpv_across(s, measure, all), fill: film })
     if !lit {
         for i in 0..p.made.page.marks.len() {
@@ -136,11 +136,11 @@ fn mpv_cover(s: Shell, p: MailPage, lit: bool, measure: f32, all: f32, tall: f32
             let img = if m.tex != 0 { m.tex } else { own }
             // So does one its box cuts, that has none of its texels yet or that is more than its texels in a box.
             if own == 0 || m.veil != 0 || (m.tex == 0 && p.made.page.copy_of(m).at != m.at) || mpv_worn(p.made.page, i) || (m.clip != 0 && !mpv_inside(m.at, p.made.page.clips[m.clip.to_u64() - 1].at)) { continue }
-            let place = v.col_ix(i, .Fill, .Fill, 0.0)
-            v.pad(insets(ui.nonneg_f32(m.at.x), ui.nonneg_f32(m.at.y), 0.0, 0.0))
-            let box = v.stack("box", .Fixed(m.at.w), .Fixed(m.at.h))
-            v.style(ui.slab.Style { clip_children: true, radii: .Some(ui.CornerRadii.new(m.radii.tl, m.radii.tr, m.radii.br, m.radii.bl)) })
-            v.image("img", ui.slab.Size { w: m.at.w, h: m.at.h }, ui.ImageId { raw: img })
+            let place = v.open_col_ix(i, ui.Box { w: .Fill, h: .Fill, gap: 0.0 })
+            paper.v_pad(mut v, insets(ui.nonneg_f32(m.at.x), ui.nonneg_f32(m.at.y), 0.0, 0.0))
+            let box = v.open_stack("box", ui.Box { w: .Fixed(m.at.w), h: .Fixed(m.at.h) })
+            paper.v_style(mut v, ui.Style { clip_children: true, radii: .Some(ui.CornerRadii.new(m.radii.tl, m.radii.tr, m.radii.br, m.radii.bl)) })
+            v.image("img", ui.Size { w: m.at.w, h: m.at.h }, ui.ImageId { raw: img })
             v.end(move box)
             v.end(move place)
         }
@@ -166,7 +166,7 @@ fn mpv_inside(a: page.Rect, b: page.Rect) -> bool {
 
 /// What stands over and under `band` is not declared, so a screen reader would not know of it: a clear
 /// box in its place says its words, as far as `MPV_SAID` of the ones nearest the band.
-fn mpv_unseen(p: page.Page, band: page.Band, tall: f32, mut v: ui.slab.View<Act>) {
+fn mpv_unseen(p: page.Page, band: page.Band, tall: f32, mut v: ui.View<Act>) {
     let first: u32 = page.NONE
     let last: u32 = 0
     let end: u32 = 0
@@ -188,11 +188,11 @@ fn mpv_unseen(p: page.Page, band: page.Band, tall: f32, mut v: ui.slab.View<Act>
     }
 }
 
-fn mpv_says(key: str, text: str, y: f32, h: f32, w: f32, mut v: ui.slab.View<Act>) {
+fn mpv_says(key: str, text: str, y: f32, h: f32, w: f32, mut v: ui.View<Act>) {
     if text == "" { return }
-    let place = v.col(key, .Fill, .Fill, 0.0)
-    v.pad(insets(0.0, y, 0.0, 0.0))
-    let box = v.stack("said", .Fixed(w), .Fixed(h))
+    let place = v.open_col(key, ui.Box { w: .Fill, h: .Fill, gap: 0.0 })
+    paper.v_pad(mut v, insets(0.0, y, 0.0, 0.0))
+    let box = v.open_stack("said", ui.Box { w: .Fixed(w), h: .Fixed(h) })
     v.describe(0, text)
     v.end(move box)
     v.end(move place)
@@ -200,9 +200,9 @@ fn mpv_says(key: str, text: str, y: f32, h: f32, w: f32, mut v: ui.slab.View<Act
 
 /// The presses over a page's links in `band`: one for each stretch of a line and each picture or box
 /// that is a link. A link in several pieces is one to a screen reader, by the first of them.
-fn mpv_links(msg: Message, p: page.Page, band: page.Band, slot: u8, mut v: ui.slab.View<Act>) {
+fn mpv_links(msg: Message, p: page.Page, band: page.Band, slot: u8, mut v: ui.View<Act>) {
     let said = std.Vec.filled<bool>(p.links.len(), false)
-    let over = v.stack("links", .Fixed(std.num.max<f32>(p.w, p.reach)), .Fixed(p.h))
+    let over = v.open_stack("links", ui.Box { w: .Fixed(std.num.max<f32>(p.w, p.reach)), h: .Fixed(p.h) })
     let key: u64 = 0
     // Boxes first: a button's face is the press, and its words over it are the same one.
     let last = page.Rect {}
@@ -234,15 +234,15 @@ fn mpv_links(msg: Message, p: page.Page, band: page.Band, slot: u8, mut v: ui.sl
     v.end(move over)
 }
 
-fn mpv_link(msg: Message, link: u32, at: page.Rect, key: u64, slot: u8, mut said: Vec<bool>, mut v: ui.slab.View<Act>) {
+fn mpv_link(msg: Message, link: u32, at: page.Rect, key: u64, slot: u8, mut said: Vec<bool>, mut v: ui.View<Act>) {
     let i = link.to_u64()
     if i >= msg.doc.links.len() || !msg.doc.links[i].kind.opens() { return }
-    let place = v.col_ix(key, .Fill, .Fill, 0.0)
-    v.pad(insets(ui.nonneg_f32(at.x), ui.nonneg_f32(at.y), 0.0, 0.0))
-    v.button_box("b", "", .Fixed(at.w), .Fixed(at.h), ui.slab.Font.sized(1.0, ui.FACE_REGULAR), Act.LinkPick { slot, link })
+    let place = v.open_col_ix(key, ui.Box { w: .Fill, h: .Fill, gap: 0.0 })
+    paper.v_pad(mut v, insets(ui.nonneg_f32(at.x), ui.nonneg_f32(at.y), 0.0, 0.0))
+    v.button_box("b", "", .Fixed(at.w), .Fixed(at.h), v.style(ui.Style { font: ui.Font.sized(1.0, ui.FACE_REGULAR) }), Act.LinkPick { slot, link })
     let id = v.last_id()
-    v.style(ui.slab.Style {
-        fill_color: .Some(ui.Color.clear()), ink_color: .Some(ui.Color.clear()), radius: 3.0, focus_for: id
+    paper.v_style(mut v, ui.Style {
+        bg: .Some(ui.Color.clear()), color: .Some(ui.Color.clear()), radius: 3.0, focus_for: id
         pad: insets(0.01, 0.0, 0.0, 0.0)
     })
     if said[i] { v.decorative() } else {

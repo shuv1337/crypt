@@ -1,104 +1,87 @@
-# Build out\blood-crypt.exe on Windows with the Blood SDK and WebSocket client pinned in scripts/b.
+# Build out\blood-crypt.exe on Windows with the pinned Blood 0.0.21 SDK.
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 if ($env:OS -ne 'Windows_NT') { throw 'This build requires Windows.' }
 
-# Copy into .blood, then rename: an interrupted copy is never taken for a complete one.
 function Copy-Staged([string]$Source, [string]$Destination) {
     $staging = Join-Path '.blood' ('stage.' + [Guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $staging | Out-Null
-    Copy-Item -LiteralPath $Source -Destination $staging -Recurse
-    Move-Item -LiteralPath (Join-Path $staging (Split-Path -Leaf $Source)) -Destination $Destination
-    Remove-Item -LiteralPath $staging
-}
-
-# SHA-256 of a file with CRLF and lone CR normalized to LF, matching shasum on an LF checkout.
-function Get-LfNormalizedSha256([string]$Path) {
-    $bytes = [IO.File]::ReadAllBytes($Path)
-    $ms = New-Object System.IO.MemoryStream
     try {
-        for ($i = 0; $i -lt $bytes.Length; $i++) {
-            $b = $bytes[$i]
-            if ($b -eq 0x0D) {
-                if ($i + 1 -lt $bytes.Length -and $bytes[$i + 1] -eq 0x0A) { $i++ }
-                $b = 0x0A
-            }
-            $ms.WriteByte($b)
+        Copy-Item -LiteralPath $Source -Destination $staging -Recurse
+        $staged = Join-Path $staging (Split-Path -Leaf $Source)
+        $backup = $null
+        if (Test-Path -LiteralPath $Destination) {
+            $backup = Join-Path '.blood' ('old.' + [Guid]::NewGuid().ToString('N'))
+            Move-Item -LiteralPath $Destination -Destination $backup
         }
-        $hash = [System.Security.Cryptography.SHA256]::Create()
         try {
-            return [BitConverter]::ToString($hash.ComputeHash($ms.ToArray())).Replace('-', '').ToLowerInvariant()
-        } finally { $hash.Dispose() }
-    } finally { $ms.Dispose() }
-}
-
-# SDK 3e3a92ed creates a staging file for VACUUM INTO only on POSIX, but two
-# cleanup blocks still call unlink/lstat/link on Windows. Guard just those
-# blocks in Crypt's private copy. Leave other SDK revisions and the original
-# toolchain alone, including when the package directory is a junction.
-function Protect-SqliteBuild {
-    $shim = Join-Path $root 'pkg\sqlite\shim.c'
-    $source = [IO.File]::ReadAllText($shim).Replace("`r`n", "`n")
-    $hash = [Security.Cryptography.SHA256]::Create()
-    try {
-        $digest = [BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($source))).Replace('-', '')
-    } finally { $hash.Dispose() }
-    if ($digest -ne 'e9368f53b188f62f129f4dd0adc7938f3e8745b748fd953774535f56c4ef6976') { return }
-    if ((Resolve-Path -LiteralPath $sdk).ProviderPath -eq $root) {
-        throw 'Use a separate project directory for Blood Crypt.'
-    }
-    foreach ($item in 'pkg', 'pkg\sqlite', $shim) {
-        if ((Get-Item -LiteralPath $item).Attributes -band [IO.FileAttributes]::ReparsePoint) {
-            throw 'Use a project-local copy of the Blood SDK packages for this Windows build.'
+            Move-Item -LiteralPath $staged -Destination $Destination
+        } catch {
+            if ($backup -and (Test-Path -LiteralPath $backup)) { Move-Item -LiteralPath $backup -Destination $Destination -ErrorAction SilentlyContinue }
+            throw
         }
+        if ($backup -and (Test-Path -LiteralPath $backup)) { Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue }
+    } finally {
+        if (Test-Path -LiteralPath $staging) { Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue }
     }
-    $source = $source -replace '(?ms)^( +)if \(staging != NULL\) \{\n.*?^\1\}$', "#ifndef _WIN32`n`$0`n#endif"
-    $temp = Join-Path $root ('.blood\shim.' + [Guid]::NewGuid().ToString('N'))
-    [IO.File]::WriteAllText($temp, $source, [Text.UTF8Encoding]::new($false))
-    Move-Item -LiteralPath $temp -Destination $shim -Force
 }
 
-# As in scripts/b, relative BLOOD_SDK and BLOOD_SLACK are taken from the repository root.
+function Ensure-HttpReaderPatch([string]$PkgRoot) {
+    $fetch = Join-Path $PkgRoot 'http\h1\fetch.blood'
+    if (-not (Test-Path -LiteralPath $fetch -PathType Leaf)) { throw "Missing $fetch" }
+    $src = [IO.File]::ReadAllText($fetch).Replace("`r`n", "`n")
+    if ($src.Contains('pub fn http.Reader.head_cloned(')) { return }
+    $anchor = 'pub fn http.Reader.consumed(r: http.Reader) -> u64 {'
+    if (-not $src.Contains($anchor)) { throw "Unexpected pkg/http/h1/fetch.blood layout (anchor missing)" }
+    $helpers = @(
+        'pub fn http.Reader.push_bytes(mut r: http.Reader, bytes: [u8]) { r.plain.push_bytes(bytes) }',
+        'pub fn http.Reader.plain_len(r: http.Reader) -> u64 { r.plain.len() }',
+        'pub fn http.Reader.plain_view(r: http.Reader) -> [u8] from { r } { r.plain.view_of() }',
+        'pub fn http.Reader.reserve_plain(mut r: http.Reader, cap: u64) { r.plain.reserve(cap) }',
+        'pub fn http.Reader.zeroize_plain(mut r: http.Reader) { r.plain.zeroize() }',
+        'pub fn http.Reader.reserve_body(mut r: http.Reader, cap: u64) { r.body.reserve(cap) }',
+        'pub fn http.Reader.zeroize_body(mut r: http.Reader) { r.body.zeroize() }',
+        'pub fn http.Reader.head_cloned(r: http.Reader) -> Option<http.ReplyHead> { r.head.clone() }',
+        ''
+    ) -join "`n"
+    $idx = $src.IndexOf($anchor, [StringComparison]::Ordinal)
+    $updated = $src.Substring(0, $idx) + $helpers + $src.Substring($idx)
+    [IO.File]::WriteAllText($fetch, $updated, [Text.UTF8Encoding]::new($false))
+}
+
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).ProviderPath
 Push-Location -LiteralPath $root
 try {
-    $slack = if ($env:BLOOD_SLACK) { $env:BLOOD_SLACK } else { '..\blood-slack' }
-    $sdk = if ($env:BLOOD_SDK) { $env:BLOOD_SDK } else { Join-Path $slack '.toolchain\blood-3e3a92ed-6ad85ad3a' }
+    $sdk = if ($env:BLOOD_SDK) { $env:BLOOD_SDK } else { Join-Path $root '.toolchain\blood-0.0.21' }
     $blood = Join-Path $sdk 'bin\blood.exe'
-    if (-not (Test-Path -LiteralPath $blood -PathType Leaf)) {
-        throw 'Set BLOOD_SDK to the Blood 0.0.4 SDK for Windows (bin\blood.exe and pkg).'
+    $stdStore = Join-Path $sdk 'bin\std-store'
+    if (-not (Test-Path -LiteralPath $blood -PathType Leaf) -or -not (Test-Path -LiteralPath $stdStore -PathType Container)) {
+        throw 'Set BLOOD_SDK to the Blood 0.0.21 SDK for Windows (bin\blood.exe, bin\std-store, and pkg).'
     }
-    if (-not "$(& $blood --version)".StartsWith('blood 0.0.4 (#3e3a92ed,')) {
-        throw 'Blood Crypt requires the 3e3a92ed toolchain.'
+    if (-not "$(& $blood --version)".StartsWith('blood 0.0.21 (#6a1e4800,')) {
+        throw 'Blood Crypt requires Blood 0.0.21 (#6a1e4800).'
     }
 
-    New-Item -ItemType Directory -Force -Path '.blood', 'libs', 'out' | Out-Null
-    if (-not (Test-Path -LiteralPath 'pkg')) {
-        foreach ($name in 'ui', 'sqlite') {
+    New-Item -ItemType Directory -Force -Path '.blood', 'out' | Out-Null
+    $needPkg = (-not (Test-Path -LiteralPath 'pkg\ui' -PathType Container)) -or (-not (Test-Path -LiteralPath 'pkg\http' -PathType Container))
+    $sdkStamp = Join-Path $sdk 'pkg\.stamp'
+    $pkgStamp = 'pkg\.stamp'
+    if (-not $needPkg -and (Test-Path -LiteralPath $sdkStamp -PathType Leaf)) {
+        if (-not (Test-Path -LiteralPath $pkgStamp -PathType Leaf) -or
+            ([IO.File]::ReadAllText($sdkStamp).Trim() -ne [IO.File]::ReadAllText($pkgStamp).Trim())) {
+            $needPkg = $true
+        }
+    }
+    if ($needPkg) {
+        foreach ($name in 'ui', 'http') {
             if (-not (Test-Path -LiteralPath (Join-Path $sdk "pkg\$name") -PathType Container)) {
-                throw 'The Blood SDK is missing ui or sqlite.'
+                throw "The Blood SDK is missing pkg\$name."
             }
         }
         Copy-Staged (Join-Path $sdk 'pkg') 'pkg'
     }
-    if (-not (Test-Path -LiteralPath 'libs\ws')) {
-        if (-not (Test-Path -LiteralPath (Join-Path $slack 'libs\ws\package.blood') -PathType Leaf)) {
-            throw 'Set BLOOD_SLACK to the Blood Slack checkout containing libs\ws.'
-        }
-        Copy-Staged (Join-Path $slack 'libs\ws') 'libs\ws'
-    }
-    # The digest scripts/b checks: SHA-256 of the `shasum -a 256` listing of these four files.
-    $listing = ''
-    foreach ($name in 'client.blood', 'codec.blood', 'types.blood', 'package.blood') {
-        $listing += (Get-LfNormalizedSha256 (Join-Path 'libs\ws' $name)) + "  $name`n"
-    }
-    $sha256 = [System.Security.Cryptography.SHA256]::Create()
-    $digest = -join ($sha256.ComputeHash([System.Text.Encoding]::ASCII.GetBytes($listing)) | ForEach-Object { $_.ToString('x2') })
-    if ($digest -ne '57eae104fd80ffe17a89e1775f9dd53f583e19c8203eb80a2b7198b24ec3e99a') {
-        throw 'Use libs\ws from blood-slack revision 2ddfebd135bd342f4aaa50497e1142c2d270b05a.'
-    }
+    Ensure-HttpReaderPatch 'pkg'
 
-    Protect-SqliteBuild
     & $blood --db (Join-Path $root '.blood\store') --all-errors build crypt.main -o 'out\blood-crypt.exe' @args
     $code = $LASTEXITCODE
 } finally {

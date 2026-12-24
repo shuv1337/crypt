@@ -47,13 +47,12 @@ pub fn import_original(mut db: sqlite.Db, mail: in_Mail, data: [u8], mid: str, r
 pub fn import_account_original(mut db: sqlite.Db, account_name: str, account_address: str,
                                mail: in_Mail, data: [u8], mid: str, refs: Vec<str>, now_ms: u64) -> bool
     needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
-    require_store(mut db)?
     if mail.account == "" || mail.account.len() > 128 || mail.id == "" || mail.thread == "" { fail invalid() }
-    if !(remote_kind(mut db, mail.account)? is .None) { fail invalid() }
     let label = if account_name != "" { account_name.clone() } else { mail.account.clone() }
     let stored = false
-    db.exec("BEGIN IMMEDIATE")?
+    tr_begin(mut db, true)?
     errdefer rollback_quiet(mut db)
+    if !(remote_kind(mut db, mail.account)? is .None) { fail invalid() }
     let _ = ensure_account(mut db, mail.account, label, "local", "", account_address, now_ms)?
     if in_store(mut db, mail, now_ms, true)? {
         stored = true
@@ -64,7 +63,7 @@ pub fn import_account_original(mut db: sqlite.Db, account_name: str, account_add
         org_arrived(mut db, mail.account, mail.id, now_ms)?
         let _ = org_settle(mut db, before, true)?
     }
-    db.exec("COMMIT")?
+    tr_commit(mut db)?
     stored
 }
 

@@ -12,7 +12,6 @@ namespace crypt
 @derive(Copy, Eq)
 pub enum KeychainPolicy { None, Read, Write }
 
-@derive(Clone)
 pub struct StoredSecret {
     kind: str = ""
     account: str = ""
@@ -34,7 +33,6 @@ pub struct StoredSecret {
     write: bool = false
 }
 
-@derive(Clone)
 pub enum SecretState {
     Ok { value: StoredSecret }
     Missing
@@ -432,22 +430,31 @@ pub fn kc_load_all_sessions(mut db: sqlite.Db, profile_dir: str, demo: bool) -> 
     (ready, locked)
 }
 
-priv fn kc_load_for_refresh(mut db: sqlite.Db, profile_dir: str, account: str, kind: str) -> Option<(StoredSecret, EndpointMeta, bool)>
+priv enum KcRefreshLoad {
+    Found { sec: StoredSecret, meta: EndpointMeta, from_legacy: bool }
+    Locked
+    Missing
+}
+
+priv fn kc_load_for_refresh(mut db: sqlite.Db, profile_dir: str, account: str, kind: str) -> KcRefreshLoad
     needs { NativeKeychain, sqlite.SqliteSys } {
     let saved_opt = kc_meta_get(mut db, account) catch { _ => Option<EndpointMeta>.None }
     let from_saved = if saved_opt is .Some(m) { m.kind != "" && !m.signed_out } else { false }
     let meta = saved_opt ?? EndpointMeta { account: account.clone(), kind: kind.clone() }
     let (st, raw) = kc_raw_get(profile_dir, KC_SERVICE_CRYPT, account, false)
     if st == KC_OK {
-        let sec = kc_decode_secret(raw, account, kind)?
-        return .Some((sec, meta, false))
+        let .Some(sec) = kc_decode_secret(raw, account, kind) else { return .Missing }
+        return .Found { sec, meta, from_legacy: false }
     }
-    if st != KC_MISSING { return .None }
+    if st != KC_MISSING { return .Locked }
     kc_fill_from_migrated(mut db, mut meta, from_saved)
     kc_fill_from_rust_db(mut db, profile_dir, mut meta, from_saved)
     let lkey = if meta.legacy_key != "" { meta.legacy_key.clone() } else { account.clone() }
-    let .Ok { value: sec } = kc_read_legacy_in(profile_dir, lkey, kind) else { return .None }
-    .Some((sec, meta, true))
+    match kc_read_legacy_in(profile_dir, lkey, kind) {
+        .Ok { value: sec } => .Found { sec, meta, from_legacy: true }
+        .Missing => .Missing
+        .Locked | .Denied | .Error { .. } => .Locked
+    }
 }
 
 priv fn kc_needs_refresh(login: SignIn, force: bool, now: u64) -> bool {
@@ -459,23 +466,53 @@ priv fn kc_needs_refresh(login: SignIn, force: bool, now: u64) -> bool {
 /// Refreshes a Google OAuth `SignIn` when within 120 seconds of expiry (or when `force` is true,
 /// e.g. after HTTP 401), saving any rotated token back to `ly.anoma.inbox.crypt` (never mutating
 /// a legacy Rust Keychain item). Returns `true` if `login` is usable, `false` otherwise.
-pub fn kc_ensure_fresh_google(mut db: sqlite.Db, profile_dir: str, mut login: SignIn, force: bool) -> bool
-    needs { NativeKeychain, provider.MailWire, sqlite.SqliteSys, std.sys.Clock, std.sys.Time } {
-    if login.kind != "gmail" || !login.oauth { return true }
-    let now = wall_ms()
-    if !kc_needs_refresh(login, force, now) { return true }
-    let .Some((sec, meta, from_legacy)) = kc_load_for_refresh(mut db, profile_dir, login.account, "gmail") else {
-        return false
+/// Outcome of checking or refreshing an OAuth session token.
+@derive(Copy, Eq)
+pub enum RefreshState {
+    Ready
+    Transient
+    Revoked
+}
+
+priv fn kc_classify_refresh_err(err: provider.ProviderError) -> RefreshState {
+    match err {
+        .Authorization => .Revoked
+        .Provider(f) => {
+            if f.kind is .Permission { return .Revoked }
+            if f.kind is .InvalidRequest && (f.reason == "msNotPublicClient"
+                || f.reason == "msRedirectNotRegistered" || f.reason == "msClientInvalid"
+                || f.reason == "clientMalformed" || f.reason == "invalid_scope"
+                || f.reason == "unsupported_grant_type") {
+                return .Revoked
+            }
+            .Transient
+        }
+        _ => .Transient
     }
-    if sec.refresh == "" { return false }
+}
+
+priv fn kc_refresh_state_google(mut db: sqlite.Db, profile_dir: str, mut login: SignIn, force: bool) -> RefreshState
+    needs { NativeKeychain, provider.MailWire, sqlite.SqliteSys, std.sys.Clock } {
+    if login.kind != "gmail" || !login.oauth { return .Ready }
+    let now = wall_ms()
+    if !kc_needs_refresh(login, force, now) { return .Ready }
+    let (sec, meta, from_legacy) = match kc_load_for_refresh(mut db, profile_dir, login.account, "gmail") {
+        .Found { sec, meta, from_legacy } => (sec, meta, from_legacy)
+        .Locked => return .Transient
+        .Missing => return .Revoked
+    }
+    if sec.refresh == "" { return .Revoked }
     let cid = sec.client_id.clone()
     let csec = sec.client_secret.clone()
+    let legacy_locked = false
     if cid == "" && meta.legacy_client_key != "" {
         let (cst, craw) = kc_raw_get(profile_dir, KC_SERVICE_LEGACY_IMAP, meta.legacy_client_key, false)
         if cst == KC_OK {
             let (parsed_id, parsed_sec) = kc_parse_kv_google_client(craw)
             cid = parsed_id
             csec = parsed_sec
+        } else if cst != KC_MISSING {
+            legacy_locked = true
         }
     }
     if cid == "" && meta.client_id != "" {
@@ -485,22 +522,22 @@ pub fn kc_ensure_fresh_google(mut db: sqlite.Db, profile_dir: str, mut login: Si
         cid = kc_bundled_google_id()
         csec = kc_bundled_google_secret()
     }
-    if cid == "" { return false }
-    let client = provider.consent_client(cid, csec) catch { _ => return false }
+    if cid == "" { return if legacy_locked { .Transient } else { .Revoked } }
+    let client = provider.consent_client(cid, csec) catch { err => return kc_classify_refresh_err(err) }
     defer client.wipe()
     let access = if login.write || login.send || sec.write || sec.send {
         provider.ConsentAccess.Modify
     } else {
         provider.ConsentAccess.ReadOnly
     }
-    let grant = provider.consent_grant_from_refresh(client, access, sec.refresh) catch { _ => return false }
+    let grant = provider.consent_grant_from_refresh(client, access, sec.refresh) catch { err => return kc_classify_refresh_err(err) }
     defer grant.wipe()
-    grant.renew(client, provider.WireLimits {}) catch { _ => return false }
+    grant.renew(client, autosync_wire_limits()) catch { err => return kc_classify_refresh_err(err) }
     let deadline = grant.deadline_ns()
     let left = provider.wire_wait_ms(std.sys.Clock.now(), deadline, 86_400_000)
-    if left == 0 { return false }
+    if left == 0 { return .Transient }
     let bearer = grant.bearer()
-    if bearer == "" { return false }
+    if bearer == "" { return .Transient }
     login.secret = bearer.clone()
     login.expires_ns = deadline
     login.expires_ms = wall_ms() + left
@@ -518,41 +555,43 @@ pub fn kc_ensure_fresh_google(mut db: sqlite.Db, profile_dir: str, mut login: Si
         updated.send = login.send
         let _ = kc_save(profile_dir, updated)
     }
-    true
+    .Ready
 }
 
 /// Refreshes a Microsoft OAuth `SignIn` when within 120 seconds of expiry (or when `force` is
 /// true), saving any rotated refresh token back to `ly.anoma.inbox.crypt` (never mutating a
-/// legacy Rust Keychain item). Returns `true` if `login` is usable, `false` otherwise.
-pub fn kc_ensure_fresh_microsoft(mut db: sqlite.Db, profile_dir: str, mut login: SignIn, force: bool) -> bool
-    needs { NativeKeychain, provider.MailWire, sqlite.SqliteSys, std.sys.Clock, std.sys.Time } {
-    if !login.oauth || login.kind == "gmail" { return true }
+/// legacy Rust Keychain item).
+priv fn kc_refresh_state_microsoft(mut db: sqlite.Db, profile_dir: str, mut login: SignIn, force: bool) -> RefreshState
+    needs { NativeKeychain, provider.MailWire, sqlite.SqliteSys, std.sys.Clock } {
+    if !login.oauth || login.kind == "gmail" { return .Ready }
     if login.kind != "microsoft" && !microsoft_endpoint(login.host, login.port, login.username, login.address) {
-        return true
+        return .Ready
     }
     let now = wall_ms()
-    if !kc_needs_refresh(login, force, now) { return true }
-    let .Some((sec, meta, from_legacy)) = kc_load_for_refresh(mut db, profile_dir, login.account, "microsoft") else {
-        return false
+    if !kc_needs_refresh(login, force, now) { return .Ready }
+    let (sec, meta, from_legacy) = match kc_load_for_refresh(mut db, profile_dir, login.account, "microsoft") {
+        .Found { sec, meta, from_legacy } => (sec, meta, from_legacy)
+        .Locked => return .Transient
+        .Missing => return .Revoked
     }
-    if sec.refresh == "" { return false }
+    if sec.refresh == "" { return .Revoked }
     let bundled_id = kc_bundled_ms_id()
     let cid = if sec.client_id != "" { sec.client_id.clone() }
         else if meta.client_id != "" { meta.client_id.clone() }
         else { bundled_id.clone() }
-    if cid == "" { return false }
+    if cid == "" { return .Revoked }
     let tenant = if meta.tenant != "" { meta.tenant.clone() }
         else if cid == bundled_id && bundled_id != "" { kc_bundled_ms_tenant() }
         else { "common" }
     if tenant == "" { tenant = "common" }
     let want_send = login.send || sec.send || meta.send
-    let grant = provider.ms_refresh_scoped(cid, tenant, sec.refresh, want_send, provider.WireLimits {}) catch { _ => return false }
+    let grant = provider.ms_refresh_scoped(cid, tenant, sec.refresh, want_send, autosync_wire_limits()) catch { err => return kc_classify_refresh_err(err) }
     defer grant.wipe()
     let deadline = grant.deadline_ns()
     let left = provider.wire_wait_ms(std.sys.Clock.now(), deadline, 86_400_000)
-    if left == 0 { return false }
+    if left == 0 { return .Transient }
     let bearer = grant.bearer()
-    if bearer == "" { return false }
+    if bearer == "" { return .Transient }
     login.secret = bearer.clone()
     if want_send && !grant.can_send() { login.send = false }
     if login.smtp_oauth { login.smtp_secret = bearer.clone() }
@@ -566,15 +605,21 @@ pub fn kc_ensure_fresh_microsoft(mut db: sqlite.Db, profile_dir: str, mut login:
         updated.expires_ms = login.expires_ms
         let _ = kc_save(profile_dir, updated)
     }
-    true
+    .Ready
 }
 
-/// Dispatches `kc_ensure_fresh_google` or `kc_ensure_fresh_microsoft` for OAuth sessions.
+/// Checks or refreshes an OAuth session, distinguishing transient errors from permanent revocation.
+pub fn kc_refresh_state(mut db: sqlite.Db, profile_dir: str, mut login: SignIn, force: bool) -> RefreshState
+    needs { NativeKeychain, provider.MailWire, sqlite.SqliteSys, std.sys.Clock } {
+    if !login.oauth { return .Ready }
+    if login.kind == "gmail" { return kc_refresh_state_google(mut db, profile_dir, mut login, force) }
+    kc_refresh_state_microsoft(mut db, profile_dir, mut login, force)
+}
+
+/// Dispatches `kc_refresh_state` for callers that only need a boolean readiness check.
 pub fn kc_ensure_fresh(mut db: sqlite.Db, profile_dir: str, mut login: SignIn, force: bool) -> bool
-    needs { NativeKeychain, provider.MailWire, sqlite.SqliteSys, std.sys.Clock, std.sys.Time } {
-    if !login.oauth { return true }
-    if login.kind == "gmail" { return kc_ensure_fresh_google(mut db, profile_dir, mut login, force) }
-    kc_ensure_fresh_microsoft(mut db, profile_dir, mut login, force)
+    needs { NativeKeychain, provider.MailWire, sqlite.SqliteSys, std.sys.Clock } {
+    kc_refresh_state(mut db, profile_dir, mut login, force) == RefreshState.Ready
 }
 
 priv fn kc_profile_dir(db_path: str) -> str {
@@ -583,7 +628,7 @@ priv fn kc_profile_dir(db_path: str) -> str {
 }
 
 priv fn kc_freshen_all(mut db: sqlite.Db, profile_dir: str, mut logins: Vec<SignIn>)
-    needs { NativeKeychain, provider.MailWire, sqlite.SqliteSys, std.sys.Clock, std.sys.Time } {
+    needs { NativeKeychain, provider.MailWire, sqlite.SqliteSys, std.sys.Clock } {
     for i in 0..logins.len() {
         if logins[i].oauth && logins[i].window_ticket != 0 {
             let _ = kc_ensure_fresh(mut db, profile_dir, mut logins[i], false)
@@ -592,7 +637,7 @@ priv fn kc_freshen_all(mut db: sqlite.Db, profile_dir: str, mut logins: Vec<Sign
 }
 
 priv fn kc_refresh_account(mut db: sqlite.Db, profile_dir: str, mut logins: Vec<SignIn>, account: str, force: bool) -> bool
-    needs { NativeKeychain, provider.MailWire, sqlite.SqliteSys, std.sys.Clock, std.sys.Time } {
+    needs { NativeKeychain, provider.MailWire, sqlite.SqliteSys, std.sys.Clock } {
     for i in 0..logins.len() {
         if logins[i].account != account { continue }
         if !logins[i].oauth { return false }
@@ -602,7 +647,7 @@ priv fn kc_refresh_account(mut db: sqlite.Db, profile_dir: str, mut logins: Vec<
 }
 
 priv fn kc_on_command_done(mut db: sqlite.Db, profile_dir: str, command: str, answer: str)
-    needs { NativeKeychain, sqlite.SqliteSys, std.sys.Time } {
+    needs { NativeKeychain, sqlite.SqliteSys, std.sys.Clock } {
     if profile_dir == "" { return }
     let scan = std.json.Cursor.new(command)
     let .Some(f) = (scan.next_field() ?? .None) else { return }
@@ -622,7 +667,7 @@ priv fn kc_on_command_done(mut db: sqlite.Db, profile_dir: str, command: str, an
 }
 
 priv fn kc_on_sign_out(mut db: sqlite.Db, profile_dir: str, account: str, delete_secret: bool)
-    needs { NativeKeychain, sqlite.SqliteSys, std.sys.Time } {
+    needs { NativeKeychain, sqlite.SqliteSys, std.sys.Clock } {
     if profile_dir == "" || account == "" { return }
     // Always preserve local mail and never touch legacy Rust `ly.anoma.inbox.imap` items.
     if delete_secret {
@@ -646,7 +691,7 @@ priv fn kc_command_is_read(command: str) -> bool {
 }
 
 priv fn kc_refresh_any_oauth(mut db: sqlite.Db, profile_dir: str, mut logins: Vec<SignIn>) -> bool
-    needs { NativeKeychain, provider.MailWire, sqlite.SqliteSys, std.sys.Clock, std.sys.Time } {
+    needs { NativeKeychain, provider.MailWire, sqlite.SqliteSys, std.sys.Clock } {
     let any = false
     for i in 0..logins.len() {
         if logins[i].oauth && kc_ensure_fresh(mut db, profile_dir, mut logins[i], true) {
@@ -657,7 +702,7 @@ priv fn kc_refresh_any_oauth(mut db: sqlite.Db, profile_dir: str, mut logins: Ve
 }
 
 priv fn kc_on_changes_done(mut db: sqlite.Db, profile_dir: str, logins: Vec<SignIn>, ask: ChangeRequest, answer: str)
-    needs { NativeKeychain, sqlite.SqliteSys, std.sys.Time } {
+    needs { NativeKeychain, sqlite.SqliteSys, std.sys.Clock } {
     if profile_dir == "" || answer != "{\"ok\":{\"MailboxChanges\":{}}}" { return }
     if ask.choice == ChangeChoice.SignOut {
         kc_on_sign_out(mut db, profile_dir, ask.account, ask.delete_secret)
