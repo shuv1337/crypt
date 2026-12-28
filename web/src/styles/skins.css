@@ -86,13 +86,13 @@
 :root[data-skin="classic"] .folders-pop {
   top: calc(48px + 6px + env(safe-area-inset-top));
   left: calc(10px + env(safe-area-inset-left));
-  max-height: calc(100dvh - 54px - env(safe-area-inset-top) - env(safe-area-inset-bottom) - 14px);
+  max-height: calc(100% - 54px - env(safe-area-inset-top) - env(safe-area-inset-bottom) - 14px);
 }
 
 :root[data-skin="mail"] .folders-pop {
   top: calc(52px + 4px + env(safe-area-inset-top));
   left: calc(10px + env(safe-area-inset-left));
-  max-height: calc(100dvh - 56px - env(safe-area-inset-top) - env(safe-area-inset-bottom) - 14px);
+  max-height: calc(100% - 56px - env(safe-area-inset-top) - env(safe-area-inset-bottom) - 14px);
 }
 
 @media (max-width: 680px) {

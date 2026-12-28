@@ -122,7 +122,9 @@ body {
 }
 
 #app {
-  height: 100%;
+  position: fixed;
+  top: var(--viewport-top, 0px);
+  height: var(--viewport-height, 100dvh);
   width: 100%;
 }
 

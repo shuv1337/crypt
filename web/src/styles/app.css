@@ -2,7 +2,7 @@
 .shell {
   display: flex;
   flex-direction: column;
-  height: 100dvh;
+  height: 100%;
   width: 100%;
   background: var(--canvas);
   padding: env(safe-area-inset-top) calc(var(--gutter) + env(safe-area-inset-right))
@@ -11,7 +11,8 @@
 
 .shell.is-centered {
   align-items: center;
-  justify-content: center;
+  justify-content: safe center;
+  overflow-y: auto;
 }
 
 .shell.has-overlay .dock {

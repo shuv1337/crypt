@@ -102,6 +102,26 @@ darkMedia.addEventListener("change", () => {
 })
 
 const root = document.getElementById("app")!
+const viewport = window.visualViewport
+if (viewport) {
+  const updateViewport = () => {
+    const style = document.documentElement.style
+    // Keep pinch-to-zoom native. At normal scale, iOS may pan and shrink the
+    // visible viewport for the keyboard without resizing the layout viewport.
+    if (viewport.scale !== 1) {
+      style.removeProperty("--viewport-height")
+      style.removeProperty("--viewport-top")
+      return
+    }
+    style.setProperty("--viewport-height", `${viewport.height}px`)
+    style.setProperty("--viewport-top", `${viewport.offsetTop}px`)
+  }
+  viewport.addEventListener("resize", updateViewport)
+  viewport.addEventListener("scroll", updateViewport)
+  window.addEventListener("pageshow", updateViewport)
+  updateViewport()
+}
+
 let shellEl: HTMLElement | null = null
 const overlaySlot = el("div", { id: "overlay-slot" })
 const toastSlot = el("div", { id: "toast-slot", "aria-live": "polite" })

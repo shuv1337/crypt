@@ -1,13 +1,14 @@
 /* Scrim & sheets */
 .scrim {
   position: fixed;
-  inset: 0;
+  inset: var(--viewport-top, 0px) 0 auto;
+  height: var(--viewport-height, 100dvh);
   background: var(--scrim);
   z-index: 40;
   display: flex;
   justify-content: center;
   align-items: flex-start;
-  padding: calc(min(16vh, 140px) + env(safe-area-inset-top)) calc(16px + env(safe-area-inset-right))
+  padding: calc(min(var(--viewport-height, 100dvh) * 0.16, 140px) + env(safe-area-inset-top)) calc(16px + env(safe-area-inset-right))
     calc(24px + env(safe-area-inset-bottom)) calc(16px + env(safe-area-inset-left));
 }
 
@@ -26,7 +27,7 @@
 /* Command palette / From picker / Alias manager */
 .palette {
   width: min(600px, 100%);
-  max-height: min(520px, 72dvh);
+  max-height: min(520px, 100%, calc(var(--viewport-height, 100dvh) * 0.72));
   background: var(--sheet);
   border: 1px solid var(--sheet-edge);
   border-radius: var(--r-sheet);
@@ -113,12 +114,12 @@
 
 /* Folders / mailbox popover */
 .folders-pop {
-  position: fixed;
+  position: absolute;
   top: calc(var(--band-h) + env(safe-area-inset-top));
   left: calc(var(--gutter) + 8px + env(safe-area-inset-left));
   width: min(268px, calc(100vw - 24px));
   max-height: calc(
-    100dvh - var(--band-h) - env(safe-area-inset-top) - env(safe-area-inset-bottom) - 24px
+    100% - var(--band-h) - env(safe-area-inset-top) - env(safe-area-inset-bottom) - 24px
   );
   background: var(--sheet);
   border: 1px solid var(--sheet-edge);
@@ -175,7 +176,7 @@
 /* Settings sheet */
 .settings-sheet {
   width: min(520px, 100%);
-  max-height: calc(100dvh - 40px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+  max-height: 100%;
   background: var(--sheet);
   border: 1px solid var(--sheet-edge);
   border-radius: var(--r-sheet);
@@ -487,6 +488,11 @@
 
   .compose-wrap {
     padding: 14px 16px 14px;
+    overflow-y: auto;
+  }
+
+  .compose-body-scroll {
+    min-height: 120px;
   }
 
   .reader-action-wrap .keycaps,
@@ -501,7 +507,7 @@
   }
 
   .palette-input {
-    font-size: calc(16px * var(--scale));
+    font-size: max(16px, calc(16px * var(--scale)));
   }
 
   .settings-row {
@@ -535,5 +541,15 @@
     left: 50%;
     transform: translateX(-50%);
     bottom: calc(var(--gutter) + 64px + env(safe-area-inset-bottom));
+  }
+}
+
+@media (pointer: coarse) {
+  .login-input,
+  .compose-input,
+  .compose-subject,
+  .compose-textarea,
+  .palette-input {
+    font-size: max(16px, calc(16px * var(--scale)));
   }
 }
