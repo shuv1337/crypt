@@ -419,7 +419,7 @@ pub fn https_dav_request(url: str, method: str, basic_user: str, basic_pass: str
         out.push_bytes(target)
         out.push_bytes(b" HTTP/1.1\r\nHost: ")
         out.push_bytes(host_hdr)
-        out.push_bytes(b"\r\nUser-Agent: Crypt/0.3.2\r\nAccept-Encoding: identity\r\nConnection: close\r\n")
+        out.push_bytes(b"\r\nUser-Agent: Crypt/0.3.3\r\nAccept-Encoding: identity\r\nConnection: close\r\n")
         if depth.len() > 0 {
             out.push_bytes(b"Depth: ")
             out.push_bytes(depth)

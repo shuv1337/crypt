@@ -324,7 +324,7 @@ pub fn web_resolve_path(web_dir: str, raw_path: [u8]) -> Option<(str, str, bool)
     if web_dir.len() == 0 || n == 0 || n > WEB_PATH_LIMIT || raw_path[0] != '/' { return .None }
     for i in 0..n {
         let b: u8 = raw_path[i]
-        if b < 0x20 || b >= 0x7f || b == '\\' || b == '%' { return .None }
+        if b < 0x20 || b >= 0x7f || b == '\\' || b == '%' || b == ':' { return .None }
         if b == '/' && i + 1 < n && raw_path[i + 1] == '/' { return .None }
     }
     let seg_start: u64 = 1

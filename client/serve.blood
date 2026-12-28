@@ -332,7 +332,13 @@ priv fn bind_mail(profile_dir: str, grant: str, port: u16, hooks_port: u16, want
     if hooks_url.len() > 0 { out.field_text("hooks_url", hooks_url) }
     if tunnel_url.len() > 0 { out.field_text("tunnel_url", tunnel_url) }
     out.end_obj()
-    std.sys.Stdio.write_out("${out.finish()}\n")?
+    let ready_line = "${out.finish()}\n"
+    if std.os.windows() && reg is .Some(_) {
+        // GUI-subsystem inbox.exe has no stdout handle when started detached; callers read service.json.
+        let _ = try std.sys.Stdio.write_out(ready_line)
+    } else {
+        std.sys.Stdio.write_out(ready_line)?
+    }
     if web.web_dir.len() > 0 {
         if profile_dir.len() > 0 {
             std.sys.Stdio.eprintln("Crypt web UI: ${url}/ (sign in with secret from ${profile_dir}/service.json)")
@@ -399,7 +405,7 @@ pub fn run_server(path: str, demo: bool, logins: Vec<SignIn>, auto_online: bool,
         std.sys.Stdio.eprintln("Web UI directory is missing index.html: ${web_dir}")
         return 2
     }
-    let profile_dir = if path != ":memory:" { std.path.parent(path) ?? "" } else { "" }
+    let profile_dir = if path != ":memory:" { std.path.parent_in(std.path.host_flavor(), path) ?? "" } else { "" }
     let ot_bin = ""
     if tunnel {
         if demo || offline || profile_dir.len() == 0 {

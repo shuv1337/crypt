@@ -247,7 +247,7 @@ pub fn migrate_blood_preview(src_dir: str, dst_dir: str) -> post.MigrateReport
     }
     if !(std.sys.Fs.exists(ddir) ?? false) {
         let mk_ok: bool = try {
-            let parent = std.path.parent(ddir) ?? ""
+            let parent = std.path.parent_in(std.path.host_flavor(), ddir) ?? ""
             if parent.len() > 0 { std.sys.Fs.make_dir_all(parent)? }
             std.sys.Fs.create_dir_mode(ddir, 448)?
             true
@@ -374,7 +374,7 @@ pub fn migrate_cli_error(msg: str) -> u8 needs { std.sys.Stdio } {
 pub fn migrate_cli(src_dir: str, dst_db_path: str) -> u8
     needs { sqlite.SqliteSys, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let sdir: str = cm_trim_slash(src_dir)
-    let dst_dir: str = std.path.parent(dst_db_path) ?? "."
+    let dst_dir: str = std.path.parent_in(std.path.host_flavor(), dst_db_path) ?? "."
     if sdir.len() == 0 || dst_dir.len() == 0 {
         return migrate_cli_error("invalid migration source or destination path")
     }

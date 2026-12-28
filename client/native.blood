@@ -92,7 +92,7 @@ pub shareable extern service NativeKeychain {
 }
 
 pub fn install_native(sh: ui.Window, local: bool) -> bool needs { NativeDesktop } {
-    if std.os.macos() {
+    if std.os.target_os() == 1u8 {
         let _ = NativeDesktop.menu(sh.host_handle(), ui.engine.EV_KEY.to_u64(), if local { 1 } else { 0 }, MBAR_EVENT.to_u64())
     }
     NativeDesktop.reduce_motion() == 1
@@ -481,7 +481,7 @@ fn mbar_act(mut s: Shell, id: u64) -> Option<Act> {
 /// Tells the bar what each command may do in the state on screen, when that has changed
 /// since it was last told (`sent`). A Mac's alone.
 pub fn menu_sync(s: Shell, mut sent: BarMasks) needs { NativeDesktop } {
-    if !std.os.macos() { return }
+    if std.os.target_os() != 1u8 { return }
     let now = mbar_masks(s)
     if sent.told && now.on == sent.on && now.ticked == sent.ticked && now.other == sent.other { return }
     if NativeDesktop.menu_state(now.on, now.ticked, now.other) == 1 {

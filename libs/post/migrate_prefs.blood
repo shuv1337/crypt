@@ -121,7 +121,7 @@ priv fn mp_encode_string_list(items: Vec<str>) -> str {
 pub fn migrate_prefs_read(src_dir: str, flat_box_map: Map<str, str>) -> MigratedPrefs needs { std.sys.Fs } {
     let clean_dir: str = mig_trim_slash(src_dir)
     let out: MigratedPrefs = MigratedPrefs {}
-    let parent: str = std.path.parent(clean_dir) ?? ""
+    let parent: str = std.path.parent_in(std.path.host_flavor(), clean_dir) ?? ""
     let root_opt: Option<std.json.Value> = .None
     if parent.len() > 0 {
         root_opt = mp_read_json("${parent}/prefs.json", mut out.warnings)

@@ -624,7 +624,7 @@ pub fn kc_ensure_fresh(mut db: sqlite.Db, profile_dir: str, mut login: SignIn, f
 
 priv fn kc_profile_dir(db_path: str) -> str {
     if db_path == "" || db_path == ":memory:" { return "" }
-    std.path.parent(db_path) ?? ""
+    std.path.parent_in(std.path.host_flavor(), db_path) ?? ""
 }
 
 priv fn kc_freshen_all(mut db: sqlite.Db, profile_dir: str, mut logins: Vec<SignIn>)

@@ -181,18 +181,31 @@ fn parse_allow_host(s: str) -> Option<str> {
 }
 
 pub fn parse_launch() -> Option<Launch> needs { std.sys.Env } {
+    let args: Vec<str> = []
+    let i: u64 = 0
+    while std.sys.Env.arg(i) is .Some(arg) {
+        args.push(arg.clone())
+        i += 1
+    }
+    parse_launch_args(args)
+}
+
+pub fn parse_launch_args(args: Vec<str>) -> Option<Launch> {
     let l = Launch {}
     let sized = false
     let i: u64 = 0
-    while std.sys.Env.arg(i) is .Some(arg) {
+    while i < args.len() {
+        let arg = args[i].clone()
         i += 1
         if paper.word_at(arg, 0, "mailto:") {
-            if l.mailto != "" || letter.mailto(arg) is .None { return .None }
+            // OS URL protocol handlers invoke the binary with the URL as the sole argument;
+            // reject trailing tokens so a crafted quote cannot inject CLI flags on Windows.
+            if (i == 1 && args.len() != 1) || l.mailto != "" || letter.mailto(arg) is .None { return .None }
             l.mailto = arg.clone()
             continue
         }
         if mail_link_like(arg) {
-            if l.cite != "" || mail_link_parse(arg) is .None { return .None }
+            if (i == 1 && args.len() != 1) || l.cite != "" || mail_link_parse(arg) is .None { return .None }
             l.cite = arg.clone()
             continue
         }
@@ -226,7 +239,8 @@ pub fn parse_launch() -> Option<Launch> needs { std.sys.Env } {
                 l.mode = .Mcp
             }
             _ => {
-                let a = std.sys.Env.arg(i)?
+                if i >= args.len() { return .None }
+                let a = args[i].clone()
                 i += 1
                 if a.len() == 0 || (a.starts_with("--") && arg != "--type") { return .None }
                 match arg {
@@ -283,8 +297,9 @@ pub fn parse_launch() -> Option<Launch> needs { std.sys.Env } {
                     "--key" => l.inputs.push(launch_chord(a)?)
                     "--drop" => {
                         let paths: Vec<str> = [a.clone()]
-                        while std.sys.Env.arg(i) is .Some(flag) && flag == "--drop" {
-                            let path = std.sys.Env.arg(i + 1)?
+                        while i < args.len() && args[i] == "--drop" {
+                            if i + 1 >= args.len() { return .None }
+                            let path = args[i + 1].clone()
                             if path.len() == 0 || path.starts_with("--") || paths.len() >= 100 { return .None }
                             paths.push(path.clone())
                             i += 2
@@ -367,7 +382,7 @@ pub fn store_path(l: Launch) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
         // The MCP bridge reads a mailbox that is already there: it makes neither folder nor store.
         if l.mode is .Mcp && !std.sys.Fs.exists("${dir}/${name}")? { return .None }
         if !std.sys.Fs.exists(dir)? {
-            let parent = std.path.parent(dir) ?? ""
+            let parent = std.path.parent_in(std.path.host_flavor(), dir) ?? ""
             if parent.len() > 0 { std.sys.Fs.make_dir_all(parent)? }
             std.sys.Fs.create_dir_mode(dir, 448)?
         }

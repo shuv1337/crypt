@@ -5,8 +5,8 @@ priv fn scope_empty(s: AgentScope) -> bool {
 }
 
 priv fn mcp_test_dir(tag: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random } {
-    let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
-    let clean = if base.ends_with("/") && base.len() > 1 { base[0..base.len() - 1].clone() } else { base }
+    let base = std.sys.Env.var("TMPDIR") ?? (std.sys.Env.var("TEMP") ?? "/tmp")
+    let clean = if (base.ends_with("/") || (std.os.windows() && base.ends_with("\\"))) && base.len() > 1 { base[0..base.len() - 1].clone() } else { base }
     let (pid, seed) = std.sys.Fs.temp_seed(tag)
     let dir = "${clean}/crypt-mcpt-${tag}-${pid}-${seed}"
     let _ = try std.sys.Fs.create_dir_mode(dir, 448u32)
@@ -274,6 +274,51 @@ test "mcpx_validate_or_create_dir refuses disallowed paths without creating dire
         match mcpx_validate_or_create_dir(good, "") {
             .Ok(_) => assert std.sys.Fs.exists(good) ?? false
             .Err(msg) => assert msg == ""
+        }
+        if std.os.windows() {
+            let win_good = "${dir}\\win-ok\\sub"
+            match mcpx_validate_or_create_dir(win_good, "") {
+                .Ok(_) => assert std.sys.Fs.exists(win_good) ?? false
+                .Err(msg) => assert msg == ""
+            }
+            assert mcpx_validate_or_create_dir("${dir}\\ok:stream", "") is .Err(_)
+            assert mcpx_validate_or_create_dir("\\\\127.0.0.1\\share\\out", "") is .Err(_)
+            assert mcpx_validate_or_create_dir("/??/UNC/127.0.0.1/share/out", "") is .Err(_)
+            assert mcpx_path_within("c:\\Users\\Alice\\Profile\\sub", "C:\\users\\alice\\profile")
+            assert mcpx_path_within("C:\\Users\\Alice\\Profile\\sub", "\\\\?\\C:\\Users\\Alice\\Profile")
+            assert mcpx_path_within("\\\\?\\C:\\Users\\Alice\\Profile\\sub", "C:\\Users\\Alice\\Profile")
+            assert !mcpx_path_within("C:Profile\\sub", "C:Profile")
+            assert !mcpx_path_within("\\Users\\Alice\\sub", "\\Users\\Alice")
+            assert !mcpx_path_within("\\\\?\\UNC\\127.0.0.1\\s\\a", "\\\\?\\UNC\\127.0.0.1\\s")
+            assert !mcpx_path_within("C:\\Users\\Alice\\sub", "\\\\?\\C:\\")
+            assert !mcpx_rel_safe("C:\\Users\\Alice\\AppData.\\Local\\x", "C:\\Users\\Alice")
+            assert !mcpx_rel_safe("C:\\Users\\Alice\\AppData \\Local\\x", "C:\\Users\\Alice")
+            assert !mcpx_rel_safe("\\\\?\\C:\\Users\\Alice\\AppData\\Local\\x", "C:\\Users\\Alice")
+            assert !mcpx_rel_safe("C:\\Users\\Alice\\AppData\\Local\\x", "\\\\?\\C:\\Users\\Alice")
+            assert mcpx_rel_safe("\\\\?\\C:\\Users\\Alice\\Documents\\a.txt", "C:\\Users\\Alice")
+            assert mcpx_rel_safe("C:\\Users\\Alice\\Documents\\a.txt", "\\\\?\\C:\\Users\\Alice")
+
+            assert mcpx_validate_or_create_dir("${dir}\\AppData.\\Local", "") is .Err(_)
+            assert mcpx_validate_or_create_dir("${dir}\\secrets \\sub", "") is .Err(_)
+            assert mcpx_validate_or_create_dir("${dir}\\ok\\sub.", "") is .Err(_)
+            assert mcpx_validate_or_create_dir("${dir}\\ok\\sub ", "") is .Err(_)
+            assert mcpx_validate_or_create_dir("${dir}\\...\\sub", "") is .Err(_)
+            assert mcpx_check_containment("${dir}\\AppData.\\Local", "") is .Err(_)
+
+            let dir_bs = dir.replace("/", "\\")
+            let prof = "${dir_bs}\\prof"
+            std.sys.Fs.create_dir_mode(prof, 448u32)?
+            let svc = "${prof}\\service.json"
+            std.sys.Fs.write_atomic(svc, "{}")?
+            let outside = "${dir_bs}\\note.txt"
+            std.sys.Fs.write_atomic(outside, "ok")?
+            let prof_verbatim = "\\\\?\\${prof}"
+            assert mcpx_validate_local_file(outside, prof_verbatim) is .Ok(_)
+            assert mcpx_validate_local_file(svc, prof_verbatim) is .Err(_)
+            assert mcpx_validate_local_file("${dir_bs}\\prof.\\service.json", prof) is .Err(_)
+            assert mcpx_validate_local_file("${dir_bs}\\prof \\service.json", prof) is .Err(_)
+            assert mcpx_validate_local_file("${svc}.", "") is .Err(_)
+            assert mcpx_validate_local_file(outside, "${prof}.") is .Err(_)
         }
     }
 }

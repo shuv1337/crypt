@@ -55,6 +55,10 @@ pub fn ctl_should_run() -> bool needs { std.sys.Env } {
         if b == '/' || b == '\\' { start = i + 1 }
     }
     let base = argv0[start..argv0.len()]
+    if std.os.windows() {
+        return std.bytes.eq_ignore_ascii_case(base, 0, base.len(), "inboxctl")
+            || std.bytes.eq_ignore_ascii_case(base, 0, base.len(), "inboxctl.exe")
+    }
     base == "inboxctl" || base == "inboxctl.exe"
 }
 
@@ -98,7 +102,7 @@ priv fn ctl_ensure_dir(dir: str) -> bool needs { std.sys.Fs } {
     if dir.len() == 0 { return false }
     try {
         if !std.sys.Fs.exists(dir)? {
-            let parent = std.path.parent(dir) ?? ""
+            let parent = std.path.parent_in(std.path.host_flavor(), dir) ?? ""
             if parent.len() > 0 { std.sys.Fs.make_dir_all(parent)? }
             std.sys.Fs.create_dir_mode(dir, 448u32)?
         }

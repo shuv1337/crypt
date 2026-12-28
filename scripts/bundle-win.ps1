@@ -53,6 +53,45 @@ function Get-WindowsArch([byte[]]$Image) {
 $arch = Get-WindowsArch ([System.IO.File]::ReadAllBytes($Binary))
 if ($null -eq $arch) { throw "$Binary is not a Windows x64 or ARM64 executable." }
 
+function Find-VcRuntimeDll([string]$Arch) {
+    $roots = @()
+    if ($env:VCToolsRedistDir -and (Test-Path -LiteralPath $env:VCToolsRedistDir -PathType Container)) {
+        $roots += $env:VCToolsRedistDir
+    }
+    $pf86 = ${env:ProgramFiles(x86)}
+    if ($pf86) {
+        $vswhere = Join-Path $pf86 'Microsoft Visual Studio\Installer\vswhere.exe'
+        if (Test-Path -LiteralPath $vswhere -PathType Leaf) {
+            $global:LASTEXITCODE = 0
+            $vsOut = @(& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath)
+            if ($LASTEXITCODE -eq 0 -and $vsOut.Count -gt 0) {
+                $vsPath = ([string]$vsOut[0]).Trim()
+                if ($vsPath) {
+                    $redistBase = Join-Path $vsPath 'VC\Redist\MSVC'
+                    if (Test-Path -LiteralPath $redistBase -PathType Container) {
+                        $verDirs = @(Get-ChildItem -LiteralPath $redistBase -Directory |
+                            Where-Object { $_.Name -match '^\d+\.\d+\.\d+(\.\d+)?$' } |
+                            Sort-Object { [version]$_.Name } -Descending)
+                        foreach ($d in $verDirs) { $roots += $d.FullName }
+                        $tagDirs = @(Get-ChildItem -LiteralPath $redistBase -Directory -Filter 'v14*' | Sort-Object Name -Descending)
+                        foreach ($d in $tagDirs) { $roots += $d.FullName }
+                    }
+                }
+            }
+        }
+    }
+    foreach ($r in $roots) {
+        $archDir = Join-Path $r $Arch
+        if (-not (Test-Path -LiteralPath $archDir -PathType Container)) { continue }
+        $crtDirs = @(Get-ChildItem -LiteralPath $archDir -Directory -Filter 'Microsoft.VC14*.CRT' | Sort-Object Name -Descending)
+        foreach ($c in $crtDirs) {
+            $cand = Join-Path $c.FullName 'vcruntime140.dll'
+            if (Test-Path -LiteralPath $cand -PathType Leaf) { return $cand }
+        }
+    }
+    return $null
+}
+
 # Zip a staged folder that holds the packaged executable, then move the finished zip into place.
 $name = "$AppName-windows-$arch"
 $zip = Join-Path $out "$name.zip"
@@ -61,6 +100,10 @@ $folder = Join-Path $stage $name
 New-Item -ItemType Directory -Force -Path $folder | Out-Null
 try {
     Copy-Item -LiteralPath $Binary -Destination (Join-Path $folder "$ExecName.exe")
+    $vcrt = Find-VcRuntimeDll $arch
+    if ($vcrt) {
+        Copy-Item -LiteralPath $vcrt -Destination (Join-Path $folder 'vcruntime140.dll')
+    }
     $fontsSrc = Join-Path (Join-Path $root 'assets') 'fonts'
     if (Test-Path -LiteralPath $fontsSrc -PathType Container) {
         $fontsDst = Join-Path $folder 'fonts'

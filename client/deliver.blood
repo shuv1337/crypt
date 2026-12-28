@@ -117,6 +117,15 @@ fn deliver_smtp(mut db: sqlite.Db, login: SignIn, mut result: Transfer)
     }
 }
 
+/// Gmail's own id of the conversation a reply belongs to. Mail kept from Crypt 0.1 is filed under
+/// "<account>:g:t:<id>". A conversation Gmail has no id for gives "": the reply goes out all the
+/// same, held together by its References.
+fn gmail_thread(account: str, thread: str) -> str {
+    let kept = "${account}:g:t:"
+    let id = if thread.starts_with(kept) { thread[kept.len()..thread.len()].clone() } else { thread.clone() }
+    if provider.gmail_entry_id(id) { id } else { "" }
+}
+
 /// Gmail's submission API takes the envelope, including Bcc, from the MIME.
 fn deliver_google(mut db: sqlite.Db, mut link: provider.GmailLink, login: SignIn, mut result: Transfer)
     needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock } fails { sqlite.SqliteError, post.Fault } {
@@ -133,7 +142,12 @@ fn deliver_google(mut db: sqlite.Db, mut link: provider.GmailLink, login: SignIn
         let look = before_send_google(mut db, mut link, login, p, mut result)?
         if look == LastLook.Refused { continue }
         if look == LastLook.Waits { break }
-        let answer = link.send(login.secret, bytes, p.thread)
+        let answer = link.send(login.secret, bytes, gmail_thread(p.account, p.thread))
+        // Nothing left this machine, and the same message would be turned down the same way for ever, holding up
+        // the ones behind it: say so and open its draft again.
+        if answer is .NotSent(.Protocol) {
+            answer = .Rejected(provider.SendFailure.ServerSaidNo { code: .None, text: "This message could not be prepared." })
+        }
         if !record_delivery(mut db, p, answer, move bytes, mut result)? { break }
     }
 }

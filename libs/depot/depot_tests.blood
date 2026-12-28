@@ -40,6 +40,7 @@ test "Guard, cookie_token, BrowserSessions, and web_resolve_path enforce boundar
     assert web_resolve_path("/srv/web", b"/../etc/passwd") is .None
     assert web_resolve_path("/srv/web", b"/%2e%2e/etc/passwd") is .None
     assert web_resolve_path("/srv/web", b"relative") is .None
+    assert web_resolve_path("/srv/web", b"/index.html:secret.txt") is .None
     assert web_resolve_path("", b"/index.html") is .None
 }
 

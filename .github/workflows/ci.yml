@@ -54,9 +54,13 @@ jobs:
           [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           [[ -f "changelog/$ver.md" ]]
           bash -c '. .github/release/lib.sh; release_notes HEAD "'"$ver"'" >/dev/null'
-          sh -n scripts/b scripts/build scripts/bundle-mac scripts/bundle-linux
-          bash -n scripts/install-toolchain.sh scripts/ci-link-mac-x64.sh scripts/ci-link-linux.sh \
-            scripts/package-linux-ci.sh scripts/release-check-blood.sh .github/release/*.sh
+          for s in scripts/b scripts/build scripts/bundle-mac scripts/bundle-linux; do
+            sh -n "$s"
+          done
+          for s in scripts/install-toolchain.sh scripts/ci-link-mac-x64.sh scripts/ci-link-linux.sh \
+            scripts/package-linux-ci.sh scripts/release-check-blood.sh .github/release/*.sh; do
+            bash -n "$s"
+          done
 
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
@@ -193,7 +197,11 @@ jobs:
       - name: Locate MSVC & Windows 11 SDK
         run: |
           $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
-          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $global:LASTEXITCODE = 0
+          $vsOut = @(& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath)
+          if ($LASTEXITCODE -ne 0 -or $vsOut.Count -eq 0) { throw "vswhere failed ($LASTEXITCODE)" }
+          $vsPath = ([string]$vsOut[0]).Trim()
+          if (-not $vsPath) { throw "vswhere returned an empty installation path" }
           Import-Module (Join-Path $vsPath "Common7\Tools\Microsoft.VisualStudio.DevShell.dll")
           $beforeSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
           foreach ($p in ($env:PATH -split ';')) { if ($p) { [void]$beforeSet.Add($p) } }
@@ -235,8 +243,12 @@ jobs:
           $binDir = Join-Path $env:RUNNER_TEMP 'bin'
           $distDir = Join-Path $env:RUNNER_TEMP 'dist'
           New-Item -ItemType Directory -Force -Path $irDir, $webDir, $binDir, $distDir | Out-Null
+          $global:LASTEXITCODE = 0
           & "$env:SystemRoot\System32\tar.exe" -xzf $irTar -C $irDir
+          if ($LASTEXITCODE -ne 0) { throw "Failed to extract Windows IR ($LASTEXITCODE)" }
+          $global:LASTEXITCODE = 0
           & "$env:SystemRoot\System32\tar.exe" -xzf $webTar -C $webDir
+          if ($LASTEXITCODE -ne 0) { throw "Failed to extract web bundle ($LASTEXITCODE)" }
           ./scripts/ci-link-win.ps1 -IrDir $irDir -OutDir $binDir
           ./scripts/package-win-ci.ps1 -BinDir $binDir -WebDir $webDir -OutDir $distDir
 

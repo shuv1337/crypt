@@ -34,3 +34,30 @@ test "wire_command outputs for core requests are accepted by post.run" {
         assert dir.starts_with("{\"ok\":")
     }
 }
+
+test "parse_launch_args rejects trailing flags after a leading URL protocol argument" {
+    assert parse_launch_args(["mailto:alice@example.com"]) is .Some(_)
+    assert parse_launch_args(["mailto:alice@example.com", "--demo"]) is .None
+    assert parse_launch_args(["mailto:alice@example.com", "--profile", "C:\\other"]) is .None
+    assert parse_launch_args(["mailto:alice@example.com", "--demo", "--capture", "out.png"]) is .None
+    assert parse_launch_args(["inbox://mail/YQ/Yg"]) is .Some(_)
+    assert parse_launch_args(["inbox://mail/YQ/Yg", "--demo"]) is .None
+    assert parse_launch_args(["--demo", "mailto:alice@example.com"]) is .Some(_)
+}
+
+test "file_command attaches only the host-flavor basename without leaking parent folders" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("crypt-attach-name")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let sub = td.join("nested")?
+        std.sys.Fs.make_dir_all(sub)?
+        let sample = std.path.join_in(std.path.host_flavor(), sub, "report.txt")
+        std.sys.Fs.write_atomic(sample, "hello")?
+        let .Some(cmd) = file_command(.Add { path: sample }, "d1", .None) else {
+            assert false
+            return
+        }
+        let payload = field(json_value(cmd), "AttachBytes")
+        assert wire_string(field(payload, "name")) == "report.txt"
+    }
+}

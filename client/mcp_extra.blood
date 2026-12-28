@@ -269,12 +269,49 @@ priv fn mcpx_fetch_html(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>
     .Ok(.Some(text))
 }
 
+/// Rejects non-dot Windows path segments ending in `.` or `' '`, which Win32 strips
+/// when opening non-verbatim paths (allowing e.g. `AppData.` to reach `AppData`).
+priv fn mcpx_win_bad_segment(p: str) -> bool {
+    let start: u64 = 0
+    let n = p.len()
+    for i in 0..=n {
+        if i == n || p.byte(i) == '/' || p.byte(i) == '\\' {
+            if i > start {
+                let seg = p[start..i]
+                if seg != "." && seg != ".." {
+                    let last = p.byte(i - 1)
+                    if last == '.' || last == ' ' { return true }
+                }
+            }
+            start = i + 1
+        }
+    }
+    false
+}
+
 priv fn mcpx_is_abs(p: str) -> bool {
     if std.os.windows() {
-        return p.len() >= 3 && paper.is_alpha(p.byte(0)) && p.byte(1) == ':'
-            && (p.byte(2) == '\\' || p.byte(2) == '/')
+        if p.len() < 3 || !paper.is_alpha(p.byte(0)) || p.byte(1) != ':'
+            || (p.byte(2) != '\\' && p.byte(2) != '/') { return false }
+        for i in 2..p.len() { if p.byte(i) == ':' { return false } }
+        return !mcpx_win_bad_segment(p)
     }
     p.starts_with("/")
+}
+
+/// Normalizes a Windows drive-absolute path (stripping a leading `\\?\X:\` verbatim
+/// drive prefix) to lowercase backslash form; returns `.None` for non-drive-absolute,
+/// ADS, or trailing-dot/space paths.
+priv fn mcpx_win_norm(p: str) -> Option<str> {
+    let s = if p.len() >= 7 && p.starts_with("\\\\?\\") && paper.is_alpha(p.byte(4))
+        && p.byte(5) == ':' && p.byte(6) == '\\' {
+        p[4..p.len()].clone()
+    } else {
+        p.clone()
+    }
+    if !mcpx_is_abs(s) { return .None }
+    let trimmed = mcpx_trim_sep(s)
+    .Some(std.text.ascii_lower_str(trimmed).replace("/", "\\"))
 }
 
 priv fn mcpx_trim_sep(p: str) -> str {
@@ -305,17 +342,27 @@ priv fn mcpx_is_root_dir(p: str) -> bool {
 }
 
 priv fn mcpx_path_within(resolved: str, root: str) -> bool {
+    if std.os.windows() {
+        let .Some(rw) = mcpx_win_norm(resolved) else { return false }
+        let .Some(bw) = mcpx_win_norm(root) else { return false }
+        if mcpx_is_root_dir(bw) { return false }
+        return rw == bw || rw.starts_with("${bw}\\")
+    }
     let r = mcpx_trim_sep(resolved)
     let base = mcpx_trim_sep(root)
     if base.len() == 0 || mcpx_is_root_dir(base) { return false }
-    if r == base { return true }
-    r.starts_with("${base}/") || (std.os.windows() && r.starts_with("${base}\\"))
+    r == base || r.starts_with("${base}/")
 }
 
 priv fn mcpx_rel_safe(resolved: str, root: str) -> bool {
     if !mcpx_path_within(resolved, root) { return false }
-    let r = mcpx_trim_sep(resolved)
-    let base = mcpx_trim_sep(root)
+    let (r, base) = if std.os.windows() {
+        let .Some(rw) = mcpx_win_norm(resolved) else { return false }
+        let .Some(bw) = mcpx_win_norm(root) else { return false }
+        (rw, bw)
+    } else {
+        (mcpx_trim_sep(resolved), mcpx_trim_sep(root))
+    }
     if r.len() <= base.len() { return true }
     let i = base.len()
     while i < r.len() {
@@ -355,6 +402,9 @@ priv fn mcpx_allowed_roots() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
 }
 
 priv fn mcpx_check_containment(resolved: str, profile_dir: str) -> Result<(), str> needs { std.sys.Env, std.sys.Fs } {
+    if std.os.windows() && mcpx_win_norm(resolved) is .None {
+        return .Err("Choose a file or folder outside system, hidden, and configuration directories.")
+    }
     let roots = mcpx_allowed_roots()
     let allowed = false
     for i in 0..roots.len() {
@@ -366,6 +416,9 @@ priv fn mcpx_check_containment(resolved: str, profile_dir: str) -> Result<(), st
     if profile_dir.len() > 0 {
         let prof_res = try { std.sys.Fs.resolve(profile_dir)? } catch {
             std.sys.IoError { .. } => return .Err("Cannot resolve the Crypt profile directory.")
+        }
+        if std.os.windows() && mcpx_win_norm(prof_res) is .None {
+            return .Err("Cannot resolve the Crypt profile directory.")
         }
         if mcpx_path_within(resolved, prof_res) {
             return .Err("Choose a file or folder outside the Crypt profile directory.")
@@ -451,12 +504,12 @@ priv fn mcpx_validate_or_create_dir(raw: str, profile_dir: str) -> Result<SafeEx
             found = true
             break
         }
-        let leaf = std.path.file_name(probe) ?? ""
+        let leaf = std.path.file_name_in(std.path.host_flavor(), probe) ?? ""
         if leaf.len() == 0 || leaf == "." || leaf == ".." {
             return .Err("Cannot resolve the destination directory.")
         }
         suffix.push(leaf.clone())
-        let parent = mcpx_trim_sep(std.path.parent(probe) ?? "")
+        let parent = mcpx_trim_sep(std.path.parent_in(std.path.host_flavor(), probe) ?? "")
         if parent.len() == 0 || parent == probe {
             return .Err("Cannot resolve the destination directory.")
         }
@@ -1467,7 +1520,7 @@ priv fn mcpx_attach_file(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent
         .Ok(b) => move b
         .Err(why) => return .Refused { sentence: why }
     }
-    let base_name = std.path.file_name(resolved) ?? "attachment"
+    let base_name = std.path.file_name_in(std.path.host_flavor(), resolved) ?? "attachment"
     let final_name = mcpx_safe_name(if name_in.len() > 0 { name_in } else { base_name })
     let final_mime = if mime_in.len() > 0 { mime_in } else { mcpx_mime_for(final_name) }
 

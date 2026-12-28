@@ -53,19 +53,29 @@ $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).ProviderPath
 Push-Location -LiteralPath $root
 try {
     $sdk = if ($env:BLOOD_SDK) { $env:BLOOD_SDK } else { Join-Path $root '.toolchain\blood-0.0.21' }
-    $blood = Join-Path $sdk 'bin\blood.exe'
-    $stdStore = Join-Path $sdk 'bin\std-store'
-    if (-not (Test-Path -LiteralPath $blood -PathType Leaf) -or -not (Test-Path -LiteralPath $stdStore -PathType Container)) {
-        throw 'Set BLOOD_SDK to the Blood 0.0.21 SDK for Windows (bin\blood.exe, bin\std-store, and pkg).'
+    if (Test-Path -LiteralPath $sdk -PathType Container) {
+        $sdk = (Resolve-Path -LiteralPath $sdk).ProviderPath
     }
-    if (-not "$(& $blood --version)".StartsWith('blood 0.0.21 (#6a1e4800,')) {
-        throw 'Blood Crypt requires Blood 0.0.21 (#6a1e4800).'
+    $blood = Join-Path $sdk 'bin\blood.exe'
+    # Official Windows release zips place std-store under share\blood\std-store; also accept bin\std-store.
+    $stdStore = Join-Path $sdk 'share\blood\std-store'
+    if (-not (Test-Path -LiteralPath $stdStore -PathType Container)) {
+        $stdStore = Join-Path $sdk 'bin\std-store'
+    }
+    if (-not (Test-Path -LiteralPath $blood -PathType Leaf) -or -not (Test-Path -LiteralPath $stdStore -PathType Container)) {
+        throw 'Set BLOOD_SDK to the Blood 0.0.21 SDK for Windows (bin\blood.exe, share\blood\std-store, and pkg).'
+    }
+    $global:LASTEXITCODE = 0
+    $verOut = @(& $blood --version)
+    if ($LASTEXITCODE -ne 0 -or $verOut.Count -eq 0 -or -not ([string]$verOut[0]).StartsWith('blood 0.0.21 (#8cbab21a,')) {
+        throw 'Crypt requires Blood 0.0.21 for Windows (#8cbab21a).'
     }
 
-    New-Item -ItemType Directory -Force -Path '.blood', 'out' | Out-Null
-    $needPkg = (-not (Test-Path -LiteralPath 'pkg\ui' -PathType Container)) -or (-not (Test-Path -LiteralPath 'pkg\http' -PathType Container))
+    $pkgRoot = Join-Path $root 'pkg'
+    New-Item -ItemType Directory -Force -Path (Join-Path $root '.blood'), (Join-Path $root 'out') | Out-Null
+    $needPkg = (-not (Test-Path -LiteralPath (Join-Path $pkgRoot 'ui') -PathType Container)) -or (-not (Test-Path -LiteralPath (Join-Path $pkgRoot 'http') -PathType Container))
     $sdkStamp = Join-Path $sdk 'pkg\.stamp'
-    $pkgStamp = 'pkg\.stamp'
+    $pkgStamp = Join-Path $pkgRoot '.stamp'
     if (-not $needPkg -and (Test-Path -LiteralPath $sdkStamp -PathType Leaf)) {
         if (-not (Test-Path -LiteralPath $pkgStamp -PathType Leaf) -or
             ([IO.File]::ReadAllText($sdkStamp).Trim() -ne [IO.File]::ReadAllText($pkgStamp).Trim())) {
@@ -78,11 +88,13 @@ try {
                 throw "The Blood SDK is missing pkg\$name."
             }
         }
-        Copy-Staged (Join-Path $sdk 'pkg') 'pkg'
+        Copy-Staged (Join-Path $sdk 'pkg') $pkgRoot
     }
-    Ensure-HttpReaderPatch 'pkg'
+    Ensure-HttpReaderPatch $pkgRoot
 
-    & $blood --db (Join-Path $root '.blood\store') --all-errors build crypt.main -o 'out\blood-crypt.exe' @args
+    $db = if ($env:BLOOD_DB) { $env:BLOOD_DB } else { Join-Path $root '.blood\store' }
+    $global:LASTEXITCODE = 0
+    & $blood --db $db --all-errors build crypt.main -o 'out\blood-crypt.exe' @args
     $code = $LASTEXITCODE
 } finally {
     Pop-Location

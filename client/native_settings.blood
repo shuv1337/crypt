@@ -101,9 +101,9 @@ pub struct NativeState {
 pub fn native_init(mut s: Shell, l: Launch, settings_path: str) needs { NativeDesktop, std.sys.Fs } {
     s.native.live = (l.mode is .Window) && !l.demo
     if settings_path != "" {
-        let dir = std.path.parent(settings_path) ?? ""
+        let dir = std.path.parent_in(std.path.host_flavor(), settings_path) ?? ""
         s.native.profile_dir = dir.clone()
-        s.native.support_dir = std.path.parent(dir) ?? ""
+        s.native.support_dir = std.path.parent_in(std.path.host_flavor(), dir) ?? ""
     }
     if l.mode is .Window {
         s.native.info = read_app_info()
@@ -352,7 +352,7 @@ pub fn native_reduce(mut s: Shell, act: NativeAct) {
 /// Ensures the Quick Look staging directory exists before a save transfer executes.
 pub fn ql_prepare_dir(s: Shell) needs { std.sys.Fs } {
     if s.native.ql_pending_path == "" { return }
-    let parent = std.path.parent(s.native.ql_pending_path) ?? ""
+    let parent = std.path.parent_in(std.path.host_flavor(), s.native.ql_pending_path) ?? ""
     if parent == "" { return }
     try {
         if !(std.sys.Fs.exists(parent) ?? true) {

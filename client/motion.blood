@@ -45,7 +45,8 @@ fn motion_run(l: Launch, mut s: Shell, mut w: ui.Scene<Act>, mut sh: ui.Window, 
     w.prefer(.Full)
     s.tone.prompt = false
     let at = Motion { now, ns }
-    let dir = std.path.parent(l.capture) ?? "."
+    let raw_dir = std.path.parent_in(std.path.host_flavor(), l.capture) ?? ""
+    let dir = if raw_dir.len() == 0 { "." } else { raw_dir }
     for step in l.motion.split(" ") {
         if step == "" { continue }
         let part = step.split(":")

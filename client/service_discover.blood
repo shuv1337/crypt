@@ -166,7 +166,7 @@ pub fn discover_service(profile_override: str) -> Option<DiscoveredService> need
     }
     let profile_dir = if profile_override != "" { profile_override.clone() } else { default_home()? }
     if read_service_json(profile_dir) is .Some(found) { return .Some(found) }
-    let app_dir = std.path.parent(profile_dir) ?? ""
+    let app_dir = std.path.parent_in(std.path.host_flavor(), profile_dir) ?? ""
     if sd_from_servers(app_dir) is .Some(found) { return .Some(found) }
     .None
 }

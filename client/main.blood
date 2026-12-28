@@ -51,7 +51,7 @@ priv fn run_client(l: Launch, b: Backend, logins: Vec<SignIn>, mut sh: ui.Window
     let run_idle = (l.mode is .Window) && !l.demo && !l.service && !l.offline
     let ro = l.read_only
     let svc_dir = match b {
-        .Local { path, demo } => if !demo && path != ":memory:" { std.path.parent(path) ?? "" } else { "" }
+        .Local { path, demo } => if !demo && path != ":memory:" { std.path.parent_in(std.path.host_flavor(), path) ?? "" } else { "" }
         _ => ""
     }
     let embed_svc = (l.mode is .Window) && !l.demo && !l.service && !l.read_only && svc_dir.len() > 0
@@ -212,7 +212,7 @@ fn start_client(l: Launch, b: Backend) -> u8
 /// wait for that. One from before 0.3.2 never does: after some seconds it is asked to leave.
 priv fn profile_wait(l: Launch, lock: std.os.Fd, path: str) -> AwakenClaim
     needs { NativeDesktop, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll } {
-    let dir = std.path.parent(path) ?? ""
+    let dir = std.path.parent_in(std.path.host_flavor(), path) ?? ""
     for i in 0..100u64 {
         if i % 10 == 0 && dir.len() > 0 && svc_discover(dir) is .Some(_) { break }
         if i == 20 { helper_dismiss("${path}.lock") }
@@ -293,7 +293,7 @@ pub fn main() -> u8 {
                 .Handed => return 0
                 .Busy => {
                     if l.mode is .Migrate { return migrate_cli_error("destination mailbox is already open") }
-                    let dir = std.path.parent(path) ?? ""
+                    let dir = std.path.parent_in(std.path.host_flavor(), path) ?? ""
                     if !demo && !(l.mode is .Serve | .Pull | .Flush) && dir.len() > 0 {
                         if svc_discover(dir) is .Some(reg) {
                             if svc_ws_endpoint(reg.url) is .Some(ep) {
@@ -312,7 +312,7 @@ pub fn main() -> u8 {
                 defer awaken_release(l)
                 if l.mode is .Migrate { return migrate_cli(l.migrate_from, path) }
                 if !demo && !(l.mode is .Mcp) {
-                    let dir = std.path.parent(path) ?? ""
+                    let dir = std.path.parent_in(std.path.host_flavor(), path) ?? ""
                     let src_dir: Option<str> = if dir.len() > 0 && migrate_needed(dir) { .Some(dir.clone()) } else { .None }
                     let empty_bak = "${path}.empty.bak"
                     let swapped: Option<Vec<str>> = .None

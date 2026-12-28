@@ -546,7 +546,7 @@ pub fn print_relay(desk: u64, width: u64) -> u64 needs { ui.WindowHost, NativeDe
             let plan = print_plan(st.s, st.all, width.to_f32(), st.host)
             st.full = plan.full
             // Exported on every system, though only the Mac has what it calls and what calls it.
-            let took: u64 = if std.os.macos() { NativeDesktop.print_take(plan.bytes) } else { 0 }
+            let took: u64 = if std.os.target_os() == 1u8 { NativeDesktop.print_take(plan.bytes) } else { 0 }
             std.hot.box_put<Option<PrintDesk>>(desk, Option<PrintDesk>.Some { value: st })
             took
         }
@@ -576,7 +576,7 @@ fn print_run(mut s: Shell, mut sh: ui.Window, all: bool, panel: bool) -> u64 nee
     let host = sh.host_handle()
     let desk = std.hot.box_new<Option<PrintDesk>>(Option<PrintDesk>.Some { value: PrintDesk { s: move s, host, all } })
     let pages: u64 = 0
-    if std.os.macos() {
+    if std.os.target_os() == 1u8 {
         let relay = NativeDesktop.print_relay_sym()
         if panel { pages = NativeDesktop.print_panel(host, relay, desk) } else {
             let storage = std.buf.filled<u8>(16, 0)

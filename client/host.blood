@@ -609,7 +609,7 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
         s.next_incoming = today + AUTOSYNC_INITIAL_MS
     }
     cfg_store.sync_baseline(prefs_json(s))
-    let view_dir = if !l.service && l.mode is .Window && settings != "" { std.path.parent(settings) ?? "" } else { "" }
+    let view_dir = if !l.service && l.mode is .Window && settings != "" { std.path.parent_in(std.path.host_flavor(), settings) ?? "" } else { "" }
     let last_view = ""
     let remember = !l.service && settings != "" && (l.mode is .Window || l.resume)
     if remember && l.mailto == "" { place_begin(mut s, today) }
@@ -664,7 +664,7 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
     let esc_dir = ""
     loop {
         if observe && !closing {
-            let next = NativeDesktop.network()
+            let next = if std.os.target_os() == 1u8 { NativeDesktop.network() } else { 0u64 }
             if next != 0 && next != route_seen {
                 route_seen = next
                 let path = match next {
@@ -881,7 +881,7 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
             flush_settings(mut cfg_store, mut s, mut w, "Couldn’t save text size.")
         }
         prepare(mut s, mut w, mut sh)
-        if std.os.macos() {
+        if std.os.target_os() == 1u8 {
             let hover = split_hover(s, metrics(s))
             if hover != resize_cursor {
                 let _ = NativeDesktop.divider(if hover { 1 } else { 0 })

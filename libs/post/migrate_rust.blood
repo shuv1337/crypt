@@ -1550,10 +1550,10 @@ pub fn migrate_rust_db(src_dir: str, dst_db_path: str) -> MigrateReport
         rep.error = "destination database already exists"
         return rep
     }
-    let parent: str = std.path.parent(dst_db_path) ?? ""
+    let parent: str = std.path.parent_in(std.path.host_flavor(), dst_db_path) ?? ""
     if parent.len() > 0 && !(std.sys.Fs.exists(parent) ?? false) {
         let mk_ok: bool = try {
-            let gp: str = std.path.parent(parent) ?? ""
+            let gp: str = std.path.parent_in(std.path.host_flavor(), parent) ?? ""
             if gp.len() > 0 { std.sys.Fs.make_dir_all(gp)? }
             std.sys.Fs.create_dir_mode(parent, 448)?
             true

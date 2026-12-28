@@ -113,13 +113,48 @@ uint64_t blood_crypt_panel(uint64_t kind, const uint8_t *name, uint64_t length,
         HeapFree(GetProcessHeap(), 0, file);
         return size;
     }
-    int count = ok ? WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, file, lstrlenW(file),
-                                          (char *)bytes, (int)capacity, NULL, NULL) : 0;
+    int count = (ok && bytes && capacity <= INT_MAX)
+        ? WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, file, lstrlenW(file),
+                              (char *)bytes, (int)capacity, NULL, NULL) : 0;
     HeapFree(GetProcessHeap(), 0, file);
     return count;
 }
 
+static int is_web_url(const uint8_t *data, uint64_t len) {
+    if (!data || len < 8 || len > 32767) return 0;
+    static const char http_p[] = "http://";
+    static const char https_p[] = "https://";
+    uint64_t start = 0;
+    if (len > 8) {
+        int ok = 1;
+        for (uint64_t i = 0; i < 8; i++) {
+            uint8_t c = data[i];
+            if (c >= 'A' && c <= 'Z') c = (uint8_t)(c + 32);
+            if (c != (uint8_t)https_p[i]) { ok = 0; break; }
+        }
+        if (ok) start = 8;
+    }
+    if (!start) {
+        for (uint64_t i = 0; i < 7; i++) {
+            uint8_t c = data[i];
+            if (c >= 'A' && c <= 'Z') c = (uint8_t)(c + 32);
+            if (c != (uint8_t)http_p[i]) return 0;
+        }
+        start = 7;
+    }
+    if (start >= len || data[start] == '/' || data[start] == '?' || data[start] == '#') return 0;
+    int authority = 1;
+    for (uint64_t i = start; i < len; i++) {
+        uint8_t c = data[i];
+        if (c <= 32 || c == 127 || c == '\\' || c == '"') return 0;
+        if (c == '/' || c == '?' || c == '#') authority = 0;
+        if (authority && c == '@') return 0;
+    }
+    return 1;
+}
+
 uint64_t blood_crypt_open_link(const uint8_t *data, uint64_t len) {
+    if (!is_web_url(data, len)) return 0;
     WCHAR *url = wide(data, len);
     if (!url) return 0;
     INT_PTR code = (INT_PTR)ShellExecuteW(GetActiveWindow(), L"open", url, NULL, NULL, SW_SHOWNORMAL);

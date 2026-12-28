@@ -1,3 +1,7 @@
+* text=auto eol=lf
+*.cmd text eol=crlf
+*.bat text eol=crlf
+
 # Byte-exact test fixtures: never converted to CRLF on Windows checkouts.
 crates/inbox-mail/tests/invites/** -text
 crates/inbox-html/corpus/** -text

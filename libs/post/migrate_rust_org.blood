@@ -78,7 +78,7 @@ fn mig_safe_leaf(name: str) -> bool {
     if name.len() == 0 || name == "." || name == ".." { return false }
     for i in 0..name.len() {
         let b: u8 = name.byte(i)
-        if b == '/' || b == '\\' || b == 0 { return false }
+        if b == '/' || b == '\\' || b == 0 || (std.os.windows() && b == ':') { return false }
     }
     true
 }

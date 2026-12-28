@@ -324,7 +324,7 @@ pub fn file_command(job: FileJob, draft: str, revision: Option<i64>) -> Option<s
         .Add { path } => {
             // Leave room for the JSON envelope after standard base64 encoding.
             let data = read_bounded(path, ((MAX_COMMAND - 8192) / 4) * 3)?
-            let name = letter.safe_name(std.path.file_name(path) ?? "attachment")
+            let name = letter.safe_name(std.path.file_name_in(std.path.host_flavor(), path) ?? "attachment")
             let mime = content_type(name)
             let file = AttachmentInput { draft: draft.clone(), revision, name, mime, bytes: post.b64_encode(data.view_of()) }
             .Some("{\"AttachBytes\":${std.json.encode(file)}}")
@@ -477,7 +477,7 @@ priv fn copy_into_draft(mut db: sqlite.Db, draft: str, revision: Option<i64>, pa
         if size > 67_108_864 { fail post.over_limit("attachmentTooLarge") }
         fail post.refusal("Unavailable", "fileUnreadable")
     }
-    let name = letter.safe_name(if label == "" { std.path.file_name(path) ?? "attachment" } else { label.clone() })
+    let name = letter.safe_name(if label == "" { std.path.file_name_in(std.path.host_flavor(), path) ?? "attachment" } else { label.clone() })
     let kind = if mime == "" { content_type(name) } else { mime.clone() }
     post.attach_local(mut db, draft, revision, name, kind, bytes.into_vec(), wall_ms())?
 }
