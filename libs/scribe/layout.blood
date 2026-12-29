@@ -270,14 +270,14 @@ pub fn ime_sync(mut e: Editor, mut sh: ui.Window) needs { ui.WindowHost } {
         ime_reset(mut e, mut sh)
         return
     }
-    if !e.ime.known || e.ime.rev != e.doc.rev || e.ime.sel != e.sel {
-        let bytes: [u8] = e.doc.text
+    if !e.ime.known || e.ime.rev != e.doc.rev() || e.ime.sel != e.sel {
+        let bytes: [u8] = e.doc.text()
         let lo = sel_lo(e.sel)
         let hi = sel_hi(e.sel)
         let lo16 = ui.edit_utf16(bytes, 0, bytes.len, lo)
         let hi16 = lo16 + ui.edit_utf16(bytes, lo, hi - lo, hi - lo)
         let was = e.ime
-        e.ime = ImeSent { known: true, rev: e.doc.rev, sel: e.sel, lo16, hi16, ..was }
+        e.ime = ImeSent { known: true, rev: e.doc.rev(), sel: e.sel, lo16, hi16, ..was }
     }
     let x = lay_clamp(caret_x(e), ui.nonneg_f32(e.view.w - CARET_W))
     // A caret scrolled out of view keeps the candidate panel at the nearest edge of the column.

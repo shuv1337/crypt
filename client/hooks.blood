@@ -199,6 +199,9 @@ pub fn hooks_load_checked(profile_dir: str) -> Result<HooksFile, str> needs { st
         if !hooks_valid_id(id) || !hooks_valid_provider(provider) || account.len() == 0 || account.len() > 128 {
             return .Err("could not read ${path}: invalid hook entry")
         }
+        for prev in cfg.hooks {
+            if prev.id == id { return .Err("could not read ${path}: duplicate hook id") }
+        }
         cfg.hooks.push(HookConfig {
             id,
             provider,
@@ -219,9 +222,17 @@ pub fn hooks_load(profile_dir: str) -> HooksFile needs { std.sys.Fs } {
     match hooks_load_checked(profile_dir) { .Ok(cfg) => cfg, .Err(_) => HooksFile {} }
 }
 
-pub fn hooks_save(profile_dir: str, cfg: HooksFile) -> bool needs { std.sys.Fs } {
-    let path = hooks_path(profile_dir)
-    if path.len() == 0 { return false }
+/// Encodes `cfg` after enforcing the same invariants `hooks_load_checked` requires.
+pub fn hooks_encode_checked(cfg: HooksFile) -> Result<str, str> {
+    if cfg.tunnel_route != "" && !hooks_valid_route_name(cfg.tunnel_route) {
+        return .Err("invalid tunnel_route")
+    }
+    if cfg.tunnel_port != 0 && cfg.tunnel_port < 1024 {
+        return .Err("tunnel_port must be 0 or 1024..65535")
+    }
+    if cfg.hooks.len() > HOOKS_MAX_COUNT {
+        return .Err("too many hooks (maximum ${HOOKS_MAX_COUNT})")
+    }
     let out = post.Out.new()
     out.obj()
     out.field_uint("version", 1)
@@ -230,7 +241,14 @@ pub fn hooks_save(profile_dir: str, cfg: HooksFile) -> bool needs { std.sys.Fs }
     if cfg.tunnel_port != 0 { out.field_uint("tunnel_port", cfg.tunnel_port.to_u64()) }
     out.key("hooks")
     out.list()
-    for h in cfg.hooks {
+    for i in 0..cfg.hooks.len() {
+        let h = cfg.hooks[i]
+        if !hooks_valid_id(h.id) { return .Err("invalid hook id") }
+        if !hooks_valid_provider(h.provider) { return .Err("invalid hook provider") }
+        if h.account.len() == 0 || h.account.len() > 128 { return .Err("hook account must be 1..128 bytes") }
+        for j in 0..i {
+            if cfg.hooks[j].id == h.id { return .Err("duplicate hook id") }
+        }
         out.obj()
         out.field_text("id", h.id)
         out.field_text("provider", h.provider)
@@ -246,7 +264,18 @@ pub fn hooks_save(profile_dir: str, cfg: HooksFile) -> bool needs { std.sys.Fs }
     }
     out.end_list()
     out.end_obj()
-    fs_write_atomic_0600(path, out.finish())
+    let text = out.finish()
+    if text.len() > HOOKS_MAX_FILE {
+        return .Err("webhooks.json exceeds ${HOOKS_MAX_FILE}-byte limit")
+    }
+    .Ok(text)
+}
+
+pub fn hooks_save(profile_dir: str, cfg: HooksFile) -> bool needs { std.sys.Fs } {
+    let path = hooks_path(profile_dir)
+    if path.len() == 0 { return false }
+    let .Ok(text) = hooks_encode_checked(cfg) else { return false }
+    fs_write_atomic_0600(path, text)
 }
 
 pub fn hooks_secret_save(profile_dir: str, id: str, secret: str, api_key: str) -> bool needs { NativeKeychain } {

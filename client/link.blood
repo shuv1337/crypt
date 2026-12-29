@@ -77,6 +77,7 @@ pub fn draw_link(s: Shell, mut v: ui.View<Act>) {
     paper.v_style(mut v, sheet_style(k))
     v.describe_dialog()
     v.describe(0, if s.link.leave is .Some(_) { "Send an unsubscribe request?" } else { lnk_question(s.link.kind) })
+    draw_modal_keys(s, .Link, mut v)
     if tall {
         let about = v.open_scroll("about", ui.Box { w: .Fill, h: .Fill, gap: 0.0 })
         paper.v_pad(mut v, insets(LNK_SIDE, LNK_TOP, LNK_SIDE, LNK_OVER_CAUTIONS))

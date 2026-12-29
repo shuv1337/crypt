@@ -19,7 +19,7 @@ pub const ob_FROZEN_MATCH: str = "CASE WHEN json_valid(o.frozen) THEN
     AND json_array_length(o.frozen, '$.attachments') = (
         SELECT count(DISTINCT f.id) FROM json_each(o.frozen, '$.attachments') j JOIN draft_files f
         ON f.draft = d.id AND CASE WHEN j.type = 'object' THEN
-            f.id = json_extract(j.value, '$.id') AND f.sha256 = json_extract(j.value, '$.sha256') END)
+            f.id = json_extract(j.value, '$.id') AND lower(f.sha256) = lower(json_extract(j.value, '$.sha256')) END)
     ELSE 0 END"
 
 priv fn ob_waiting(state: str, due: u64, now_ms: u64, waiting: str, enabled: bool, mut out: Out) {

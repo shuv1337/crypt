@@ -47,6 +47,10 @@ priv fn apic_unlock(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoS
                 let _ = autosync_upsert_login(mut logins, move login)
             } else if autosync_sign_in_from_secret(stored, remote) is .Some(login) {
                 let _ = autosync_upsert_login(mut logins, move login)
+            } else if remote.kind is .Imap && provider.wire_loopback(remote.imap.host) is .Some(_) &&
+                      !provider.wire_pin_valid(stored.pin) {
+                post.sync_outcome(mut db, account, "Certificate", wall_ms())?
+                fail post.refusal("Unavailable", "secureConnectionFailed")
             }
             if post.has_row(mut db, "SELECT 1 FROM inbox_trouble WHERE account=?1 AND kind='Keychain'",
                     [.Text(account.clone())])? {

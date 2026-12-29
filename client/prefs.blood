@@ -43,6 +43,7 @@ pub fn draw_prefs(s: Shell, mut v: ui.View<Act>) {
     paper.v_style(mut v, sheet_style(k))
     v.describe_dialog()
     v.describe(0, "Settings")
+    draw_modal_keys(s, .Prefs, mut v)
     if tall {
         let body = v.open_scroll("all", ui.Box { w: .Fill, h: .Fill, gap: 0.0 })
         paper.v_pad(mut v, ui.Insets.all(PRF_PAD))
@@ -214,7 +215,7 @@ fn prf_switch(s: Shell, k: Look, key: str, words: str, note: str, note_h: f32, o
     let tint = v.open_col("tint", ui.Box { w: .Fill, h: .Fill, gap: 0.0 })
     paper.v_style(mut v, ui.Style {
         corners: .Capsule, bg: .Some(k.accent), opacity: if on { 1.0 } else { 0.0 }
-        transition: .Curve(ui.motion.Spring { duration: 0.12, bounce: 0.0 })
+        transition: .Curve(motion.Spring { duration: 0.12, bounce: 0.0 })
     })
     v.end(move tint)
     let knob: f32 = PRF_TRACK_H - 4.0

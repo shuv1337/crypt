@@ -209,3 +209,263 @@ test "q_parse_search matches non-ASCII custom mailbox names case-insensitively (
         assert q_parse_search(mut db, "in:missing", 1_800_000_000_000)?.rejected.len() == 1
     }
 }
+
+priv fn post_test_eqp(mut db: sqlite.Db, sql: str) -> str needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare("EXPLAIN QUERY PLAN ${sql}")?
+    defer { let _ = try st.close() }
+    let parts: Vec<str> = []
+    while st.step()? {
+        parts.push(st.text(3)?)
+    }
+    std.text.join(parts, " | ")
+}
+
+priv fn post_test_hits_sql(where_sql: str, lim_idx: u64, off_idx: u64) -> str {
+    "SELECT account, thread, rid FROM (SELECT m.account AS account, m.thread AS thread, m.date AS dt, m.rid AS rid, row_number() OVER (PARTITION BY m.account, m.thread ORDER BY m.date DESC, m.rid DESC) AS rn FROM messages m WHERE ${where_sql}) WHERE rn = 1 ORDER BY dt DESC, account ASC, thread ASC LIMIT ?${lim_idx} OFFSET ?${off_idx}"
+}
+
+priv fn post_test_assert_plan(label: str, plan: str, expected: str) {
+    if !plan.contains(expected) {
+        let _ = dbg("${label}: expected '${expected}' in plan: ${plan}")
+    }
+    assert plan.contains(expected)
+}
+
+test "flag, sent, calendar, and open-draft queries use partial indexes (#145)" {
+    provide { sqlite.SqliteSys } {
+        let db = post_test_db()?
+        defer { sqlite.Db.close(move db) ?? () }
+        assert SCHEMA_VERSION == 2
+        assert get_int(mut db, "PRAGMA user_version", [])? == 2
+
+        // (1) in_recent exact query.
+        let recent_plan = post_test_eqp(mut db,
+            "SELECT recipients, cc FROM messages WHERE from_me = 1 AND date BETWEEN ?1 AND ?2
+             AND NOT EXISTS (SELECT 1 FROM placements p JOIN mailboxes b ON b.id = p.mailbox WHERE p.rid = messages.rid AND b.role = 'drafts')")?
+        post_test_assert_plan("in_recent", recent_plan, "USING COVERING INDEX messages_sent")
+        assert !recent_plan.contains("SCAN messages")
+
+        // (2) q_query_hits with m.unread = 1 (all-accounts, unified, single-mailbox, and single-account).
+        let single_box = "EXISTS (SELECT 1 FROM shown p WHERE p.rid = m.rid AND p.mailbox = ?1)"
+        let unified_box = "EXISTS (SELECT 1 FROM shown p WHERE p.rid = m.rid AND p.mailbox IN (SELECT id FROM mailboxes WHERE role = ?1))"
+        let unread_all = post_test_eqp(mut db, post_test_hits_sql("m.unread = 1", 1, 2))?
+        let unread_uni = post_test_eqp(mut db, post_test_hits_sql("${unified_box} AND m.unread = 1", 2, 3))?
+        let unread_box = post_test_eqp(mut db, post_test_hits_sql("${single_box} AND m.unread = 1", 2, 3))?
+        let unread_acct = post_test_eqp(mut db, post_test_hits_sql("m.account = ?1 AND m.unread = 1", 2, 3))?
+        for p in [unread_all, unread_uni, unread_box, unread_acct] {
+            post_test_assert_plan("unread", p, "USING COVERING INDEX messages_unread")
+            assert !p.contains("USE TEMP B-TREE FOR LAST 2 TERMS OF ORDER BY")
+        }
+
+        // (3) q_query_hits with m.starred = 1 (all-accounts and single-mailbox).
+        let starred_all = post_test_eqp(mut db, post_test_hits_sql("m.starred = 1", 1, 2))?
+        let starred_box = post_test_eqp(mut db, post_test_hits_sql("${single_box} AND m.starred = 1", 2, 3))?
+        for p in [starred_all, starred_box] {
+            post_test_assert_plan("starred", p, "USING COVERING INDEX messages_starred")
+            assert !p.contains("USE TEMP B-TREE FOR LAST 2 TERMS OF ORDER BY")
+        }
+
+        // (4) q_query_hits with m.files > 0 (all-accounts and single-mailbox).
+        let files_all = post_test_eqp(mut db, post_test_hits_sql("m.files > 0", 1, 2))?
+        let files_box = post_test_eqp(mut db, post_test_hits_sql("${single_box} AND m.files > 0", 2, 3))?
+        for p in [files_all, files_box] {
+            post_test_assert_plan("files", p, "INDEX messages_files")
+            assert !p.contains("USE TEMP B-TREE FOR LAST 2 TERMS OF ORDER BY")
+        }
+
+        // (5) calendar_agenda's cs_files exact query.
+        let cal_plan = post_test_eqp(mut db,
+            "SELECT m.rid, m.thread, m.id, m.date, m.address, a.part, a.size, t.subject
+             FROM messages m JOIN attachments a ON a.rid = m.rid
+             JOIN threads t ON t.account = m.account AND t.id = m.thread
+             WHERE m.account = ?1 AND m.files > 0 AND a.size <= 1048576
+             AND (lower(trim(substr(a.mime, 1, instr(a.mime || ';', ';') - 1)))
+                      IN ('text/calendar', 'application/ics')
+                  OR lower(substr(a.name, -4)) = '.ics')
+             AND EXISTS (SELECT 1 FROM placements p WHERE p.rid = m.rid AND p.mailbox = ?2)
+             ORDER BY m.date DESC, m.rid DESC, CAST(a.part AS INTEGER) LIMIT 4001")?
+        post_test_assert_plan("calendar_agenda", cal_plan, "INDEX messages_files")
+
+        // (6) q_load_summary's open-draft-by-thread EXISTS.
+        let draft_plan = post_test_eqp(mut db,
+            "SELECT CASE WHEN EXISTS (SELECT 1 FROM drafts d WHERE d.account = s.account AND d.thread = s.thread AND d.state = 'open') THEN 1 ELSE 0 END
+             FROM slots s WHERE s.mailbox = ?1 AND s.account = ?2 AND s.thread = ?3")?
+        post_test_assert_plan("q_load_summary_draft", draft_plan, "USING COVERING INDEX drafts_open_thread")
+    }
+}
+
+test "init adds missing partial indexes to an existing v2 store and stays write-free when present" {
+    provide { std.sys.Host, sqlite.SqliteSys } {
+        let base = std.sys.Env.var("TMPDIR") ?? (std.sys.Env.var("TEMP") ?? "/tmp")
+        let clean = if base.ends_with("/") && base.len() > 1 { base[0..base.len() - 1].clone() } else { base }
+        let (pid, seed) = std.sys.Fs.temp_seed("crypt-idx")
+        let dir = "${clean}/crypt-idx-${pid}-${seed}"
+        let _ = try std.sys.Fs.create_dir_mode(dir, 448u32)
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        let path = "${dir}/mail.sqlite3"
+        let count_sql = "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name IN ('messages_sent', 'messages_unread', 'messages_starred', 'messages_files', 'drafts_open_thread')"
+        {
+            let db = sqlite.Db.open(path, .ReadWrite { create: true })?
+            defer { sqlite.Db.close(move db) ?? () }
+            // Simulate a pre-existing v2 database created before the partial indexes existed.
+            create_v1(mut db)?
+            upgrade_to_2(mut db)?
+            assert get_int(mut db, count_sql, [])? == 0
+        }
+
+        // Opening an un-backfilled v2 store read-only skips optional index creation cleanly.
+        {
+            let ro = sqlite.Db.open_readonly(path)?
+            defer { sqlite.Db.close(move ro) ?? () }
+            open_mail_schema(mut ro)?
+            assert get_int(mut ro, count_sql, [])? == 0
+        }
+
+        // Mandatory v1 upgrades stay strict on read-only connections.
+        {
+            let v1_path = "${dir}/v1.sqlite3"
+            {
+                let v1 = sqlite.Db.open(v1_path, .ReadWrite { create: true })?
+                defer { sqlite.Db.close(move v1) ?? () }
+                create_v1(mut v1)?
+            }
+            let v1_ro = sqlite.Db.open_readonly(v1_path)?
+            defer { sqlite.Db.close(move v1_ro) ?? () }
+            let refused_v1 = try { open_mail_schema(mut v1_ro)?; false } catch {
+                err => err.kind == sqlite.ErrorKind.ReadOnly
+            }
+            assert refused_v1
+        }
+
+        {
+            let db = sqlite.Db.open(path, .ReadWrite { create: false })?
+            defer { sqlite.Db.close(move db) ?? () }
+
+            // query_only also skips optional backfill and leaves no open transaction behind.
+            db.exec("PRAGMA query_only = ON")?
+            open_mail_schema(mut db)?
+            db.exec("PRAGMA query_only = OFF")?
+            db.exec("BEGIN; ROLLBACK")?
+            assert get_int(mut db, count_sql, [])? == 0
+
+            init(mut db)?
+            assert get_int(mut db, "PRAGMA user_version", [])? == 2
+            assert get_int(mut db, count_sql, [])? == 5
+
+            // Dropping a single index still lets a read-only open pass, then writable init recreates it.
+            db.exec("DROP INDEX messages_unread")?
+            assert get_int(mut db, count_sql, [])? == 4
+            {
+                let ro = sqlite.Db.open_readonly(path)?
+                defer { sqlite.Db.close(move ro) ?? () }
+                open_mail_schema(mut ro)?
+                assert get_int(mut ro, count_sql, [])? == 4
+            }
+            init(mut db)?
+            assert get_int(mut db, count_sql, [])? == 5
+        }
+
+        // An already-indexed v2 store stays completely write-free in open_mail_schema and init.
+        {
+            let ro = sqlite.Db.open_readonly(path)?
+            defer { sqlite.Db.close(move ro) ?? () }
+            open_mail_schema(mut ro)?
+            let dv_before = get_int(mut ro, "PRAGMA data_version", [])?
+            let sv_before = get_int(mut ro, "PRAGMA schema_version", [])?
+
+            let rw = sqlite.Db.open(path, .ReadWrite { create: false })?
+            defer { sqlite.Db.close(move rw) ?? () }
+            init(mut rw)?
+
+            assert get_int(mut ro, "PRAGMA data_version", [])? == dv_before
+            assert get_int(mut ro, "PRAGMA schema_version", [])? == sv_before
+        }
+    }
+}
+
+test "People completion counts each recent sent message once per parsed recipient" {
+    provide { sqlite.SqliteSys } {
+        let db = post_test_db()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post_test_add_account(mut db, "a", "me@example.invalid")?
+
+        // Sent message with cleo on both To and Cc (should count once for cleo, zero for leo).
+        let m1 = in_Mail {
+            account: "a", id: "s1", thread: "t1", sender: "Me", address: "me@example.invalid",
+            recipients: "Cleo <cleo@example.invalid>", cc: "cleo@example.invalid",
+            subject: "Hi", date: POST_TEST_NOW.to_i64() - 1000,
+            text: "hi", html: "", unread: false, starred: false, mailbox: "sent", files: [],
+        }
+        // Draft to cleo (must not count as recently written).
+        let m2 = in_Mail {
+            account: "a", id: "d1", thread: "t2", sender: "Me", address: "me@example.invalid",
+            recipients: "cleo@example.invalid", cc: "",
+            subject: "Draft", date: POST_TEST_NOW.to_i64() - 500,
+            text: "draft", html: "", unread: false, starred: false, mailbox: "drafts", files: [],
+        }
+        // Old sent message to leo (older than 90 days: written_to true, written_recently 0).
+        let m3 = in_Mail {
+            account: "a", id: "s2", thread: "t3", sender: "Me", address: "me@example.invalid",
+            recipients: "leo@example.invalid", cc: "",
+            subject: "Old", date: POST_TEST_NOW.to_i64() - 8_000_000_000,
+            text: "old", html: "", unread: false, starred: false, mailbox: "sent", files: [],
+        }
+        assert in_store(mut db, m1, POST_TEST_NOW, false)?
+        assert in_store(mut db, m2, POST_TEST_NOW, false)?
+        assert in_store(mut db, m3, POST_TEST_NOW, false)?
+
+        let resp = run(mut db, "{\"People\":{\"account\":\"a\",\"query\":\"leo\",\"limit\":10}}", POST_TEST_NOW)?
+        let items = field(field(std.json.decode_value_bytes(resp, 32)?, "ok"), "People")
+        assert list_len(items) == 2
+        let saw_cleo = false
+        let saw_leo = false
+        for i in 0..list_len(items) {
+            let item = list_at(items, i)
+            let addr = as_text(field(item, "address"))?
+            let recent = as_int(field(item, "written_recently"))?
+            if addr == "cleo@example.invalid" {
+                assert recent == 1
+                saw_cleo = true
+            } else if addr == "leo@example.invalid" {
+                assert recent == 0
+                saw_leo = true
+            }
+        }
+        assert saw_cleo && saw_leo
+    }
+}
+test "partial index backfill skips colliding tables and mixed-case indexes without locking" {
+    provide { std.sys.Host, sqlite.SqliteSys } {
+        let base = std.sys.Env.var("TMPDIR") ?? (std.sys.Env.var("TEMP") ?? "/tmp")
+        let clean = if base.ends_with("/") && base.len() > 1 { base[0..base.len() - 1].clone() } else { base }
+        let (pid, seed) = std.sys.Fs.temp_seed("crypt-idxc")
+        let dir = "${clean}/crypt-idxc-${pid}-${seed}"
+        let _ = try std.sys.Fs.create_dir_mode(dir, 448u32)
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        let path = "${dir}/mail.sqlite3"
+        let db = sqlite.Db.open(path, .ReadWrite { create: true })?
+        defer { sqlite.Db.close(move db) ?? () }
+        create_v1(mut db)?
+        upgrade_to_2(mut db)?
+        db.exec("CREATE TABLE messages_sent (x INTEGER); INSERT INTO messages_sent VALUES (7)")?
+        db.exec("CREATE INDEX MESSAGES_UNREAD ON messages (date)")?
+
+        // Backfill skips the occupied names and installs the remaining three indexes.
+        init(mut db)?
+        assert get_int(mut db, "SELECT x FROM messages_sent", [])? == 7
+        assert get_int(mut db, "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'messages_unread' COLLATE NOCASE", [])? == 1
+        assert has_row(mut db, "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'MESSAGES_UNREAD'", [])?
+        assert get_int(mut db, "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name IN ('messages_starred', 'messages_files', 'drafts_open_thread')", [])? == 3
+        assert missing_partial_indexes(mut db)?.len() == 0
+
+        // Subsequent open_mail_schema takes the fast path and never requests a writer lock.
+        db.exec("BEGIN IMMEDIATE")?
+        defer { rollback_quiet(mut db) }
+        let other = sqlite.Db.open(path, .ReadWrite { create: false })?
+        defer { sqlite.Db.close(move other) ?? () }
+        other.exec("PRAGMA busy_timeout = 0")?
+        open_mail_schema(mut other)?
+    }
+}

@@ -153,7 +153,7 @@ pub fn mcp_controls_call(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent
         "account_state" => ctrl_account_state(tx, rx, policy, args)
         "list_rules" => ctrl_list_rules(tx, rx, policy, args)
         "list_outgoing" => ctrl_list_outgoing(tx, rx, policy, args)
-        "read_preferences" => ctrl_read_preferences(tx, rx, cfg, args)
+        "read_preferences" => ctrl_read_preferences(tx, rx, cfg, policy, args)
         "ask_mail" => ctrl_ask_mail(tx, rx, policy, args)
         "status" => ctrl_status(tx, rx, cfg, policy, args)
         "sync_account" => ctrl_sync_account(tx, rx, policy, args)
@@ -232,7 +232,7 @@ priv fn ctrl_current_view(cfg: McpConfig, policy: AgentPolicy, args: std.json.Va
         return .Done { json: view_state_json(ViewSnapshot {}) }
     }
     if !policy.scope.is_all() {
-        if ((snap.account.len() > 0 || snap.conversation.len() > 0) && !agent_scope_allows(policy, snap.account))
+        if ((snap.account.len() > 0 || snap.conversation.len() > 0) && !agent_scope_allows_account(policy, snap.account))
             || (snap.mailbox.len() > 0 && !agent_scope_allows_mailbox(policy, snap.mailbox)) {
             return .Done { json: view_state_json(ViewSnapshot {}) }
         }
@@ -248,7 +248,7 @@ priv fn ctrl_morning_brief(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEve
     policy: AgentPolicy, args: std.json.Value) -> McpCall needs { std.sys.Clock } {
     if !mcpc_only(args, ["account", "since_ms"]) { return .Invalid { sentence: "Unknown argument for read_morning_brief." } }
     let .Some(account) = mcpc_str(args, "account", 256) else { return .Invalid { sentence: "account must be a string." } }
-    if account.len() > 0 && !agent_scope_allows(policy, account) {
+    if account.len() > 0 && !agent_scope_allows_account(policy, account) {
         return .Refused { sentence: "Account is outside client scope." }
     }
     let now = wall_ms()
@@ -267,7 +267,7 @@ priv fn ctrl_morning_brief(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEve
         let accs = field(field(dir_ok, "Directory"), "accounts")
         for i in 0..length(accs) {
             let aid = wire_string(field(field(wire_at(accs, i), "info"), "id"))
-            if aid.len() > 0 && agent_scope_allows(policy, aid) { accounts.push(aid) }
+            if aid.len() > 0 && agent_scope_allows_account(policy, aid) { accounts.push(aid) }
         }
     }
     let cmd = la_command(.Brief { round: 1, since_ms, accounts: accounts.clone() })
@@ -296,7 +296,7 @@ priv fn ctrl_list_agenda(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent
     }
     let .Some(account) = mcpc_str(args, "account", 256) else { return .Invalid { sentence: "account must be a string." } }
     if account.len() == 0 { return .Invalid { sentence: "account is required." } }
-    if !agent_scope_allows(policy, account) { return .Refused { sentence: "Account is outside client scope." } }
+    if !agent_scope_allows_account(policy, account) { return .Refused { sentence: "Account is outside client scope." } }
     let .Some(start_ms) = mcpc_i64(args, "start_ms", -62135596800000) else { return .Invalid { sentence: "start_ms must be an integer." } }
     if start_ms == std.i64.MAX { return .Invalid { sentence: "start_ms is too large." } }
     let .Some(end_ms) = mcpc_i64(args, "end_ms", start_ms + 1) else { return .Invalid { sentence: "end_ms must be greater than start_ms." } }
@@ -314,7 +314,7 @@ priv fn ctrl_list_tasks(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>
     if !mcpc_only(args, ["account", "after", "limit"]) { return .Invalid { sentence: "Unknown argument for list_tasks." } }
     let .Some(account) = mcpc_str(args, "account", 256) else { return .Invalid { sentence: "account must be a string." } }
     if account.len() == 0 { return .Invalid { sentence: "account is required." } }
-    if !agent_scope_allows(policy, account) { return .Refused { sentence: "Account is outside client scope." } }
+    if !agent_scope_allows_account(policy, account) { return .Refused { sentence: "Account is outside client scope." } }
     let after: u64 = 0
     if mcpc_has(args, "after") {
         let .Some(n) = mcpc_u64(args, "after", 0, 9_000_000_000_000) else { return .Invalid { sentence: "after must be a non-negative integer." } }
@@ -346,7 +346,7 @@ priv fn ctrl_list_drafts(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent
     policy: AgentPolicy, args: std.json.Value) -> McpCall {
     if !mcpc_only(args, ["account", "limit"]) { return .Invalid { sentence: "Unknown argument for list_drafts." } }
     let .Some(account) = mcpc_str(args, "account", 256) else { return .Invalid { sentence: "account must be a string." } }
-    if account.len() > 0 && !agent_scope_allows(policy, account) {
+    if account.len() > 0 && !agent_scope_allows_account(policy, account) {
         return .Refused { sentence: "Account is outside client scope." }
     }
     let limit: u64 = 100
@@ -366,7 +366,7 @@ priv fn ctrl_list_drafts(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent
     for i in 0..length(rows) {
         let d = wire_at(rows, i)
         let dacc = wire_string(field(d, "account"))
-        if !agent_scope_allows(policy, dacc) { continue }
+        if !agent_scope_allows_account(policy, dacc) { continue }
         mcpc_write_scrubbed(mut out, d)
     }
     out.end_list()
@@ -383,7 +383,7 @@ priv fn ctrl_read_draft(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>
     let d = field(ok, "Draft")
     if !(d is .Object { .. }) { return .Refused { sentence: "No draft with that id." } }
     let dacc = wire_string(field(d, "account"))
-    if !agent_scope_allows(policy, dacc) { return .Refused { sentence: "Draft is outside client scope." } }
+    if !agent_scope_allows_account(policy, dacc) { return .Refused { sentence: "Draft is outside client scope." } }
     .Done { json: "{\"draft\":${mcpc_scrub_json(d)}}" }
 }
 
@@ -395,7 +395,7 @@ priv fn ctrl_list_attachments(tx: std.sync.Sink<Work>, rx: std.sync.Channel<Mail
     let .Some(account) = mcpc_str(args, "account", 256) else { return .Invalid { sentence: "account must be a string." } }
     let .Some(conv) = mcpc_str(args, "conversation", 1024) else { return .Invalid { sentence: "conversation must be a string." } }
     if account.len() == 0 || conv.len() == 0 { return .Invalid { sentence: "account and conversation are required." } }
-    if !agent_scope_allows(policy, account) { return .Refused { sentence: "Account is outside client scope." } }
+    if !agent_scope_allows_account(policy, account) { return .Refused { sentence: "Account is outside client scope." } }
     let limit: u64 = 100
     if mcpc_has(args, "limit") {
         let .Some(n) = mcpc_u64(args, "limit", 1, 200) else { return .Invalid { sentence: "limit must be from 1 to 200." } }
@@ -415,7 +415,7 @@ priv fn ctrl_list_snoozes(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEven
     policy: AgentPolicy, args: std.json.Value) -> McpCall {
     if !mcpc_only(args, ["account"]) { return .Invalid { sentence: "Unknown argument for list_snoozes." } }
     let .Some(account) = mcpc_str(args, "account", 256) else { return .Invalid { sentence: "account must be a string." } }
-    if account.len() > 0 && !agent_scope_allows(policy, account) { return .Refused { sentence: "Account is outside client scope." } }
+    if account.len() > 0 && !agent_scope_allows_account(policy, account) { return .Refused { sentence: "Account is outside client scope." } }
     let arg_json = if account.len() > 0 { std.json.encode(account) } else { "null" }
     let ok = match mcpc_ask(tx, rx, "{\"Snoozes\":${arg_json}}") { .Ok(v) => v, .Err(e) => return e }
     let items = field(ok, "Snoozes")
@@ -432,7 +432,7 @@ priv fn ctrl_list_snoozes(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEven
             k.id = wire_string(field(row, "conversation"))
             if k.id.len() == 0 { k.id = wire_string(field(row, "thread")) }
         }
-        if !agent_scope_allows(policy, k.account) { continue }
+        if !agent_scope_allows_account(policy, k.account) { continue }
         let link = if k.account.len() > 0 && k.id.len() > 0 { mail_link(k, "") } else { Option<str>.None }
         mcpc_write_obj_with_url(mut out, row, link)
     }
@@ -445,7 +445,7 @@ priv fn ctrl_list_follow_ups(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailE
     policy: AgentPolicy, args: std.json.Value) -> McpCall {
     if !mcpc_only(args, ["account"]) { return .Invalid { sentence: "Unknown argument for list_follow_ups." } }
     let .Some(account) = mcpc_str(args, "account", 256) else { return .Invalid { sentence: "account must be a string." } }
-    if account.len() > 0 && !agent_scope_allows(policy, account) { return .Refused { sentence: "Account is outside client scope." } }
+    if account.len() > 0 && !agent_scope_allows_account(policy, account) { return .Refused { sentence: "Account is outside client scope." } }
     let arg_json = if account.len() > 0 { std.json.encode(account) } else { "null" }
     let ok = match mcpc_ask(tx, rx, "{\"FollowUps\":${arg_json}}") { .Ok(v) => v, .Err(e) => return e }
     let items = field(ok, "FollowUps")
@@ -458,7 +458,7 @@ priv fn ctrl_list_follow_ups(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailE
         let acc = wire_string(field(row, "account"))
         if acc.len() == 0 { acc = wire_string(field(row, "a")) }
         let conv = wire_string(field(row, "conversation"))
-        if !agent_scope_allows(policy, acc) { continue }
+        if !agent_scope_allows_account(policy, acc) { continue }
         let link = if acc.len() > 0 && conv.len() > 0 { mail_link(Key { account: acc, id: conv }, "") } else { Option<str>.None }
         mcpc_write_obj_with_url(mut out, row, link)
     }
@@ -484,7 +484,7 @@ priv fn ctrl_list_quiet(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>
         if acc.len() == 0 { acc = wire_string(field(row, "a")) }
         let conv = wire_string(field(row, "conversation"))
         if conv.len() == 0 { conv = wire_string(field(row, "thread")) }
-        if !agent_scope_allows(policy, acc) { continue }
+        if !agent_scope_allows_account(policy, acc) { continue }
         let link = if acc.len() > 0 && conv.len() > 0 { mail_link(Key { account: acc, id: conv }, "") } else { Option<str>.None }
         mcpc_write_obj_with_url(mut out, row, link)
     }
@@ -518,7 +518,7 @@ priv fn ctrl_list_screened(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEve
                     for j in 0..items.len() {
                         let row = items.get(j)
                         let acc = wire_string(field(row, "account"))
-                        if acc.len() > 0 && agent_scope_allows(policy, acc) {
+                        if acc.len() > 0 && agent_scope_allows_account(policy, acc) {
                             mcpc_write_scrubbed(mut out, row)
                         }
                     }
@@ -556,7 +556,7 @@ priv fn ctrl_list_rules(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>
                         let rule = items.get(j)
                         let acc_val = field(rule, "account")
                         if acc_val is .Str { value } {
-                            if value.len() == 0 || !agent_scope_allows(policy, value) { continue }
+                            if value.len() == 0 || !agent_scope_allows_account(policy, value) { continue }
                         }
                         mcpc_write_scrubbed(mut out, rule)
                     }
@@ -569,7 +569,7 @@ priv fn ctrl_list_rules(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>
                     for j in 0..items.len() {
                         let run = items.get(j)
                         let acc = wire_string(field(field(run, "key"), "account"))
-                        if acc.len() == 0 || !agent_scope_allows(policy, acc) { continue }
+                        if acc.len() == 0 || !agent_scope_allows_account(policy, acc) { continue }
                         mcpc_write_scrubbed(mut out, run)
                     }
                 }
@@ -612,7 +612,7 @@ priv fn ctrl_account_state(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEve
     if !mcpc_only(args, ["account"]) { return .Invalid { sentence: "Unknown argument for account_state." } }
     let .Some(account) = mcpc_str(args, "account", 256) else { return .Invalid { sentence: "account must be a string." } }
     if account.len() == 0 { return .Invalid { sentence: "account is required." } }
-    if !agent_scope_allows(policy, account) { return .Refused { sentence: "Account is outside client scope." } }
+    if !agent_scope_allows_account(policy, account) { return .Refused { sentence: "Account is outside client scope." } }
     let ok = match mcpc_ask(tx, rx, "\"Directory\"") { .Ok(v) => v, .Err(e) => return e }
     let accs = field(field(ok, "Directory"), "accounts")
     for i in 0..length(accs) {
@@ -629,14 +629,14 @@ priv fn ctrl_list_outgoing(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEve
     if !mcpc_only(args, ["account"]) { return .Invalid { sentence: "Unknown argument for list_outgoing." } }
     let .Some(account) = mcpc_str(args, "account", 256) else { return .Invalid { sentence: "account must be a string." } }
     if account.len() == 0 { return .Invalid { sentence: "account is required." } }
-    if !agent_scope_allows(policy, account) { return .Refused { sentence: "Account is outside client scope." } }
+    if !agent_scope_allows_account(policy, account) { return .Refused { sentence: "Account is outside client scope." } }
     let ok = match mcpc_ask(tx, rx, "{\"ListOutgoing\":${std.json.encode(account)}}") { .Ok(v) => v, .Err(e) => return e }
     let list = field(ok, "OutgoingList")
     .Done { json: "{\"outgoing\":${mcpc_scrub_json(if list is .List { .. } { list } else { json_value("[]") })}}" }
 }
 
 priv fn ctrl_read_preferences(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
-    cfg: McpConfig, args: std.json.Value) -> McpCall needs { std.sys.Fs } {
+    cfg: McpConfig, policy: AgentPolicy, args: std.json.Value) -> McpCall needs { std.sys.Fs } {
     if !mcpc_only(args, []) { return .Invalid { sentence: "read_preferences takes no arguments." } }
     let pfile = ctrl_prefs_file(cfg)
     let saved = std.json.Value.Null
@@ -661,8 +661,20 @@ priv fn ctrl_read_preferences(tx: std.sync.Sink<Work>, rx: std.sync.Channel<Mail
     let out = post.Out.new()
     out.obj()
     out.key("preferences")
-    if saved is .Object { .. } { mcpc_write_scrubbed(mut out, saved) }
-    else { out.raw(prefs_encode(Prefs {})) }
+    let src_prefs = if saved is .Object { .. } { saved } else { json_value(prefs_encode(Prefs {})) }
+    if policy.scope.is_all() {
+        mcpc_write_scrubbed(mut out, src_prefs)
+    } else {
+        // Scoped clients receive only global non-account-bearing preferences (no signatures, snippets, spaces, or session ids).
+        out.obj()
+        for k in ["dark", "density", "split", "split_width", "group_feed", "code_done_on_copy", "layout", "auto_sync", "keep_running", "contact_pictures", "gravatar", "update_channel"] {
+            if mcpc_has(src_prefs, k) {
+                out.key(k)
+                mcpc_write_scrubbed(mut out, field(src_prefs, k))
+            }
+        }
+        out.end_obj()
+    }
     out.field_bool("auto_images", auto_images)
     if has_signin { out.field_bool("auto_archive_signin_codes", auto_signin) }
     out.end_obj()
@@ -679,7 +691,7 @@ priv fn ctrl_ask_mail(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
         let .Some(accs) = mcpc_strs(args, "accounts", 64) else { return .Invalid { sentence: "accounts must be an array of strings." } }
         let kept: Vec<str> = []
         for i in 0..accs.len() {
-            if agent_scope_allows(policy, accs[i]) { kept.push(accs[i].clone()) }
+            if agent_scope_allows_account(policy, accs[i]) { kept.push(accs[i].clone()) }
         }
         accounts_json = std.json.encode(kept)
     } else if policy.scope is .Only { ids } {
@@ -749,7 +761,7 @@ priv fn ctrl_sync_account(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEven
     if !mcpc_only(args, ["account"]) { return .Invalid { sentence: "Unknown argument for sync_account." } }
     let .Some(account) = mcpc_str(args, "account", 256) else { return .Invalid { sentence: "account must be a string." } }
     if account.len() == 0 { return .Invalid { sentence: "account is required." } }
-    if !agent_scope_allows(policy, account) { return .Refused { sentence: "Account is outside client scope." } }
+    if !agent_scope_allows_account(policy, account) { return .Refused { sentence: "Account is outside client scope." } }
     let ok = match mcpc_ask(tx, rx, "{\"Sync\":${std.json.encode(account)}}") { .Ok(v) => v, .Err(e) => return e }
     .Done { json: "{\"result\":${mcpc_scrub_json(ok)}}" }
 }
@@ -760,7 +772,7 @@ priv fn ctrl_rename_account(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEv
     let .Some(account) = mcpc_str(args, "account", 256) else { return .Invalid { sentence: "account must be a string." } }
     let .Some(new_name) = mcpc_str(args, "name", 256) else { return .Invalid { sentence: "name must be a string." } }
     if account.len() == 0 || new_name.trim().len() == 0 { return .Invalid { sentence: "account and name are required." } }
-    if !agent_scope_allows(policy, account) { return .Refused { sentence: "Account is outside client scope." } }
+    if !agent_scope_allows_account(policy, account) { return .Refused { sentence: "Account is outside client scope." } }
     let cmd = "{\"RenameAccount\":{\"account\":${std.json.encode(account)},\"name\":${std.json.encode(new_name.trim().clone())}}}"
     let _ = match mcpc_ask(tx, rx, cmd) { .Ok(v) => v, .Err(e) => return e }
     .Done { json: "{\"ok\":true,\"account\":${std.json.encode(account)},\"name\":${std.json.encode(new_name.trim().clone())}}" }
@@ -775,7 +787,7 @@ priv fn ctrl_set_account_role(tx: std.sync.Sink<Work>, rx: std.sync.Channel<Mail
     if role != "sent" && role != "drafts" && role != "archive" && role != "junk" && role != "trash" {
         return .Invalid { sentence: "role must be sent, drafts, archive, junk, or trash." }
     }
-    if !agent_scope_allows(policy, account) { return .Refused { sentence: "Account is outside client scope." } }
+    if !agent_scope_allows_account(policy, account) { return .Refused { sentence: "Account is outside client scope." } }
     let .Some(mb) = mcpc_opt_str(args, "mailbox", 1024) else { return .Invalid { sentence: "mailbox must be a string or null." } }
     let mb_json = if mb is .Some(m) { std.json.encode(m) } else { "null" }
     let cmd = "{\"SetMailboxRole\":{\"account\":${std.json.encode(account)},\"role\":${std.json.encode(role)},\"mailbox\":${mb_json}}}"
@@ -788,7 +800,7 @@ priv fn ctrl_allow_account_writes(tx: std.sync.Sink<Work>, rx: std.sync.Channel<
     if !mcpc_only(args, ["account", "archive", "trash"]) { return .Invalid { sentence: "Unknown argument for allow_account_writes." } }
     let .Some(account) = mcpc_str(args, "account", 256) else { return .Invalid { sentence: "account must be a string." } }
     if account.len() == 0 { return .Invalid { sentence: "account is required." } }
-    if !agent_scope_allows(policy, account) { return .Refused { sentence: "Account is outside client scope." } }
+    if !agent_scope_allows_account(policy, account) { return .Refused { sentence: "Account is outside client scope." } }
     let .Some(arch) = mcpc_opt_str(args, "archive", 1024) else { return .Invalid { sentence: "archive must be a string or null." } }
     let .Some(tr) = mcpc_opt_str(args, "trash", 1024) else { return .Invalid { sentence: "trash must be a string or null." } }
     let a_json = if arch is .Some(s) { std.json.encode(s) } else { "null" }

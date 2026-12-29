@@ -157,7 +157,7 @@ fn local_changes(mut db: sqlite.Db, mut logins: Vec<SignIn>, ask: ChangeRequest)
                 if !who.address.eq_ignore_ascii_case(login.address) { fail provider.ProviderError.Authorization }
                 apply_google(mut db, mut link, login, mut result)?
             } else {
-                let server = provider.MailServer { host: login.host.clone(), port: login.port }
+                let server = login_server(login)
                 let auth = login_auth(login.username, login.secret, login.oauth)
                 let link = provider.imap_open(server, auth, provider.WireLimits {}, provider.ImapLimits {})?
                 defer provider.ImapLink.close(move link)

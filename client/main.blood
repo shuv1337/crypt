@@ -2,6 +2,10 @@ namespace crypt
 
 priv fn run_client(l: Launch, b: Backend, logins: Vec<SignIn>, mut sh: ui.Window) -> u8
     needs { provider.NativeMail, ui.WindowHost, NativeDesktop, NativeKeychain, NativeBg, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    if !pool_has_worker_headroom() {
+        std.sys.Stdio.eprintln("Not enough OS threads available to start the mailbox worker (Linux cgroup pids.max must be at least 8).")
+        return 1u8
+    }
     let authorized: Vec<str> = []
     let incoming: Vec<str> = []
     let writable: Vec<str> = []
@@ -54,32 +58,37 @@ priv fn run_client(l: Launch, b: Backend, logins: Vec<SignIn>, mut sh: ui.Window
         .Local { path, demo } => if !demo && path != ":memory:" { std.path.parent_in(std.path.host_flavor(), path) ?? "" } else { "" }
         _ => ""
     }
-    let embed_svc = (l.mode is .Window) && !l.demo && !l.service && !l.read_only && svc_dir.len() > 0
+    let budget = pool_carrier_budget()
+    let tight_ro = budget is .Some(n) && n < 3
+    let tight_svc = budget is .Some(n) && n < 6
+    let embed_svc = (l.mode is .Window) && !l.demo && !l.service && !l.read_only && svc_dir.len() > 0 && !tight_svc
     let svc_port = l.port
     let svc_web_dir = l.web_dir.clone()
     let svc_no_web = l.no_web
     let svc_allow = l.allow_hosts.clone()
     let ro_path = match b {
-        .Local { path, demo } => if (l.mode is .Window) && !demo && !l.read_only && path != ":memory:" { path.clone() } else { "" }
+        .Local { path, demo } => if (l.mode is .Window) && !demo && !l.read_only && path != ":memory:" && !tight_ro { path.clone() } else { "" }
         _ => ""
     }
     if ro_path.len() == 0 { ro_tx.close() }
-    let cache = if l.mode is .Window | .Capture { photo_file(b) } else { "" }
+    let ui_mode = l.mode is .Window | .Capture
+    let cache = if ui_mode { photo_file(b) } else { "" }
     let mail_path = if b is .Local { path, .. } && cache != "" { path.clone() } else { "" }
+    // Fork the mailbox owner first so constrained carrier pools cannot starve it behind
+    // idle snapshot or photo consumers.
     let code: u8 = scope(max_concurrency = 8) {
+        let worker = fork {
+            provide { provider.NativeMailWire } {
+                serve_mail_with_idle(b, logins, auto_online, commands, replies, host, mode, ro, idle_ctl_tx, idle_ev_ch, embed_svc, svc_ans_tx)
+            }
+        }
         let reader_worker = fork {
             if ro_path.len() > 0 {
                 serve_read_snapshot(ro_path, ro_commands, ro_mail_tx, ro_fb_tx, host)
             }
         }
-        let pictures = fork {
-            provide { provider.NativeMailWire } { photo_worker(photos, delivered, host, cache) }
-        }
-        let looker = fork { photo_looker(looks, told, host, cache, mail_path) }
-        let worker = fork {
-            provide { provider.NativeMailWire } {
-                serve_mail_with_idle(b, logins, auto_online, commands, replies, host, mode, ro, idle_ctl_tx, idle_ev_ch, embed_svc, svc_ans_tx)
-            }
+        let bg = fork {
+            if mode is .Window { native_worker(njobs, ntx_reply, host) }
         }
         let svc_fwd = fork {
             if embed_svc {
@@ -97,8 +106,13 @@ priv fn run_client(l: Launch, b: Backend, logins: Vec<SignIn>, mut sh: ui.Window
                 bind_embedded_service(svc_dir, svc_port, svc_web_dir, svc_no_web, svc_allow, svc_req_tx, svc_ans_ch)
             }
         }
-        let bg = fork {
-            if mode is .Window { native_worker(njobs, ntx_reply, host) }
+        let pictures = fork {
+            if ui_mode {
+                provide { provider.NativeMailWire } { photo_worker(photos, delivered, host, cache) }
+            }
+        }
+        let looker = fork {
+            if ui_mode { photo_looker(looks, told, host, cache, mail_path) }
         }
         let idler = fork {
             if run_idle {
@@ -251,6 +265,100 @@ priv fn helper_dismiss(lock_path: str) needs { std.sys.Process } {
     }
 }
 
+/// Parses a cgroup v2 `pids.max` value: `"max"` is unlimited (`.None`); a decimal number returns its cap.
+pub fn parse_cgroup_pids_max(raw: str) -> Option<u64> {
+    let s = raw.trim()
+    if s.len() == 0 || s == "max" { return .None }
+    try { .Some(std.num.parse_u64(s)?) } catch { _ => .None }
+}
+
+/// Parses the soft `Max processes` limit from Linux `/proc/self/limits` (`.None` when `unlimited` or absent).
+pub fn parse_proc_max_processes(raw: str) -> Option<u64> {
+    for line in raw.split("\n") {
+        if !line.starts_with("Max processes") { continue }
+        let rest = line[13..line.len()].trim()
+        if rest.starts_with("unlimited") { return .None }
+        let end: u64 = 0
+        while end < rest.len() && rest.byte(end) >= '0' && rest.byte(end) <= '9' { end += 1 }
+        if end == 0 { return .None }
+        return try { .Some(std.num.parse_u64(rest[0..end])?) } catch { _ => .None }
+    }
+    .None
+}
+
+priv fn min_opt_u64(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => .Some(std.num.min<u64>(x, y))
+        (.Some(x), .None) => .Some(x)
+        (.None, .Some(y)) => .Some(y)
+        (.None, .None) => .None
+    }
+}
+
+priv fn walk_cgroup_pids(root: str, rel: str, mut tight: Option<u64>) needs { std.sys.Fs } {
+    let top = try { std.sys.Fs.read_text("${root}/pids.max")? } catch { _ => "" }
+    tight = min_opt_u64(tight, parse_cgroup_pids_max(top))
+    if rel.len() <= 1 || !rel.starts_with("/") { return }
+    let tail = rel[1..rel.len()].clone()
+    let cur = root.clone()
+    for seg in tail.split("/") {
+        if seg.len() == 0 { continue }
+        if seg == ".." { return }
+        cur = "${cur}/${seg}"
+        let sub = try { std.sys.Fs.read_text("${cur}/pids.max")? } catch { _ => "" }
+        tight = min_opt_u64(tight, parse_cgroup_pids_max(sub))
+    }
+}
+
+/// Estimates Blood `PoolTasks`'s OS-thread carrier cap (`max(1, min(rlimit_nproc, pids.max) / 4)`)
+/// from Linux `/proc/self/limits` and cgroup v2/v1 `pids.max`. Returns `.None` when unlimited.
+pub fn pool_carrier_budget() -> Option<u64> needs { std.sys.Fs } {
+    if !std.os.linux() { return .None }
+    let tight: Option<u64> = .None
+    let lims = try { std.sys.Fs.read_text("/proc/self/limits")? } catch { _ => "" }
+    if parse_proc_max_processes(lims) is .Some(np) && np > 0 {
+        tight = min_opt_u64(tight, .Some(np))
+    }
+    let cg = try { std.sys.Fs.read_text("/proc/self/cgroup")? } catch { _ => "" }
+    let has_v2 = false
+    let v2_rel = ""
+    let has_v1_pids = false
+    let v1_rel = ""
+    for line in cg.split("\n") {
+        let trimmed = line.trim()
+        if trimmed.starts_with("0::") {
+            has_v2 = true
+            v2_rel = trimmed[3..trimmed.len()].clone()
+        } else {
+            let parts = trimmed.split(":")
+            if parts.len() >= 3 {
+                let ctrls = parts[1].clone()
+                for c in ctrls.split(",") {
+                    if c == "pids" { has_v1_pids = true; v1_rel = parts[2].clone(); break }
+                }
+            }
+        }
+    }
+    if has_v2 {
+        walk_cgroup_pids("/sys/fs/cgroup", v2_rel, mut tight)
+        walk_cgroup_pids("/sys/fs/cgroup/unified", v2_rel, mut tight)
+    }
+    if has_v1_pids {
+        walk_cgroup_pids("/sys/fs/cgroup/pids", v1_rel, mut tight)
+    }
+    match tight {
+        .Some(lim) => .Some(std.num.max<u64>(1, lim / 4))
+        .None => .None
+    }
+}
+
+pub fn pool_has_worker_headroom() -> bool needs { std.sys.Fs } {
+    match pool_carrier_budget() {
+        .Some(b) => b >= 2
+        .None => true
+    }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, ui.WindowHost, NativeDesktop, NativeKeychain, NativeBg, MailWake, sqlite.SqliteSys,
               provider.NativeMail, provider.NativeMailWire } {
@@ -267,6 +375,10 @@ pub fn main() -> u8 {
             let line = "Crypt ${show_ver} (${bld})\n"
             let _ = try std.sys.Stdio.write_out(line)
             return 0
+        }
+        if !(l.mode is .Migrate) && !pool_has_worker_headroom() {
+            std.sys.Stdio.eprintln("Not enough OS threads available to start the mailbox worker (Linux cgroup pids.max / RLIMIT_NPROC must be at least 8).")
+            return 1u8
         }
         if l.mode is .Mcp && !l.service && !l.demo && l.profile.len() > 0 {
             return ctl_mcp(l.profile, McpConfig {
@@ -316,14 +428,17 @@ pub fn main() -> u8 {
                     let src_dir: Option<str> = if dir.len() > 0 && migrate_needed(dir) { .Some(dir.clone()) } else { .None }
                     let empty_bak = "${path}.empty.bak"
                     let swapped: Option<Vec<str>> = .None
-                    if src_dir is .None && l.profile.len() == 0 {
-                        if legacy_windows_home() is .Some(leg) && leg != dir && (std.sys.Fs.exists("${leg}/inbox.sqlite") ?? false) {
+                    let legacy_fallback = false
+                    if src_dir is .None && l.profile.len() == 0 && dir.len() > 0 {
+                        if legacy_windows_home() is .Some(leg) && leg != dir && migrate_needed(leg) && !migrate_legacy_failed(dir, leg) {
                             if !(std.sys.Fs.exists(path) ?? true) {
                                 src_dir = .Some(leg)
+                                legacy_fallback = true
                             } else if migrate_store_empty(path) && migrate_prefs_untouched("${path}.json") {
                                 if migrate_swap_empty(path, empty_bak) is .Some(moved) {
                                     swapped = .Some(move moved)
                                     src_dir = .Some(leg)
+                                    legacy_fallback = true
                                 }
                             }
                         }
@@ -331,12 +446,29 @@ pub fn main() -> u8 {
                     if src_dir is .Some(from_dir) {
                         let rep = migrate_rust_profile(from_dir, path)
                         if !rep.ok {
-                            if swapped is .Some(moved) { migrate_restore_empty(path, empty_bak, moved) }
-                            std.sys.Stdio.eprintln("Migration failed: ${rep.error}")
-                            return 1
+                            let restored = match move swapped {
+                                .Some(moved) => migrate_restore_empty(path, empty_bak, moved)
+                                .None => true
+                            }
+                            if legacy_fallback && restored {
+                                if !migrate_legacy_error_transient(rep.error) { migrate_mark_legacy_failed(dir, from_dir) }
+                                std.sys.Stdio.eprintln("Skipped legacy migration (${rep.error}); continuing with current store.")
+                            } else {
+                                std.sys.Stdio.eprintln("Migration failed: ${rep.error}")
+                                return 1
+                            }
+                        } else {
+                            if rep.prefs_failed {
+                                if swapped is .Some(_) {
+                                    std.sys.Stdio.eprintln("Warning: migrated preferences could not be saved; legacy files in ${from_dir} and the previous empty store backup were retained.")
+                                } else {
+                                    std.sys.Stdio.eprintln("Warning: migrated preferences could not be saved; legacy files in ${from_dir} were left untouched.")
+                                }
+                            } else if swapped is .Some(moved) {
+                                migrate_drop_empty(empty_bak, moved)
+                            }
+                            std.sys.Stdio.eprintln(migrate_summary_line(rep))
                         }
-                        if swapped is .Some(moved) { migrate_drop_empty(empty_bak, moved) }
-                        std.sys.Stdio.eprintln(migrate_summary_line(rep))
                     }
                 }
                 // A read/write SQLite open selects WAL. Check existing stores read-only first.
@@ -349,19 +481,31 @@ pub fn main() -> u8 {
                     } catch { sqlite.SqliteError { .. } => false }
                     if !valid { std.sys.Stdio.eprintln("Cannot open this mailbox with this version of Crypt."); return 1 }
                 }
-                return start_client(l, b)
+                let launched = l.clone()
+                if launched.profile.len() == 0 && launched.mode is .Mcp {
+                    launched.profile = std.path.parent_in(std.path.host_flavor(), path) ?? ""
+                }
+                return start_client(launched, b)
             }
         }
         if attach is .Some((ep, grant, mail_path)) {
             let attached = move l
+            if attached.profile.len() == 0 && attached.mode is .Mcp {
+                if b is .Local { path, .. } && path != ":memory:" { attached.profile = std.path.parent_in(std.path.host_flavor(), path) ?? "" }
+            }
             let store = ""
             if attached.mode is .Window {
                 attached.service = true
                 attached.attached = true
                 store = mail_path.clone()
             }
-            return start_client(attached, .Service { endpoint: ep, grant, store })
+            let ap = attached.profile.clone()
+            return start_client(attached, .Service { endpoint: ep, grant, store, profile_dir: ap })
         }
-        start_client(l, b)
+        let launched = l.clone()
+        if launched.profile.len() == 0 && launched.mode is .Mcp {
+            if b is .Service { profile_dir, .. } && profile_dir.len() > 0 { launched.profile = profile_dir.clone() }
+        }
+        start_client(launched, b)
     }
 }

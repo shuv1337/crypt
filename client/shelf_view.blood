@@ -51,6 +51,7 @@ fn sv_filter(mut v: ui.View<Act>, s: Shell, k: Look) {
     let well = v.open_stack("filter", ui.Box { w: .Fill, h: .Fixed(PANE_WELL) })
     paper.v_style(mut v, well_style(k, k.well_canvas, R_WELL))
     v.text_field("q", "Filter by name, sender or subject", s.shelf.query, ui.FieldSpec { w: .Fill, h: .Fill, font: .Some(font(PT_CONTROL, ui.FACE_REGULAR)) }, on_shelf_edit)
+    if !shelf_look_up(s) { v.on_key(.Down, bare(), Act.Shelf { act: ShelfAct.Rows }) }
     let fid = v.last_id()
     paper.v_style(mut v, ui.Style {
         bg: .Some(ui.Color.clear())
@@ -89,26 +90,33 @@ fn sv_band_end(mut v: ui.View<Act>, s: Shell, k: Look) {
 /// How a row's words share the tray's width. `name` is the room the file's name has; after
 /// it come who sent it and its conversation's subject (`wide` 2), who sent it alone (1), or
 /// nothing where the tray is narrow (0).
+const SV_NAME_MIN: f32 = 80.0
+
 @derive(Copy)
 struct SvCols {
     wide: u8 = 0
     name: f32 = 0.0
     who: f32 = 0.0
+    show_size: bool = true
 }
 
 /// A row's identity in the frame: its file's own, not its place in the listing. A press that
 /// began on one file can then never land on another when the listing changes under it.
 fn sv_ident(f: ShelfFile) -> u64 { std.hash.mix64(std.hash.mix64(f.message.hash()) ^ f.part.hash()) }
 
-fn sv_cols(m: Metrics) -> SvCols {
+fn sv_cols(m: Metrics, time_w: f32) -> SvCols {
     // What the name, the sender and the subject share: the row's text less the size, the
     // time and the gap before each.
-    let rest = ui.nonneg_f32(m.tray.w - TEXT_X - END_X - SV_SIZE_W - TIME_W - 2.0 * PANE_GAP)
+    let inner = ui.nonneg_f32(m.tray.w - TEXT_X - END_X)
+    let rest = inner - SV_SIZE_W - time_w - 2.0 * PANE_GAP
     if rest >= 560.0 {
         return SvCols { wide: 2, name: std.num.min<f32>(420.0, rest * 0.38), who: std.num.min<f32>(200.0, rest * 0.2) }
     }
     if rest >= 320.0 { return SvCols { wide: 1, name: rest * 0.58 } }
-    SvCols { name: rest }
+    if rest >= SV_NAME_MIN { return SvCols { name: rest } }
+    // Very narrow trays (e.g. 320 pt at 125%) drop the size column so the filename keeps room
+    // and the date column stays aligned within the row budget.
+    SvCols { name: ui.nonneg_f32(inner - time_w - PANE_GAP), show_size: false }
 }
 
 /// Files in the tray, filling its parent: the files from the first on screen, as many as the
@@ -129,7 +137,8 @@ pub fn draw_shelf(s: Shell, m: Metrics, mut v: ui.View<Act>) {
     } else {
         let view = shelf_view_h(s)
         let row = shelf_row_h(s)
-        let cols = sv_cols(m)
+        let time_w = time_col_w(mut v)
+        let cols = sv_cols(m, time_w)
         let port = v.open_col("port", ui.Box { w: .Fill, h: .Fill, gap: 0.0 })
         paper.v_pad(mut v, insets(0.0, ROW_INSET, 0.0, ROW_INSET))
         paper.v_clip(mut v)
@@ -147,7 +156,7 @@ pub fn draw_shelf(s: Shell, m: Metrics, mut v: ui.View<Act>) {
                 pane_day(mut v, k, shelf_month_words(s.shelf.files[i].month, s.clock))
                 v.end(move day)
             }
-            sv_row(mut v, s, k, cols, i, s.shelf.files[i], row)
+            sv_row(mut v, s, k, cols, i, s.shelf.files[i], row, time_w)
             v.end(move slot)
             used += h
             i += 1
@@ -163,7 +172,7 @@ pub fn draw_shelf(s: Shell, m: Metrics, mut v: ui.View<Act>) {
 /// in the time's column. The whole row is the press that asks where to save it, spoken once.
 /// Its fill is the cursor's; the pointer's row has a quieter one, and in the time's place the
 /// key that opens the conversation the file came with.
-fn sv_row(mut v: ui.View<Act>, s: Shell, k: Look, cols: SvCols, i: u64, f: ShelfFile, h: f32) {
+fn sv_row(mut v: ui.View<Act>, s: Shell, k: Look, cols: SvCols, i: u64, f: ShelfFile, h: f32, time_w: f32) {
     let on = i == s.shelf.at
     let kind = shelf_kind(f.mime, f.name)
     let full = if f.name.len() > 0 { f.name } else { "Attachment" }
@@ -193,11 +202,13 @@ fn sv_row(mut v: ui.View<Act>, s: Shell, k: Look, cols: SvCols, i: u64, f: Shelf
             line(mut v, "subject", subject, .Fill, PANE_ROW_LH, font(PT_ROW, ui.FACE_REGULAR), k.muted)
         }
     }
-    line(mut v, "size", fmt_size(f.size), .Fixed(SV_SIZE_W), PANE_META_LH, font_end(PT_META, ui.FACE_REGULAR), k.faint)
+    if cols.show_size {
+        line(mut v, "size", fmt_size(f.size), .Fixed(SV_SIZE_W), PANE_META_LH, font_end(PT_META, ui.FACE_REGULAR), k.faint)
+    }
     if hot {
-        v.spacer("when", .Fixed(TIME_W), .Fixed(1.0))
+        v.spacer("when", .Fixed(time_w), .Fixed(1.0))
     } else {
-        line(mut v, "when", fmt_list_date(f.date_ms, s.clock), .Fixed(TIME_W), PANE_META_LH, font_end(PT_META, ui.FACE_REGULAR),
+        line(mut v, "when", fmt_list_date(f.date_ms, s.clock), .Fixed(time_w), PANE_META_LH, font_end(PT_META, ui.FACE_REGULAR),
             k.muted)
     }
     v.end(move c)

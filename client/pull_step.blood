@@ -162,6 +162,36 @@ priv fn pull_command_name_conflicts(name: str) -> bool {
         || name == "RequestKeychainAccess" || name == "AdoptClientNow" || name == "RunSendCheck"
 }
 
+/// True when a conflicting command represents an explicit account removal, sign-out, or manual sync
+/// targeting `account` (or all accounts when no target account is specified).
+pub fn pull_work_cancels_initial(work: Work, account: str) -> bool {
+    let cmd = match work {
+        .CheckIncoming => return true
+        .SetAutoSync { on } => return on
+        .Command { json } => json.clone()
+        .ServiceAsk { ask } => ask.command.clone()
+        _ => return false
+    }
+    let (name, target) = match json_value(cmd) {
+        .Str { value } => (value, "")
+        .Object { keys, values } => if keys.len() > 0 && values.len() > 0 {
+            let arg = values.get(0)
+            let t = match arg {
+                .Str { value } => value.clone()
+                .Object { .. } => word(arg, "account").clone()
+                _ => ""
+            }
+            (keys.get(0).clone(), t)
+        } else { ("", "") }
+        _ => ("", "")
+    }
+    if !(name == "Remove" || name == "DisableGoogleWrites" || name == "SignOut"
+        || name == "CheckNow" || name == "CheckNew" || name == "Sync" || name == "SyncPages") {
+        return false
+    }
+    target == "" || target == account
+}
+
 priv fn pull_command_conflicts(command: str) -> bool {
     let parsed = json_value(command)
     match parsed {
@@ -205,6 +235,7 @@ priv fn pull_err_reason(e: provider.ProviderError) -> str {
 fn pull_record_ok(mut sched: AutoSync, account: str, kind: str, skip_meta: bool, has_more: bool, now_ms: u64) {
     let idx = pace_index(mut sched, account)
     sched.paces[idx].failures = 0
+    sched.paces[idx].allow_reset = false
     sched.paces[idx].last_sync_ms = now_ms
     if !skip_meta { sched.paces[idx].last_meta_ms = now_ms }
     if has_more {
@@ -240,7 +271,7 @@ priv fn pull_step_chunk(mut db: sqlite.Db, mut batch: post.SyncBatch, mut result
 priv fn active_open_imap(mut db: sqlite.Db, login: SignIn) -> (bool, ActivePull)
     needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
-    let server = provider.MailServer { host: login.host.clone(), port: login.port }
+    let server = login_server(login)
     let auth = login_auth(login.username, login.secret, login.oauth)
     let link = provider.imap_open(server, auth, autosync_wire_limits(), provider.ImapLimits {})?
     errdefer provider.ImapLink.close(move link)
@@ -348,22 +379,27 @@ priv fn active_open_gmail(mut db: sqlite.Db, login: SignIn) -> (bool, ActivePull
     })
 }
 
+pub struct PullBegin {
+    attempted: bool = false
+    changed: bool = false
+    failed: bool = false
+}
+
 /// Start one preemptible background pull for the next eligible account when `active` is `.None`.
-/// Returns `(attempted, changed)`.
 pub fn active_pull_begin(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoSync,
                          profile_dir: str, now_ms: u64, mut active: ActivePull, mut parked: ParkedPulls,
-                         rx: std.sync.Channel<Work>) -> (bool, bool)
+                         rx: std.sync.Channel<Work>) -> PullBegin
     needs { NativeKeychain, sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError } {
-    if !(active is .None) || rx.is_closed() { return (false, false) }
+    if !(active is .None) || rx.is_closed() { return PullBegin {} }
     let announced: Vec<str> = []
     if !parked.empty() { for p in sched.paces { if p.nudged { announced.push(p.account.clone()) } } }
     let revoked = false
     let .Some(login) = autosync_pick_pull(mut db, mut logins, mut sched, profile_dir, now_ms, mut revoked)? else {
-        return (revoked, revoked)
+        return PullBegin { attempted: revoked, changed: revoked, failed: revoked }
     }
     let account = login.account.clone()
-    if active_pull_resume(mut active, mut parked, account, announced.contains(account), now_ms) { return (true, false) }
+    if active_pull_resume(mut active, mut parked, account, announced.contains(account), now_ms) { return PullBegin { attempted: true } }
     let kind = login.kind.clone()
     let skip_meta = login.skip_meta
     let rev = post.revision(mut db)?
@@ -386,7 +422,7 @@ pub fn active_pull_begin(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: 
             if done_now {
                 pull_record_ok(mut sched, account, kind, skip_meta, has_more, wall_ms())
             }
-            (true, post.revision(mut db)? != rev)
+            PullBegin { attempted: true, changed: post.revision(mut db)? != rev }
         }
         .Err(reason) => {
             let gone = rx.is_closed()
@@ -394,7 +430,7 @@ pub fn active_pull_begin(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: 
                 let _ = try { pull_outcome(mut db, account.clone(), reason, wall_ms())?; () } catch { _ => () }
                 pull_record_err(mut sched, account, wall_ms())
             }
-            (true, !gone)
+            PullBegin { attempted: true, changed: !gone, failed: true }
         }
     }
 }
@@ -501,7 +537,7 @@ pub fn active_pull_step(mut db: sqlite.Db, mut active: ActivePull, mut sched: Au
             }
             let finished = !paused && idx >= changes.len() && ridx >= revisit.len()
             if pace_find(sched, account) is .Some(p) && p.nudged { relist = true }
-            if paused && !pull_listing_stale(listed_ms, relist, now_ms) {
+            if paused && sched.enabled && !pull_listing_stale(listed_ms, relist, now_ms) {
                 let flush_ok = try {
                     if batch.items.len() > 0 {
                         pull_items(mut db, batch, mut result)?

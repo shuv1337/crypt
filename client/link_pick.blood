@@ -190,7 +190,7 @@ priv fn link_pick_middle(text: str, room: f32) -> str {
     if room < LINK_PICK_LEAST { return "" }
     // `middle_fit` goes by the text's average width: what it leaves is measured again.
     let cut = middle_fit(text, wide, room * LNK_TRUST)
-    if cut.len() < text.len() && lnk_wide(cut, PT_CONTROL, false) <= room { return cut }
+    if cut != text && lnk_wide(cut, PT_CONTROL, false) <= room { return cut }
     lnk_fit(text, PT_CONTROL, room)
 }
 

@@ -95,12 +95,14 @@ pub fn draw_compose(s: Shell, m: Metrics, mut v: ui.View<Act>) {
     let to_row = v.open_row("to_row", ui.Box { w: .Fill, h: .Fixed(CMP_ADDRESS_H), gap: 0.0, align: .Center })
     cmp_name(k, "To", plan.names, mut v)
     v.text_field("to", "", s.draft.to, ui.FieldSpec { w: .Fill, h: .Fixed(CMP_ADDRESS_H), font: .Some(font(PT_CONTROL, ui.FACE_REGULAR)) }, on_draft_to)
+    if people_visible(s) { v.on_key(.Up, bare(), .PeoplePrev); v.on_key(.Down, bare(), .PeopleNext) }
     cmp_plain(k.text, mut v)
     v.end(move to_row)
 
     let cc_row = v.open_row("cc_row", ui.Box { w: .Fill, h: .Fixed(CMP_ADDRESS_H), gap: 0.0, align: .Center })
     cmp_name(k, "Cc", plan.names, mut v)
     v.text_field("cc", "", s.draft.cc, ui.FieldSpec { w: .Fill, h: .Fixed(CMP_ADDRESS_H), font: .Some(font(PT_CONTROL, ui.FACE_REGULAR)) }, on_draft_cc)
+    if people_visible(s) { v.on_key(.Up, bare(), .PeoplePrev); v.on_key(.Down, bare(), .PeopleNext) }
     cmp_plain(k.text, mut v)
     if !s.draft.bcc_open { cmp_bcc_key(s, k, mut v) }
     v.end(move cc_row)
@@ -109,6 +111,7 @@ pub fn draw_compose(s: Shell, m: Metrics, mut v: ui.View<Act>) {
         let bcc_row = v.open_row("bcc_row", ui.Box { w: .Fill, h: .Fixed(CMP_ADDRESS_H), gap: 0.0, align: .Center })
         cmp_name(k, "Bcc", plan.names, mut v)
         v.text_field("bcc", "", s.draft.bcc, ui.FieldSpec { w: .Fill, h: .Fixed(CMP_ADDRESS_H), font: .Some(font(PT_CONTROL, ui.FACE_REGULAR)) }, on_draft_bcc)
+        if people_visible(s) { v.on_key(.Up, bare(), .PeoplePrev); v.on_key(.Down, bare(), .PeopleNext) }
         cmp_plain(k.text, mut v)
         v.end(move bcc_row)
     }

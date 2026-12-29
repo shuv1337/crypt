@@ -295,6 +295,7 @@ pub fn draw_contact_card(s: Shell, mut v: ui.View<Act>) {
     paper.v_style(mut v, sheet_style(k))
     v.describe_dialog()
     v.describe(0, "Save contact")
+    draw_modal_keys(s, .Contact, mut v)
     let all = v.open_col("all", ui.Box { w: .Fill, h: .Hug, gap: 0.0 })
     paper.v_pad(mut v, ui.Insets.all(SETUP_PAD))
 

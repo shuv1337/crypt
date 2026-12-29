@@ -34,7 +34,7 @@ fn ua_has_files(d: Draft) -> bool {
 /// The person's own words in the open draft: never its signature or quoted mail
 /// (unattached_words.blood). The quoted message under the page is not in the body at all.
 fn ua_own(s: Shell) -> str {
-    unattached_authored(s.draft.body.doc.text, s.draft.signature)
+    unattached_authored(s.draft.body.doc.text(), s.draft.signature)
 }
 
 /// A stamp of the person's own words: the same words give the same stamp, and it is never 0.

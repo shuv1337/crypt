@@ -27,6 +27,8 @@ pub struct StoredSecret {
     smtp_tls: str = ""
     smtp_user: str = ""
     smtp_secret: str = ""
+    /// The certificate of a server on this computer (`provider.MailServer.pin`).
+    pin: str = ""
     client_id: str = ""
     client_secret: str = ""
     send: bool = false
@@ -85,6 +87,13 @@ priv fn kc_load_impl(profile_dir: str, account: str, interactive: bool) -> Secre
     let (lst, lraw) = kc_raw_get(profile_dir, KC_SERVICE_LEGACY_IMAP, account, interactive)
     if lst == KC_OK { return .Ok { value: kc_decode_legacy(lraw, account, "") } }
     kc_status_state(lst)
+}
+
+/// True when the primary `KC_SERVICE_CRYPT` slot itself is missing (not merely locked/denied).
+pub fn kc_crypt_is_missing(profile_dir: str, account: str) -> bool needs { NativeKeychain } {
+    if kc_policy() is .None { return false }
+    let (st, _) = kc_raw_get(profile_dir, KC_SERVICE_CRYPT, account, false)
+    st == KC_MISSING
 }
 
 /// Reads an account's secret without ever prompting an OS dialog.
@@ -296,6 +305,8 @@ priv fn kc_build_signin(meta: EndpointMeta, sec: StoredSecret, ticket: u64, from
         else if meta.port != 0 { meta.port }
         else { 993 }
     if address == "" || username == "" || host == "" || port == 0 { return .None }
+    // A server on this computer is signed in to by hand once, which pins its certificate.
+    if provider.wire_loopback(host) is .Some(_) && !provider.wire_pin_valid(sec.pin) { return .None }
     if sec.secret == "" && !(oauth && sec.refresh != "") { return .None }
     let smtp_host = if sec.smtp_host != "" { sec.smtp_host.clone() }
         else if meta.smtp_host != "" { meta.smtp_host.clone() }
@@ -315,7 +326,8 @@ priv fn kc_build_signin(meta: EndpointMeta, sec: StoredSecret, ticket: u64, from
         else if sec.smtp_secret != "" { sec.smtp_secret.clone() }
         else { "" }
     let send_flag = if from_saved { meta.send } else { sec.send || meta.send }
-    let send = send_flag && (is_gmail || (smtp_host != "" && (smtp_secret != "" || (smtp_oauth && sec.refresh != ""))))
+    let smtp_pinned = provider.wire_loopback(smtp_host) is .None || provider.wire_pin_valid(sec.pin)
+    let send = send_flag && (is_gmail || (smtp_host != "" && smtp_pinned && (smtp_secret != "" || (smtp_oauth && sec.refresh != ""))))
     let write = if from_saved { meta.write } else { sec.write || meta.write }
     // Legacy OAuth items carry only a refresh token: mark expires_ms=1 so the first online turn
     // refreshes an access token via `kc_ensure_fresh_*` without performing network I/O here.
@@ -337,6 +349,7 @@ priv fn kc_build_signin(meta: EndpointMeta, sec: StoredSecret, ticket: u64, from
         port,
         smtp_host,
         smtp_port,
+        pin: sec.pin.clone(),
         send,
         write,
         folder: "INBOX",

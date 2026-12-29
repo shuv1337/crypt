@@ -176,7 +176,7 @@ pub fn b64url_decode(text: str) -> Vec<u8> fails { ProviderError } {
 }
 
 /// The first value of header `name` (ASCII case-insensitive) in a block of "Name: value" lines
-/// such as `http.FetchReply.headers`, trimmed.
+/// such as `http.Reply.headers`, trimmed.
 pub fn header_value(headers: str, name: str) -> Option<str> {
     let n: u64 = headers.len()
     loop (at: u64 = 0) {

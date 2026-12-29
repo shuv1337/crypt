@@ -53,16 +53,17 @@ fn load_settings(mut s: Shell, path: str) -> SettingsStore needs { std.sys.Fs } 
     if path == "" { return .Off }
     let text = try {
         let st = std.sys.Fs.stat(path)?
-        if !(st.kind is .File) || st.len > 8_388_608 { return .Locked }
+        if !(st.kind is .File) || st.len > 8_388_608 { s.prefs.auto_sync = false; return .Locked }
         std.sys.Fs.read_text(path)?
     } catch {
         std.sys.IoError { kind, .. } => {
             if kind is .NotFound { return .Writable { path: path.clone(), last: prefs_json(s) } }
+            s.prefs.auto_sync = false
             return .Locked
         }
-        std.Malformed { .. } => return .Locked
+        std.Malformed { .. } => { s.prefs.auto_sync = false; return .Locked }
     }
-    if !apply_prefs(mut s, text) { return .Locked }
+    if !apply_prefs(mut s, text) { s.prefs.auto_sync = false; return .Locked }
     .Writable { path: path.clone(), last: prefs_json(s) }
 }
 

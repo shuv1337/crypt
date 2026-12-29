@@ -542,8 +542,12 @@ pub fn migrate_prefs_apply_db(mut db: sqlite.Db, prefs: MigratedPrefs, now_ms: u
 /// Merges `prefs` into `<dst_db_path>.json` without clobbering any existing top-level key, and
 /// writes the result atomically. Never touches `src_dir` or `servers.json`.
 pub fn migrate_prefs_write(dst_db_path: str, prefs: MigratedPrefs) -> Vec<str> needs { std.sys.Fs } {
+    migrate_prefs_write_status(dst_db_path, prefs).1
+}
+
+pub fn migrate_prefs_write_status(dst_db_path: str, prefs: MigratedPrefs) -> (bool, Vec<str>) needs { std.sys.Fs } {
     let warnings: Vec<str> = prefs.warnings.clone()
-    if !prefs.found || prefs.entries.len() == 0 { return warnings }
+    if !prefs.found || prefs.entries.len() == 0 { return (true, warnings) }
     let dst_json: str = "${dst_db_path}.json"
     let o: Out = Out.new()
     o.obj()
@@ -552,7 +556,7 @@ pub fn migrate_prefs_write(dst_db_path: str, prefs: MigratedPrefs) -> Vec<str> n
         let existing_opt: Option<std.json.Value> = mp_read_json(dst_json, mut warnings)
         if existing_opt is .None {
             warnings.push("Left existing ${dst_json} untouched because it could not be parsed.")
-            return warnings
+            return (false, warnings)
         }
         if existing_opt is .Some(ev) { if ev is .Object { keys, values } {
             for i in 0..keys.len() {
@@ -569,19 +573,27 @@ pub fn migrate_prefs_write(dst_db_path: str, prefs: MigratedPrefs) -> Vec<str> n
         added += 1
     }
     o.end_obj()
-    if added == 0 && (std.sys.Fs.exists(dst_json) ?? false) { return warnings }
+    if added == 0 && (std.sys.Fs.exists(dst_json) ?? false) { return (true, warnings) }
     let text: str = o.finish()
-    try {
+    let wrote: bool = try {
         std.sys.Fs.write_atomic(dst_json, text)?
+        true
     } catch {
-        std.sys.IoError { .. } => warnings.push("Could not write migrated preferences to ${dst_json}.")
+        std.sys.IoError { .. } => {
+            warnings.push("Could not write migrated preferences to ${dst_json}.")
+            false
+        }
     }
-    warnings
+    (wrote, warnings)
 }
 
 /// Loads `migrated_mailbox_map` read-only from `dst_db_path` (if present) and migrates Rust prefs
 /// from `src_dir` into `<dst_db_path>.json`.
 pub fn migrate_prefs(src_dir: str, dst_db_path: str) -> Vec<str> needs { sqlite.SqliteSys, std.sys.Fs } {
+    migrate_prefs_status(src_dir, dst_db_path).1
+}
+
+pub fn migrate_prefs_status(src_dir: str, dst_db_path: str) -> (bool, Vec<str>) needs { sqlite.SqliteSys, std.sys.Fs } {
     let flat_map: Map<str, str> = Map.new()
     let map_warn: Option<str> = .None
     if (std.sys.Fs.exists(dst_db_path) ?? false) {
@@ -601,8 +613,9 @@ pub fn migrate_prefs(src_dir: str, dst_db_path: str) -> Vec<str> needs { sqlite.
             }
         }
     }
+    if map_warn is .Some(w) {
+        return (false, [w.clone()])
+    }
     let prefs: MigratedPrefs = migrate_prefs_read(src_dir, flat_map)
-    let warnings = migrate_prefs_write(dst_db_path, prefs)
-    if map_warn is .Some(w) { warnings.push(w) }
-    warnings
+    migrate_prefs_write_status(dst_db_path, prefs)
 }

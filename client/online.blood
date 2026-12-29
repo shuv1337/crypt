@@ -82,7 +82,7 @@ priv fn network_read(mut db: sqlite.Db, sign: SignIn, name: str, args: std.json.
     }
     if name == "ProviderFacts" {
         if login.kind != "imap" { fail post.invalid() }
-        let server = provider.MailServer { host: login.host.clone(), port: login.port }
+        let server = login_server(login)
         let auth = login_auth(login.username, login.secret, login.oauth)
         let link = provider.imap_open(server, auth, provider.WireLimits {}, provider.ImapLimits {})?
         defer provider.ImapLink.close(move link)
@@ -298,7 +298,7 @@ fn read_folder(mut db: sqlite.Db, sessions: Vec<SignIn>, account: str, name: str
             register_login(mut db, sign, false)?
             let login = sign.clone()
             login.folder = name.clone()
-            let server = provider.MailServer { host: login.host.clone(), port: login.port }
+            let server = login_server(login)
             let auth = login_auth(login.username, login.secret, login.oauth)
             let link = provider.imap_open(server, auth, provider.WireLimits {}, provider.ImapLimits {})?
             defer provider.ImapLink.close(move link)

@@ -1,10 +1,16 @@
 /// Every key, in one place, so a letter is a command only while the mailbox has the keys.
-/// `draw_root` (pane.blood) calls `draw_keys` first, inside the root stack. A bound key is
-/// matched before a focused field sees it, so nothing here binds a letter while a field, the
-/// composer, settings, the folders, a link's card or the command menu has the keys ("Keys not
-/// acted on", docs/style.md). Space is the host's (shell.blood `host_input`): it pages what is
-/// read. While the message's editor has the keys it is given every key first (shell.blood
-/// `host_input`) and only what it leaves reaches these: Escape, Tab and the Command chords.
+/// In Blood 0.0.26, `View.key` is scoped to the currently open container and rejected behind a
+/// full-viewport blocking overlay (`top_modal`), and a focused single-line `text_field` claims its
+/// typing and editing keys (plus macOS Up/Down) ahead of `View.key` unless overridden via
+/// `View.on_key`. Each layout calls `draw_keys` inside `root` (active only when no `sheet_layer`
+/// is drawn), and every `sheet_layer`'s inner `sheet` calls `draw_modal_keys` with its `KeyOwner`,
+/// so `emit_keys` runs once per frame inside the topmost drawn modal scope and dispatches strictly
+/// by that `KeyOwner` (matching `pane_overlays` in pane.blood), with no duplicate bindings. Nothing
+/// here binds a letter while a field, the composer, settings, the folders, a link's card or the
+/// command menu has the keys ("Keys not acted on", docs/style.md). Space is the host's (shell.blood
+/// `host_input`): it pages what is read. While the message's editor has the keys it is given every
+/// key first (shell.blood `host_input`) and only what it leaves reaches these: Escape, Tab and the
+/// Command chords.
 ///
 /// The mailbox's letter commands and their chords are the person's keymap's (keymap.blood): a
 /// preset's keys, or the ones they chose. They are declared only where the mailbox has the
@@ -35,90 +41,160 @@ fn fixed_letter(mut b: KeyBinder, mut v: ui.View<Act>, ch: u32, move msg: Act) {
     let _ = keymap_put(mut b, mut v, .Char { ch }, bare(), move msg)
 }
 
+/// The container scope that owns this frame's `View.key` declarations: the topmost full-viewport
+/// `sheet_layer` actually emitted by `pane_overlays` (pane.blood), or `Root` when none is drawn.
+@derive(Copy, Eq)
+pub enum KeyOwner {
+    Root
+    Folders
+    Headers
+    Prefs
+    Setup
+    Link
+    Contact
+    Palette
+    Signature
+    Shortcuts
+}
+
+/// Returns the topmost drawn `sheet_layer` in `pane_overlays`'s draw order, or `Root` when none is
+/// mounted (including `headers_open` with zero messages, where `draw_reader_headers` skips its
+/// sheet).
+pub fn active_key_owner(s: Shell) -> KeyOwner {
+    if s.keys_open { return .Shortcuts }
+    if s.palette.open { return .Palette }
+    if s.signature.address != "" { return .Signature }
+    if s.setup.open { return .Setup }
+    if s.prefs_open { return .Prefs }
+    if s.contact_card.open { return .Contact }
+    if s.link.open { return .Link }
+    if s.reader.open && s.reader.headers_open && !s.draft.open && s.reader.messages.len() > 0 { return .Headers }
+    if s.folders_open { return .Folders }
+    .Root
+}
+
+/// Declares the frame's keys at the root stack when no blocking modal sheet is open.
 pub fn draw_keys(s: Shell, mut v: ui.View<Act>) {
-    if s.keys_open {
-        // The guide closes on Escape and on the keys that open it.
-        let guide = KeyBinder {}
-        fixed(mut guide, mut v, .Escape, bare(), .Shortcuts)
-        keymap_bind(s, mut guide, mut v, "shortcuts")
-        return
-    }
-    if s.signature.address != "" {
-        v.key(.Escape, bare(), .SignatureDone { keep: false })
-        v.key(.Char { ch: 's' }, chord(), .SignatureDone { keep: true })
-        return
-    }
-    // The command menu has the keys: its field types, its rows move.
-    if s.palette.open {
-        // A snippet's card stands in the menu's place with keys of its own (snippets.blood).
-        if snippets_card_keys(s, mut v) { return }
-        // The menu is recording a shortcut: every key a command could have is the recorder's,
-        // and its field has none, so nothing pressed is typed (keymap_acts.blood).
-        if keymap_recording(s) {
-            keymap_capture(s, mut v)
-            return
-        }
-        // The missing-file question keeps the message's own key for attaching (unattached_menu.blood).
-        unattached_keys(s, mut v)
-        // The text size's chords act under the menu too (text_size_view.blood).
-        text_size_keys(s, mut v)
-        v.key(.Escape, bare(), .PaletteClose)
-        v.key(.Char { ch: 'k' }, chord(), .PaletteClose)
-        // The key that lists search's tips puts them away too (search_tips.blood).
-        if s.palette.mode == PaletteMode.SearchTips {
-            v.key(.Char { ch: '/' }, chord(), .PaletteClose)
-            v.key(.Char { ch: '/' }, ui.Mods { cmd: true, shift: true }, .PaletteClose)
-            v.key(.Char { ch: '?' }, ui.Mods { cmd: true, shift: true }, .PaletteClose)
-        }
-        // In a space's editor Return runs the row under the cursor (it ticks an inbox) and
-        // Command-Return keeps the space from any row, as its row's keycaps say (spaces.blood).
-        if spaces_editing(s) && !spaces_asking(s) { v.key(.Enter, chord(), .Space { act: SpaceAct.Save }) }
-        if s.palette.mode == PaletteMode.Drafts {
-            if rk_draft_focused(s) is .Some(di) {
-                v.key(.Backspace, chord(), .ReaderKey { act: RkAct.DraftDelete { index: di } })
-                v.key(.Delete, chord(), .ReaderKey { act: RkAct.DraftDelete { index: di } })
-            }
-        }
-        v.key(.Enter, bare(), .PaletteRun)
-        v.key(.Down, bare(), .PaletteDown)
-        v.key(.Up, bare(), .PaletteUp)
-        v.key(.Tab, bare(), .PaletteDown)
-        v.key(.Tab, shifted(), .PaletteUp)
-        return
-    }
-    // A link's card has the keys: Return is the person's own press to open it. Where Tab has
-    // put the keys on one of the card's other keys, Return presses that one, as the toolkit has it.
-    if s.contact_card.open {
-        v.key(.Escape, bare(), .Contact { act: .Close })
-        if s.typing || s.focus.is_none() || s.focus == fid_contact_save() { v.key(.Enter, bare(), .Contact { act: .Submit }) }
-        return
-    }
-    if s.link.open {
-        v.key(.Escape, bare(), .LinkClose)
-        if !(s.focus == fid_link_cancel() || s.focus == fid_link_copy() || s.focus == fid_link_save()) { v.key(.Enter, bare(), .LinkOpen) }
-        v.key(.Char { ch: 'c' }, chord(), .LinkCopy)
-        return
-    }
-    // Add account's form has the keys: its fields type, Escape puts it away, and Return goes
-    // on unless one of its own keys has the keys (Return presses that one).
-    if s.setup.open {
-        v.key(.Escape, bare(), .SetupClose)
-        if s.typing || s.focus.is_none() { v.key(.Enter, bare(), .SetupNext) }
-        // The first account's form is over no mail: how the window looks is still the
-        // person's there, as in the Rust app (menu.rs `looks`; text_size_view.blood).
-        if s.dir.accounts.len() == 0 { text_size_keys(s, mut v) }
-        return
-    }
+    draw_modal_keys(s, .Root, mut v)
+}
+
+/// Declares `owner`'s keys inside `owner`'s scope iff `owner` is the topmost drawn modal layer.
+pub fn draw_modal_keys(s: Shell, owner: KeyOwner, mut v: ui.View<Act>) {
+    if owner != active_key_owner(s) { return }
+    emit_keys(s, owner, mut v)
+}
+
+/// Window-level chords shared by the root view, message details, and the folders drawer.
+fn emit_chrome_keys(s: Shell, mut v: ui.View<Act>) {
     v.key(.Char { ch: 'k' }, chord(), .PaletteOpen)
-    if s.prefs_open {
-        v.key(.Escape, bare(), .PrefsClose)
-        v.key(.Char { ch: ',' }, chord(), .PrefsClose)
-        return
-    }
     v.key(.Char { ch: ',' }, chord(), .PrefsOpen)
     // The text size's chords, over the mail and over a message being written: wherever no
     // sheet has the window (text_size_view.blood).
     text_size_keys(s, mut v)
+}
+
+/// Message details/headers sheet closes on Escape or its own key.
+fn emit_headers_keys(s: Shell, mut v: ui.View<Act>) {
+    let hdr = KeyBinder {}
+    fixed(mut hdr, mut v, .Escape, bare(), .ReaderKey { act: RkAct.CloseHeaders })
+    keymap_bind(s, mut hdr, mut v, "message_details")
+}
+
+/// The command menu has the keys: its field types, its rows move.
+fn emit_palette_keys(s: Shell, mut v: ui.View<Act>) {
+    // A snippet's card stands in the menu's place with keys of its own (snippets.blood).
+    if snippets_card_keys(s, mut v) { return }
+    // The menu is recording a shortcut: every key a command could have is the recorder's,
+    // and its field has none, so nothing pressed is typed (keymap_acts.blood).
+    if keymap_recording(s) {
+        keymap_capture(s, mut v)
+        return
+    }
+    // The missing-file question keeps the message's own key for attaching (unattached_menu.blood).
+    unattached_keys(s, mut v)
+    // The text size's chords act under the menu too (text_size_view.blood).
+    text_size_keys(s, mut v)
+    v.key(.Escape, bare(), .PaletteClose)
+    v.key(.Char { ch: 'k' }, chord(), .PaletteClose)
+    // The key that lists search's tips puts them away too (search_tips.blood).
+    if s.palette.mode == PaletteMode.SearchTips {
+        v.key(.Char { ch: '/' }, chord(), .PaletteClose)
+        v.key(.Char { ch: '/' }, ui.Mods { cmd: true, shift: true }, .PaletteClose)
+        v.key(.Char { ch: '?' }, ui.Mods { cmd: true, shift: true }, .PaletteClose)
+    }
+    // In a space's editor Return runs the row under the cursor (it ticks an inbox) and
+    // Command-Return keeps the space from any row, as its row's keycaps say (spaces.blood).
+    if spaces_editing(s) && !spaces_asking(s) { v.key(.Enter, chord(), .Space { act: SpaceAct.Save }) }
+    if s.palette.mode == PaletteMode.Drafts {
+        // Resolve the focused draft at reduce time so queued Down + ⌘⌫ in one poll never
+        // deletes the previously highlighted row (and moving onto a local draft still works).
+        v.key(.Backspace, chord(), .ReaderKey { act: RkAct.DraftDeleteFocused })
+        v.key(.Delete, chord(), .ReaderKey { act: RkAct.DraftDeleteFocused })
+    }
+    v.key(.Enter, bare(), .PaletteRun)
+    v.key(.Down, bare(), .PaletteDown)
+    v.key(.Up, bare(), .PaletteUp)
+    v.key(.Tab, bare(), .PaletteDown)
+    v.key(.Tab, shifted(), .PaletteUp)
+}
+
+fn emit_keys(s: Shell, owner: KeyOwner, mut v: ui.View<Act>) {
+    match owner {
+        .Shortcuts => {
+            // The guide closes on Escape and on the keys that open it.
+            let guide = KeyBinder {}
+            fixed(mut guide, mut v, .Escape, bare(), .Shortcuts)
+            keymap_bind(s, mut guide, mut v, "shortcuts")
+        }
+        .Palette => emit_palette_keys(s, mut v)
+        .Signature => {
+            v.key(.Escape, bare(), .SignatureDone { keep: false })
+            v.key(.Char { ch: 's' }, chord(), .SignatureDone { keep: true })
+        }
+        .Setup => {
+            // Add account's form has the keys: its fields type, Escape puts it away, and Return
+            // goes on unless one of its own keys has the keys (Return presses that one).
+            v.key(.Escape, bare(), .SetupClose)
+            if s.typing || s.focus.is_none() { v.key(.Enter, bare(), .SetupNext) }
+            // The first account's form is over no mail: how the window looks is still the
+            // person's there, as in the Rust app (menu.rs `looks`; text_size_view.blood).
+            if s.dir.accounts.len() == 0 { text_size_keys(s, mut v) }
+        }
+        .Prefs => {
+            v.key(.Char { ch: 'k' }, chord(), .PaletteOpen)
+            v.key(.Escape, bare(), .PrefsClose)
+            v.key(.Char { ch: ',' }, chord(), .PrefsClose)
+        }
+        .Contact => {
+            v.key(.Escape, bare(), .Contact { act: .Close })
+            if s.typing || s.focus.is_none() || s.focus == fid_contact_save() { v.key(.Enter, bare(), .Contact { act: .Submit }) }
+        }
+        .Link => {
+            // A link's card has the keys: Return is the person's own press to open it. Where Tab
+            // has put the keys on one of the card's other keys, Return presses that one.
+            v.key(.Escape, bare(), .LinkClose)
+            if !(s.focus == fid_link_cancel() || s.focus == fid_link_copy() || s.focus == fid_link_save()) { v.key(.Enter, bare(), .LinkOpen) }
+            v.key(.Char { ch: 'c' }, chord(), .LinkCopy)
+        }
+        .Headers => {
+            emit_chrome_keys(s, mut v)
+            emit_headers_keys(s, mut v)
+        }
+        .Folders => {
+            // The folders are over the list (or an open draft): Tab walks them and Return goes.
+            emit_chrome_keys(s, mut v)
+            folder_shortcuts(s, mut v, s.look(), false)
+            v.key(.Escape, bare(), .ToggleFolders)
+            v.key(.Left, bare(), .ToggleFolders)
+            v.key(.Right, bare(), .ToggleFolders)
+            v.key(.Char { ch: 'g' }, bare(), .ToggleFolders)
+        }
+        .Root => emit_root_keys(s, mut v)
+    }
+}
+
+fn emit_root_keys(s: Shell, mut v: ui.View<Act>) {
+    emit_chrome_keys(s, mut v)
     // The composer holds the keys: letters go into the message; only Escape and chords act.
     if s.draft.open {
         if !people_visible(s) { v.key(.Escape, bare(), .DraftClose) }
@@ -193,20 +269,9 @@ pub fn draw_keys(s: Shell, mut v: ui.View<Act>) {
         }
         return
     }
-    // Message details/headers sheet closes on Escape or its own key.
+    // Fallback when `headers_open` is set with zero messages (no `sheet_layer` is drawn).
     if s.reader.open && s.reader.headers_open {
-        let hdr = KeyBinder {}
-        fixed(mut hdr, mut v, .Escape, bare(), .ReaderKey { act: RkAct.CloseHeaders })
-        keymap_bind(s, mut hdr, mut v, "message_details")
-        return
-    }
-    // The folders are over the list: Tab walks them and Return goes, as the toolkit has it.
-    if s.folders_open {
-        folder_shortcuts(s, mut v, s.look(), false)
-        v.key(.Escape, bare(), .ToggleFolders)
-        v.key(.Left, bare(), .ToggleFolders)
-        v.key(.Right, bare(), .ToggleFolders)
-        v.key(.Char { ch: 'g' }, bare(), .ToggleFolders)
+        emit_headers_keys(s, mut v)
         return
     }
     // Files has the tray and the keys: its own, and none of the mailbox's (shelf_view.blood).

@@ -69,7 +69,7 @@ fn welcome_seen(text: str) -> str {
     if method is .Manual && guide.host == "" { return "" }
     let name = guide.name
     match method {
-        .Bridge => "${name} needs a local bridge, which Crypt can’t connect to."
+        .Bridge => "${name} works through its Bridge app. Open it, then continue."
         .Unavailable => "${name} doesn’t offer IMAP. Try another address."
         .PerAccount => "Find your own mail server in ${name}’s account settings."
         _ => "Continue shows how to sign in to ${name}."

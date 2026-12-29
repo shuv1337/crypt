@@ -60,11 +60,11 @@ pub fn setup_address_problem(text: str) -> str {
 }
 
 /// What is wrong with the server field's words, or `""` when they are a name the transport
-/// can dial and verify (`provider.wire_host`).
+/// can dial and verify (`provider.mail_host`).
 pub fn setup_host_problem(text: str) -> str {
     let h = std.text.trim(text)
     if h.len() == 0 { return "Fill in the server." }
-    if provider.wire_host(h) is .None {
+    if provider.mail_host(h) is .None {
         return "Enter the server's name, like imap.example.com."
     }
     ""

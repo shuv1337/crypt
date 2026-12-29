@@ -85,6 +85,8 @@ pub struct NativeState {
     agents_dirty: bool = false
     agents_reload_next: bool = false
     prefs_dirty: bool = false
+    auto_sync_dirty: bool = false
+    initial_pulls: Vec<str> = []
     update: UpdateState = UpdateState {}
     update_check_next: bool = false
     faces: Faces = Faces {}
@@ -296,6 +298,7 @@ pub fn native_reduce(mut s: Shell, act: NativeAct) {
             s.automatic = on && (s.online || s.setup.signed.len() != 0)
             s.next_incoming = 0
             s.native.prefs_dirty = true
+            s.native.auto_sync_dirty = true
         }
         .ContactPictures { on } => {
             s.prefs.contact_pictures = on

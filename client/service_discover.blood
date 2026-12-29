@@ -12,6 +12,7 @@ pub struct DiscoveredService {
     endpoint: str
     grant: str
     source: str
+    profile_dir: str = ""
 }
 
 /// One server entry parsed from Rust's `<app_dir>/servers.json` (`Kept.mesh.servers`).
@@ -68,7 +69,7 @@ pub fn read_service_json(profile_dir: str) -> Option<DiscoveredService> needs { 
     let secret = word(v, "secret")
     let endpoint = sd_normalize_loopback(url)?
     if !relay.grant_fits(secret) { return .None }
-    .Some(DiscoveredService { endpoint, grant: secret, source: "service.json" })
+    .Some(DiscoveredService { endpoint, grant: secret, source: "service.json", profile_dir: profile_dir.clone() })
 }
 
 /// Reads known servers from `<app_dir>/servers.json` (Rust `servers/links.rs` `Kept` schema).
@@ -162,11 +163,15 @@ pub fn discover_service(profile_override: str) -> Option<DiscoveredService> need
     if env_ep != "" || env_grant != "" {
         if env_ep == "" || env_grant == "" { return .None }
         if relay.endpoint_port(env_ep) is .None || !relay.grant_fits(env_grant) { return .None }
-        return .Some(DiscoveredService { endpoint: env_ep, grant: env_grant, source: "env" })
+        return .Some(DiscoveredService { endpoint: env_ep, grant: env_grant, source: "env", profile_dir: profile_override.clone() })
     }
     let profile_dir = if profile_override != "" { profile_override.clone() } else { default_home()? }
     if read_service_json(profile_dir) is .Some(found) { return .Some(found) }
     let app_dir = std.path.parent_in(std.path.host_flavor(), profile_dir) ?? ""
-    if sd_from_servers(app_dir) is .Some(found) { return .Some(found) }
+    if sd_from_servers(app_dir) is .Some(found) {
+        let with_dir = move found
+        with_dir.profile_dir = profile_dir
+        return .Some(move with_dir)
+    }
     .None
 }

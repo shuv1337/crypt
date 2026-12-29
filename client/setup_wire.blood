@@ -38,10 +38,17 @@ fn setup_wire_user(username: std.json.Value, address: str) -> str {
     literal
 }
 
+/// How the transport comes to TLS at a server, as discovery writes it.
+fn setup_security_word(host: str, port: u16, smtp: bool) -> str {
+    let upgraded = if smtp { provider.smtp_starttls(host, port) } else { provider.imap_starttls(host, port) }
+    if upgraded { "Starttls" } else { "Implicit" }
+}
+
 /// Reads the value under an answer's "DiscoveredAccount" for the lookup of `address`: the
-/// first of its first eight IMAP servers that takes TLS from the first byte, on a name the
-/// transport can verify and a port that is one. `None` when the answer is for another
-/// address or offers no such server; an answer of any other shape is `None` too.
+/// first of its first eight servers that comes to TLS as the transport does there (from the first
+/// byte, but by STARTTLS on this computer), on a name it can verify and a port that is one.
+/// `None` when the answer is for another address or offers no such server; an answer of any
+/// other shape is `None` too.
 pub fn setup_found(data: std.json.Value, address: str, smtp: bool) -> Option<SetupFound> {
     let discovery = field(data, "discovery")
     if !(discovery is .Object { .. }) { return .None }
@@ -51,13 +58,11 @@ pub fn setup_found(data: std.json.Value, address: str, smtp: bool) -> Option<Set
     for i in 0..length(servers) {
         if i >= 8 { break }
         let entry = wire_at(servers, i)
-        let sec = wire_string(field(entry, "security"))
-        let .Some(host) = provider.wire_host(wire_string(field(entry, "host"))) else { continue }
+        let .Some(host) = provider.mail_host(wire_string(field(entry, "host"))) else { continue }
         if !(field(entry, "port") is .Number { .. }) { continue }
         let port = wire_num(entry, "port")
         if port == 0 || port > 65535 || port == 143 { continue }
-        let allow_starttls = smtp && port == provider.MS_SMTP_PORT.to_u64()
-        if (allow_starttls && sec != "Starttls") || (!allow_starttls && sec != "Implicit") { continue }
+        if wire_string(field(entry, "security")) != setup_security_word(host, port.to_u16(), smtp) { continue }
         let user = setup_wire_user(field(entry, "username"), address)
         if smtp && !sending_port(port.to_u16()) { continue }
         return .Some(SetupFound { host, port: port.to_u16(), user, saved: wire_flag(data, "saved"),

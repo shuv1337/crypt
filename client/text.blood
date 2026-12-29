@@ -852,11 +852,13 @@ pub fn first_words(text: str, max_bytes: u64) -> str {
     text[0..end].clone()
 }
 
-/// `name`, about `wide` points across, with its middle left out to fit `room` points
-/// ("prices-dece…nal.xlsx"): its start and its end both stay, so a file still says what kind
-/// it is. A name that fits comes back whole.
+/// Mandatory suffix-preserving fit for filenames, addresses, URLs and tokens: `name`, about
+/// `wide` points across, with its middle left out to fit `room` points ("prices-dece…nal.xlsx").
+/// Prose, titles, tabs and status labels should use `line`'s native trailing ellipsis instead.
+/// When `wide > room`, omits at least 3 scalars (when `total >= 7`) so "…" meaningfully shortens
+/// the string while still keeping the suffix rather than returning an overflowing input whole.
 pub fn middle_fit(name: str, wide: f32, room: f32) -> str {
-    if wide <= room || room <= 0.0 { return name.clone() }
+    if !(wide > room) || !(room > 0.0) { return name.clone() }
     let n = name.len()
     let total: u64 = 0
     for i in 0..n {
@@ -864,6 +866,8 @@ pub fn middle_fit(name: str, wide: f32, room: f32) -> str {
     }
     // As many characters as the room holds at the name's own average width, the "…" one of them.
     let keep = (total.to_f32() * room / wide).to_u64()
+    if keep >= total && total > 0 { keep = total - 1 }
+    if keep + 2 > total && total >= 7 { keep = total - 2 }
     if keep < 5 || keep >= total { return name.clone() }
     let tail = (keep - 1) / 3
     let head = keep - 1 - tail
@@ -873,6 +877,7 @@ pub fn middle_fit(name: str, wide: f32, room: f32) -> str {
         lo += txt_scalar_step(name, lo)
         seen += 1
     }
+    lo = ui.snap_utf8_cluster(name, 0, n, lo)
     let hi = n
     seen = 0
     while hi > lo && seen < tail {
@@ -880,6 +885,45 @@ pub fn middle_fit(name: str, wide: f32, room: f32) -> str {
         while hi > lo && !ui.utf8_is_lead(name.byte(hi)) { hi -= 1 }
         seen += 1
     }
+    while hi < n && ui.snap_utf8_cluster(name, 0, n, hi) < hi {
+        hi += txt_scalar_step(name, hi)
+    }
+    // Keep at least one whole grapheme cluster on each end (e.g. a multi-scalar ZWJ emoji).
+    let first_end = txt_scalar_step(name, 0)
+    while first_end < n && ui.snap_utf8_cluster(name, 0, n, first_end) == 0 {
+        first_end += txt_scalar_step(name, first_end)
+    }
+    let last_start = ui.snap_utf8_cluster(name, 0, n, n - 1)
+    if first_end >= last_start { return name.clone() }
+    if lo < first_end { lo = first_end }
+    if hi > last_start { hi = last_start }
+    if hi <= lo {
+        // One endpoint cluster consumed the middle: rebalance the opposite cut at cluster
+        // boundaries, omitting at least 3 scalars when available.
+        if lo == first_end {
+            hi = lo
+            let skipped: u64 = 0
+            while hi < last_start && skipped < 3 {
+                hi += txt_scalar_step(name, hi)
+                skipped += 1
+            }
+            while hi < last_start && ui.snap_utf8_cluster(name, 0, n, hi) < hi {
+                hi += txt_scalar_step(name, hi)
+            }
+            if hi > last_start { hi = last_start }
+        } else {
+            lo = hi
+            let skipped: u64 = 0
+            while lo > first_end && skipped < 3 {
+                lo -= 1
+                while lo > first_end && !ui.utf8_is_lead(name.byte(lo)) { lo -= 1 }
+                skipped += 1
+            }
+            lo = ui.snap_utf8_cluster(name, 0, n, lo)
+            if lo < first_end { lo = first_end }
+        }
+    }
+    if lo == 0 || hi >= n || hi <= lo { return name.clone() }
     let out = std.text.with_capacity(lo + 3 + (n - hi))
     out.push(name[0..lo])
     out.push("…")

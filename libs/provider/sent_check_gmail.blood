@@ -9,7 +9,7 @@ namespace provider
 ///     200 {"id":"m1","labelIds":["SENT"]}     Sent
 ///     200 {"id":"m1"}                         Gone
 ///     404                                     Gone
-pub fn gmail_sent_state(message: str, reply: http.FetchReply) -> SentCopyState fails { ProviderError } {
+pub fn gmail_sent_state(message: str, reply: http.Reply) -> SentCopyState fails { ProviderError } {
     if reply.status == 404 { return .Gone }
     let m: GmailMessage = gmail_message(reply, 0)?
     if m.id != message { fail .Protocol }
@@ -37,7 +37,7 @@ pub fn GmailLink.sent_copy(mut l: GmailLink, token: str, message: str) -> SentCo
 ///     404                                      false
 pub fn GmailLink.sent_draft_alive(mut l: GmailLink, token: str, draft: str) -> bool needs { MailWire, std.sys.Clock } fails { ProviderError } {
     if !gmail_entry_id(draft) { fail .Protocol }
-    let reply: http.FetchReply = l.call(token, .DraftGet(draft.clone()))?
+    let reply: http.Reply = l.call(token, .DraftGet(draft.clone()))?
     gmail_draft_current(draft, reply)? is .Some(_)
 }
 
@@ -92,7 +92,7 @@ priv fn sentcg_headers(obj: std.json.Value) -> Vec<u8> {
 ///     200 {"id":"m1"}                                                                               None
 ///     200 {"id":"m1","labelIds":["SENT","DRAFT"]}                                                    None
 ///     404                                                                                           None
-pub fn gmail_sent_head(id: str, reply: http.FetchReply) -> Option<SentHead> fails { ProviderError } {
+pub fn gmail_sent_head(id: str, reply: http.Reply) -> Option<SentHead> fails { ProviderError } {
     if reply.status == 404 { return .None }
     gmail_check(.Metadata(id.clone()), reply)?
     let obj: std.json.Value = json_parse(reply.body, "messages.get") ?? std.json.Value.Null

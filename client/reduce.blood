@@ -1374,6 +1374,8 @@ pub fn reduce(mut s: Shell, act: Act) -> Cmd<Act> {
             s.automatic = on && (s.online || s.setup.signed.len() != 0)
             s.next_incoming = 0
             s.native.prefs_dirty = true
+            s.native.auto_sync_dirty = true
+            if on { s.native.initial_pulls.clear() }
         }
         .Appearance { act: what } => appearance_reduce(mut s, what)
         .TextSize { act: what } => {

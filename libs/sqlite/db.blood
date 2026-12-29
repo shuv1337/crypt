@@ -40,7 +40,7 @@ priv fn is_memory_path(path: str) -> bool {
     path == ":memory:"
 }
 
-/// Opens `path` in `mode`. Writable connections set `synchronous = NORMAL` and request
+/// Opens `path` in `mode`. Writable connections set `synchronous = FULL` and request
 /// `PRAGMA journal_mode = WAL`. If SQLite returns a mode other than `wal`, `Db.open` asks
 /// SQLite for the main database file and fails only when it is a real file database, naming the
 /// returned mode. Read-only connections, memory databases in every spelling (including SQLite
@@ -143,7 +143,7 @@ priv fn configure(raw: u64, mode: OpenMode) -> () needs { SqliteSys } fails { Sq
         let main_file: str = main_file_on(raw)?
         check_wal_result(actual, main_file)?
     }
-    exec_sql(raw, "PRAGMA synchronous = NORMAL")?
+    exec_sql(raw, "PRAGMA synchronous = FULL")?
     ()
 }
 

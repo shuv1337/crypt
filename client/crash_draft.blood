@@ -15,18 +15,23 @@ pub struct CrashDraftData {
     bcc: str = ""
     subject: str = ""
     body: str = ""
+    revision: i64 = 0
     at_ms: u64 = 0
 }
 
 pub struct CrashDraft {
     /// `<profile>/unsaved-draft.json`, or "" when disabled (demo, capture, service, in-memory).
     path: str = ""
+    /// `<profile>/unsaved-draft.prev.json`, holding a deferred conflicting recovery so live backups continue.
+    prev_path: str = ""
     /// Digest of the last snapshot written to disk (0 when no recovery file is expected).
     flushed: u64 = 0
     /// Earliest wall-clock ms for the next flush.
     next_ms: u64 = 0
     /// Recovery payload read at startup, awaiting directory load / session restore completion.
     pending: Option<CrashDraftData> = Option.None
+    /// Conflicting/legacy recovery parked until the current draft closes (persisted in `prev_path`).
+    deferred: Option<CrashDraftData> = Option.None
 }
 
 priv fn cd_remove(path: str) needs { std.sys.Fs } {
@@ -81,6 +86,8 @@ priv fn cd_digest(d: Draft, body: str) -> u64 {
     h = cd_hash_str(h, d.bcc.value)
     h = cd_hash_str(h, d.subject.value)
     h = cd_hash_str(h, body)
+    let rev_u = if d.revision < 0 { 0u64 } else { d.revision.to_u64() }
+    h = std.hash.mix64(h ^ rev_u)
     if h == 0 { 1 } else { h }
 }
 
@@ -94,17 +101,21 @@ pub fn crash_draft_open(settings: str, live: bool) -> CrashDraft needs { std.sys
     let dir = std.path.parent_in(std.path.host_flavor(), settings) ?? ""
     if dir == "" { return CrashDraft {} }
     let path = "${dir}/unsaved-draft.json"
-    let cd = CrashDraft { path: path.clone() }
+    let prev_path = "${dir}/unsaved-draft.prev.json"
+    let cd = CrashDraft { path: path.clone(), prev_path: prev_path.clone() }
+    let active_src = path.clone()
     let raw_opt: Option<str> = try {
         let st = std.sys.Fs.stat(path)?
-        if st.kind is .File && st.len > 0 && st.len <= CRASH_DRAFT_MAX {
-            .Some(std.sys.Fs.read_text(path)?)
-        } else {
-            .None
-        }
-    } catch {
-        std.sys.IoError { .. } => .None
-        std.Malformed { .. } => .None
+        if st.kind is .File && st.len > 0 && st.len <= CRASH_DRAFT_MAX { .Some(std.sys.Fs.read_text(path)?) } else { .None }
+    } catch { _ => .None }
+    let from_prev = false
+    if raw_opt is .None {
+        active_src = prev_path.clone()
+        from_prev = true
+        raw_opt = try {
+            let st = std.sys.Fs.stat(prev_path)?
+            if st.kind is .File && st.len > 0 && st.len <= CRASH_DRAFT_MAX { .Some(std.sys.Fs.read_text(prev_path)?) } else { .None }
+        } catch { _ => .None }
     }
     let .Some(raw) = move raw_opt else { return cd }
     let v = std.json.decode_value_bytes(raw, 8) ?? std.json.Value.Null
@@ -116,13 +127,18 @@ pub fn crash_draft_open(settings: str, live: bool) -> CrashDraft needs { std.sys
         bcc: word(v, "bcc"),
         subject: word(v, "subject"),
         body: word(v, "body"),
+        revision: wire_signed(v, "revision"),
         at_ms: wire_num(v, "at_ms"),
     }
     if cd_has_content(data) && data.id.len() <= 512 && data.account.len() <= 512 {
-        cd.pending = .Some(move data)
-        cd.flushed = 1
+        if from_prev {
+            cd.deferred = .Some(move data)
+        } else {
+            cd.pending = .Some(move data)
+            cd.flushed = 1
+        }
     } else {
-        cd_remove(path)
+        cd_remove(active_src)
     }
     cd
 }
@@ -130,15 +146,22 @@ pub fn crash_draft_open(settings: str, live: bool) -> CrashDraft needs { std.sys
 /// Restores a recovered draft once the directory and any session restore have settled.
 /// Returns true when the UI should repaint.
 pub fn crash_draft_restore(mut cd: CrashDraft, mut s: Shell) -> bool needs { std.sys.Fs } {
-    if cd.pending is .None { return false }
+    if cd.pending is .None && cd.deferred is .None { return false }
     if !s.dir.loaded || s.returning.epoch != 0 || s.draft.busy_any() {
         return false
     }
+    let from_deferred = false
     let taken: Option<CrashDraftData> = .None
-    std.mem.swap(mut taken, mut cd.pending)
+    if cd.pending is .Some(_) {
+        std.mem.swap(mut taken, mut cd.pending)
+    } else if !s.draft.open && !s.covered() {
+        from_deferred = true
+        std.mem.swap(mut taken, mut cd.deferred)
+    }
     let .Some(data) = move taken else { return false }
-    // If session restore already reopened the exact same draft, overlay the unsaved fields.
-    if s.draft.open && data.id != "" && s.draft.id == data.id && !s.draft.dirty {
+    // Only overlay an open draft when the backup matches its exact committed revision;
+    // legacy unversioned backups or older revisions recover as a separate draft later.
+    if s.draft.open && data.id != "" && s.draft.id == data.id && !s.draft.dirty && data.revision > 0 && s.draft.revision == data.revision {
         s.draft.to.set(data.to.clone())
         s.draft.cc.set(data.cc.clone())
         s.draft.bcc.set(data.bcc.clone())
@@ -149,9 +172,27 @@ pub fn crash_draft_restore(mut cd: CrashDraft, mut s: Shell) -> bool needs { std
         s.say("Recovered unsaved draft edits.", .Quiet, "", .Nothing, 6000)
         return true
     }
-    // Wait until the workspace is uncovered if another sheet is up; do not clobber a new draft.
+    // If the exact same draft is already open at a newer/unknown revision with identical text,
+    // drop the redundant recovery file so crash backups resume for new edits.
+    if s.draft.open && data.id != "" && s.draft.id == data.id
+        && s.draft.to.value == data.to && s.draft.cc.value == data.cc && s.draft.bcc.value == data.bcc
+        && s.draft.subject.value == data.subject && scribe.text(s.draft.body) == data.body {
+        cd_remove(cd.path)
+        cd_remove(cd.prev_path)
+        cd.flushed = 0
+        return false
+    }
+    // Park conflicting/legacy recovery in `prev_path` and clear `pending` so `crash_draft_turn`
+    // immediately resumes backing up live edits to the currently open draft.
     if s.draft.open || s.covered() {
-        cd.pending = .Some(move data)
+        let encoded = std.json.encode(data)
+        if cd.prev_path != "" && cd_write_0600(cd.prev_path, encoded) {
+            cd_remove(cd.path)
+            cd.flushed = 0
+            cd.deferred = .Some(move data)
+        } else {
+            cd.pending = .Some(move data)
+        }
         return false
     }
     let account = if data.account != "" && red_can_draft(s, data.account) { data.account.clone() } else { red_account(s) }
@@ -167,6 +208,7 @@ pub fn crash_draft_restore(mut cd: CrashDraft, mut s: Shell) -> bool needs { std
         subject: data.subject.clone(),
         body: data.body.clone(),
     }
+    if from_deferred { cd_remove(cd.prev_path) }
     red_begin(mut s, ComposeAsk { mode: .New, account, mail: .Some(move mail) })
     s.say("Recovered unsaved draft from your last session.", .Quiet, "", .Nothing, 6000)
     true
@@ -196,6 +238,7 @@ pub fn crash_draft_turn(mut cd: CrashDraft, s: Shell, now: u64, closing: bool) n
             bcc: s.draft.bcc.value.clone(),
             subject: s.draft.subject.value.clone(),
             body,
+            revision: s.draft.revision,
             at_ms: now,
         }
         let encoded = std.json.encode(data)

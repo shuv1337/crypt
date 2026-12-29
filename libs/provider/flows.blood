@@ -135,13 +135,14 @@ fn imapf_epoch(place: ImapPlace) -> ImapEpoch {
 enum ImapfPrepareStage {
     Start
     Caps
+    Identifying
     Enabling
     Listing
     Done
 }
 
-/// After sign-in: learn the capabilities when the server has not said them, turn on CONDSTORE
-/// (and QRESYNC) when offered, and list the mailboxes.
+/// After sign-in: learn the capabilities when the server has not said them, send RFC 2971 ID when
+/// advertised, turn on CONDSTORE (and QRESYNC) when offered, and list the mailboxes.
 @derive(Copy)
 pub struct ImapPrepare {
     stage: ImapfPrepareStage = .Start
@@ -151,7 +152,7 @@ pub fn ImapPrepare.new() -> ImapPrepare {
     ImapPrepare {}
 }
 
-fn imapf_prepare_next(mut f: ImapPrepare, mut s: ImapSession) fails { ProviderError } {
+fn imapf_prepare_enable(mut f: ImapPrepare, mut s: ImapSession) fails { ProviderError } {
     let modseq: bool = s.has_capability("CONDSTORE") || s.has_capability("QRESYNC")
     if s.has_capability("ENABLE") && modseq && !s.qresync() {
         s.enable(s.has_capability("QRESYNC"))?
@@ -159,6 +160,15 @@ fn imapf_prepare_next(mut f: ImapPrepare, mut s: ImapSession) fails { ProviderEr
     } else {
         s.list()?
         f.stage = .Listing
+    }
+}
+
+fn imapf_prepare_next(mut f: ImapPrepare, mut s: ImapSession) fails { ProviderError } {
+    if s.has_capability("ID") && !s.identified() {
+        s.id(ImapClientId.crypt()?)?
+        f.stage = .Identifying
+    } else {
+        imapf_prepare_enable(mut f, mut s)?
     }
 }
 
@@ -178,6 +188,12 @@ pub fn ImapPrepare.step(mut f: ImapPrepare, mut s: ImapSession) -> Option<Vec<Im
                 let .Some(done) = imapf_wait(mut s)? else { return .None }
                 done.check()?
                 imapf_prepare_next(mut f, mut s)?
+            },
+            .Identifying => {
+                // A server that refuses ID is used without it.
+                let .Some(done) = imapf_wait(mut s)? else { return .None }
+                if done.fault is .Some(e) { fail e.clone() }
+                imapf_prepare_enable(mut f, mut s)?
             },
             .Enabling => {
                 // A server that refuses ENABLE is used without it.
@@ -555,6 +571,7 @@ pub struct ImapRead {
     stage: ImapfReadStage = .Start
     raw: ImapRaw = ImapRaw {}
     first: bool = true
+    probing: bool = false
 }
 
 /// Fails `.Limit` once the message proves larger than `max_bytes`.
@@ -613,16 +630,16 @@ fn imapf_read_take(mut f: ImapRead, done: ImapDone) -> bool fails { ProviderErro
         // A literal larger than the session keeps is skipped on the wire, never truncated.
         if done.skipped > 0 { fail .Limit }
         if !listed { fail .Gone }
-        // The message is there but no bytes came: past its end that is the end, at its start
-        // the answer cannot be used.
-        if offset == 0 { fail .Provider(ProviderFailure.reply("IMAP FETCH", "BODY[]")) }
-        return true
+        // Only an explicit empty literal (or an empty/omitted reply to an explicit EOF probe past
+        // offset 0) signals EOF; a missing BODY[] during normal fetch fails so prefixes are never cached.
+        if f.probing && offset > 0 { return true }
+        fail .Provider(ProviderFailure.reply("IMAP FETCH", "BODY[]"))
     }
     // RFC822.SIZE is untrusted (servers such as Outlook.com can over- or under-report it).
     // Actual octets are strictly bounded at `f.max_bytes` above; rely on IMAP literal framing and EOF.
     if !data_seen {
-        if offset == 0 { fail .Provider(ProviderFailure.reply("IMAP FETCH", "BODY[]")) }
-        return true
+        if offset > 0 && (f.probing || (f.raw.size is .Some(sz) && offset >= sz)) { return true }
+        fail .Provider(ProviderFailure.reply("IMAP FETCH", "BODY[]"))
     }
     if offset == 0 && got == 0 && !(f.raw.size is .Some(0)) {
         fail .Provider(ProviderFailure.reply("IMAP FETCH", "BODY[]"))
@@ -630,7 +647,10 @@ fn imapf_read_take(mut f: ImapRead, done: ImapDone) -> bool fails { ProviderErro
     // No origin: the server sent the message whole. Exactly one chunk's worth cannot be told
     // from an unlabelled part.
     if ranged {
-        if got == f.chunk { return false }
+        if got == f.chunk { f.probing = false; return false }
+        if got > 0 {
+            if f.raw.size is .Some(sz) && f.raw.bytes.len() < sz { f.probing = true; return false }
+        }
     } else if got == f.chunk {
         fail .Protocol
     }

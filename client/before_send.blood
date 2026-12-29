@@ -135,7 +135,7 @@ fn guard_imap_alone(login: SignIn, plan: post.SentPlan, own: Vec<str>) -> SendGu
     if login.kind != "imap" || plan.kind != post.RemoteKind.Imap || plan.account != login.account {
         fail provider.ProviderError.Protocol
     }
-    let server = provider.MailServer { host: login.host.clone(), port: login.port }
+    let server = login_server(login)
     let auth = login_auth(login.username, login.secret, login.oauth)
     let link = provider.imap_open(server, auth, provider.WireLimits {}, provider.ImapLimits {})?
     defer provider.ImapLink.close(move link)

@@ -7,54 +7,100 @@ namespace crypt
 const BAND_PILL: f32 = 28.0
 const BAND_INSET: f32 = 3.0
 const BAND_SEP: f32 = 2.0
-/// The widest a tab grows: a saved search's or a label's long name keeps its start and its
-/// end around "…" (text.blood `middle_fit`).
+/// The widest a tab grows; longer saved-search or label names use native trailing ellipsis.
 const BAND_TAB_MAX: f32 = 168.0
+/// Narrowest width at which the compact tab picker is shown.
+const BAND_PICKER_MIN: f32 = 88.0
 
 fn band_count(n: u64, compact: bool) -> str {
     if n > 0 { return "${fmt_count(n)} unread" }
     if compact { "All read" } else { "Nothing unread" }
 }
 
-fn band_lead(s: Shell, k: Look, tabs: Vec<BandTab>, room: f32, mut v: ui.View<Act>) {
+/// `(full_w, min_w)` measured width wanted by `band_lead` (excluding the 3 pt trailing gap).
+fn band_lead_widths(s: Shell, tabs: Vec<BandTab>, room: f32, mut v: ui.View<Act>) -> (f32, f32) {
+    let f = font(PT_CONTROL, ui.FACE_REGULAR)
     let count = s.list.unread
     for t in tabs { if t.on { count = t.unread; break } }
-    let summary = band_count(count, room < 136.0)
+    let summary = band_count(count, false)
+    let title = tabs.len() == 0 || spaces_scope(s.list.scope)
+    let named = title && s.list.title != ""
+    let place = date_jump_place(s, if named { s.list.title.clone() } else { summary.clone() }, named, room)
+    let is_unread = !named && place == summary
+    let (_, issue) = ui_band_issue(s)
+    if issue == "" {
+        let full = text_w(mut v, place, f) + 15.0
+        let min_w = if is_unread { PANE_KEY } else { std.num.min<f32>(full, 106.0) }
+        return (full, min_w)
+    }
+    let issue_text_w = text_w(mut v, issue, f)
+    let issue_only = issue_text_w + 13.0
+    let full = text_w(mut v, place, f) + 11.0 + 10.0 + issue_text_w + 8.0
+    (full, issue_only)
+}
+
+fn band_lead(s: Shell, k: Look, tabs: Vec<BandTab>, room: f32, mut v: ui.View<Act>) {
+    let f = font(PT_CONTROL, ui.FACE_REGULAR)
+    let count = s.list.unread
+    for t in tabs { if t.on { count = t.unread; break } }
+    let summary = band_count(count, false)
     let title = tabs.len() == 0 || spaces_scope(s.list.scope)
     let named = title && s.list.title != ""
     // A list brought to a date says so where its place is named (date_jump.blood).
     let place = date_jump_place(s, if named { s.list.title.clone() } else { summary.clone() }, named, room)
+    let is_unread = !named && place == summary
     let (issue_kind, issue) = ui_band_issue(s)
     if issue == "" {
+        if is_unread {
+            let (shown, _) = ui_fit_unread_label(mut v, count, false, ui.nonneg_f32(room - 11.0), f)
+            if shown == "" {
+                let _ = pane_key(mut v, s, k, "folders", "line.3.horizontal", 15.0, "${summary}. Folders", Act.ToggleFolders)
+                return
+            }
+            place = shown
+        }
         let said = if title { "${place}, ${summary}. Folders" } else { "${place}. Folders" }
-        let wide = std.num.min<f32>(room, pane_guess_w(place, PT_CONTROL) + 25.0)
+        let wide = std.num.min<f32>(room, text_w(mut v, place, f) + 15.0)
         let open = v.open_stack("folders", ui.Box { w: .Fixed(wide), h: .Fixed(34.0) })
         let id = pane_hit(mut v, "go", said, ui.Color.clear(), ui.Color.clear(), s.hover, R_KEY, Act.ToggleFolders)
         let inner = v.open_row("text", ui.Box { w: .Fill, h: .Fill, gap: 0.0, align: .Center })
         v.decorative()
         paper.v_pad(mut v, insets(7.0, 0.0, 4.0, 0.0))
-        let fitted = middle_fit(place, pane_guess_w(place, PT_CONTROL), ui.nonneg_f32(wide - 11.0))
-        line(mut v, "name", fitted, .Fill, PANE_WORDS_LH, font(PT_CONTROL, ui.FACE_REGULAR),
+        line(mut v, "name", place, .Fill, PANE_WORDS_LH, f,
             if id == s.hover || title { k.text } else { k.muted })
         v.end(move inner)
         v.end(move open)
         return
     }
     let sep_w: f32 = 10.0
-    let issue_need = pane_guess_w(issue, PT_CONTROL) + 8.0
-    let place_need = pane_guess_w(place, PT_CONTROL) + 10.0
-    let show_place = room >= sep_w + issue_need + 56.0
+    let issue_text_w = text_w(mut v, issue, f)
+    let issue_need = issue_text_w + 8.0
+    let show_place = false
+    let place_w: f32 = 0.0
+    if is_unread {
+        let avail = ui.nonneg_f32(room - sep_w - issue_need - 11.0)
+        let (shown, shown_w) = ui_fit_unread_label(mut v, count, false, avail, f)
+        if shown != "" {
+            place = shown
+            show_place = true
+            place_w = shown_w + 11.0
+        }
+    } else {
+        let place_need = text_w(mut v, place, f) + 11.0
+        show_place = room >= sep_w + issue_need + 56.0
+        if show_place {
+            place_w = std.num.min<f32>(place_need, ui.nonneg_f32(room - sep_w - issue_need))
+        }
+    }
     let row = v.open_row("lead_row", ui.Box { w: .Fixed(room), h: .Fixed(34.0), gap: 0.0, align: .Center })
     if show_place {
-        let place_w = std.num.min<f32>(place_need, ui.nonneg_f32(room - sep_w - issue_need))
         let said = if title { "${place}, ${summary}. Folders" } else { "${place}. Folders" }
         let open = v.open_stack("folders", ui.Box { w: .Fixed(place_w), h: .Fixed(34.0) })
         let id = pane_hit(mut v, "go", said, ui.Color.clear(), ui.Color.clear(), s.hover, R_KEY, Act.ToggleFolders)
         let inner = v.open_row("text", ui.Box { w: .Fill, h: .Fill, gap: 0.0, align: .Center })
         v.decorative()
         paper.v_pad(mut v, insets(7.0, 0.0, 2.0, 0.0))
-        let fitted = middle_fit(place, pane_guess_w(place, PT_CONTROL), ui.nonneg_f32(place_w - 9.0))
-        line(mut v, "name", fitted, .Fill, PANE_WORDS_LH, font(PT_CONTROL, ui.FACE_REGULAR),
+        line(mut v, "name", place, .Fill, PANE_WORDS_LH, f,
             if id == s.hover || title { k.text } else { k.muted })
         v.end(move inner)
         v.end(move open)
@@ -63,7 +109,11 @@ fn band_lead(s: Shell, k: Look, tabs: Vec<BandTab>, room: f32, mut v: ui.View<Ac
         line(mut v, "dot", "·", .Fill, PANE_WORDS_LH, font_mid(PT_CONTROL, ui.FACE_REGULAR), k.faint)
         v.end(move sep)
     }
-    let issue_room = if show_place { std.num.min<f32>(issue_need, ui.nonneg_f32(room - sep_w - std.num.min<f32>(place_need, ui.nonneg_f32(room - sep_w - issue_need)))) } else { std.num.min<f32>(room, pane_guess_w(issue, PT_CONTROL) + 11.0) }
+    let issue_room = if show_place {
+        std.num.min<f32>(issue_need, ui.nonneg_f32(room - sep_w - place_w))
+    } else {
+        std.num.min<f32>(room, issue_text_w + 13.0)
+    }
     let issue_act = ui_issue_act(issue_kind)
     let issue_said = if issue_kind == "Keychain" { "Keychain locked. Unlock Keychain" } else if issue_kind == "Offline" { "Offline. Refresh" } else { "${issue}. Open Settings" }
     let pad_l: f32 = if show_place { 2.0 } else { 7.0 }
@@ -72,16 +122,15 @@ fn band_lead(s: Shell, k: Look, tabs: Vec<BandTab>, room: f32, mut v: ui.View<Ac
     let iinner = v.open_row("text", ui.Box { w: .Fill, h: .Fill, gap: 0.0, align: .Center })
     v.decorative()
     paper.v_pad(mut v, insets(pad_l, 0.0, 4.0, 0.0))
-    let ifitted = middle_fit(issue, pane_guess_w(issue, PT_CONTROL), ui.nonneg_f32(issue_room - pad_l - 4.0))
     let itone = if iid == s.hover { k.text } else if issue_kind == "Keychain" || issue_kind == "SignIn" { k.warn } else { k.muted }
-    line(mut v, "name", ifitted, .Fill, PANE_WORDS_LH, font(PT_CONTROL, ui.FACE_REGULAR), itone)
+    line(mut v, "name", issue, .Fill, PANE_WORDS_LH, f, itone)
     v.end(move iinner)
     v.end(move ibox)
     v.end(move row)
 }
 
-fn band_tab_width(name: str) -> f32 {
-    std.num.min<f32>(BAND_TAB_MAX, std.num.max<f32>(58.0, pane_guess_w(name, PT_CONTROL) + 28.0))
+fn band_tab_width(mut v: ui.View<Act>, name: str) -> f32 {
+    std.num.min<f32>(BAND_TAB_MAX, std.num.max<f32>(58.0, text_w(mut v, name, font_mid(PT_CONTROL, ui.FACE_REGULAR)) + 28.0))
 }
 
 /// What a tab is, said after its name where it is not one of the inbox's own splits.
@@ -100,7 +149,7 @@ fn band_tabs(s: Shell, k: Look, tabs: Vec<BandTab>, wide: f32, mut v: ui.View<Ac
     for i in 0..tabs.len() {
         let t = tabs[i]
         let current = t.on
-        let width = band_tab_width(t.name)
+        let width = band_tab_width(mut v, t.name)
         let cell = v.open_col_ix(i, ui.Box { w: .Fixed(width), h: .Fill, gap: 0.0 })
         let box = v.open_stack("tab", ui.Box { w: .Fill, h: .Fill })
         if current {
@@ -108,7 +157,7 @@ fn band_tabs(s: Shell, k: Look, tabs: Vec<BandTab>, wide: f32, mut v: ui.View<Ac
             // a press, a reversal, or a second Tab before the first slide has settled.
             let mark = v.open_stack("selected", ui.Box { w: .Fill, h: .Fill })
             let key = key_style(k, false, false, R_KEY)
-            paper.v_style(mut v, ui.Style { transition: .Curve(ui.motion.Spring { duration: 0.2, bounce: 0.0 }), ..key })
+            paper.v_style(mut v, ui.Style { transition: .Curve(motion.Spring { duration: 0.2, bounce: 0.0 }), ..key })
             v.shared("inbox-pill")
             v.decorative()
             v.end(move mark)
@@ -119,8 +168,8 @@ fn band_tabs(s: Shell, k: Look, tabs: Vec<BandTab>, wide: f32, mut v: ui.View<Ac
             s.hover, R_KEY, Act.TabPick { index: i })
         let label = v.open_row("words", ui.Box { w: .Fill, h: .Fill, gap: 0.0, align: .Center })
         v.decorative()
-        let name = middle_fit(t.name, pane_guess_w(t.name, PT_CONTROL), width - 28.0)
-        line(mut v, "name", name, .Fill, PANE_WORDS_LH, font_mid(PT_CONTROL, ui.FACE_REGULAR),
+        paper.v_pad(mut v, insets(10.0, 0.0, 10.0, 0.0))
+        line(mut v, "name", t.name, .Fill, PANE_WORDS_LH, font_mid(PT_CONTROL, ui.FACE_REGULAR),
             if current || id == s.hover { k.text } else { k.muted })
         v.end(move label)
         v.end(move box)
@@ -129,20 +178,29 @@ fn band_tabs(s: Shell, k: Look, tabs: Vec<BandTab>, wide: f32, mut v: ui.View<Ac
     v.end(move track)
 }
 
-fn band_picker(s: Shell, k: Look, tabs: Vec<BandTab>, room: f32, mut v: ui.View<Act>) {
+fn band_picker_name(s: Shell, tabs: Vec<BandTab>) -> str {
     // The tab on screen, whatever its kind; a list that is none of them goes by its own name.
-    let name = s.list.title.clone()
     for t in tabs {
-        if t.on && t.name.len() > 0 { name = t.name.clone(); break }
+        if t.on && t.name.len() > 0 { return t.name.clone() }
     }
-    let width = std.num.min<f32>(room, pane_guess_w(name, PT_CONTROL) + 45.0)
+    s.list.title.clone()
+}
+
+fn band_picker_width(mut v: ui.View<Act>, s: Shell, tabs: Vec<BandTab>) -> f32 {
+    let name = band_picker_name(s, tabs)
+    text_w(mut v, name, font(PT_CONTROL, ui.FACE_REGULAR)) + 45.0
+}
+
+fn band_picker(s: Shell, k: Look, tabs: Vec<BandTab>, room: f32, mut v: ui.View<Act>) {
+    let name = band_picker_name(s, tabs)
+    let f = font(PT_CONTROL, ui.FACE_REGULAR)
+    let width = std.num.min<f32>(room, text_w(mut v, name, f) + 45.0)
     let picker = v.open_stack("picker", ui.Box { w: .Fixed(width), h: .Fixed(32.0) })
     let id = pane_hit(mut v, "go", "Choose inbox tab: ${name}", k.key, k.key_hover, s.hover, R_KEY, Act.TabMenu)
     let row = v.open_row("inside", ui.Box { w: .Fill, h: .Fill, gap: 5.0, align: .Center })
     v.decorative()
     paper.v_pad(mut v, insets(10.0, 0.0, 9.0, 0.0))
-    let fitted = middle_fit(name, pane_guess_w(name, PT_CONTROL), ui.nonneg_f32(width - 45.0))
-    line(mut v, "name", fitted, .Fill, PANE_WORDS_LH, font(PT_CONTROL, ui.FACE_REGULAR), k.text)
+    line(mut v, "name", name, .Fill, PANE_WORDS_LH, f, k.text)
     symbol(mut v, "arrow", "chevron.down", 14.0, 11.0, if id == s.hover { k.text } else { k.muted })
     v.end(move row)
     v.end(move picker)
@@ -157,23 +215,48 @@ fn band_mail(s: Shell, k: Look, m: Metrics, mut v: ui.View<Act>) {
     let track = 0.0
     if n > 0 {
         track = 2.0 * BAND_INSET + (n - 1).to_f32() * BAND_SEP
-        for t in tabs { track = track + band_tab_width(t.name) }
+        for t in tabs { track = track + band_tab_width(mut v, t.name) }
     }
     let actions: f32 = if m.split && s.reader.open && !s.picking() { 182.0 } else { 0.0 }
     let trail = actions + PANE_KEY
     let side = ui.nonneg_f32((available - track) / 2.0)
-    let compact = n > 0 && (side < 111.0 + extra || side < trail + 6.0)
-    let lead: f32 = if compact { std.num.min<f32>(109.0, (available - extra) * 0.42) }
-        else if n == 0 { std.num.min<f32>(320.0, ui.nonneg_f32(available - trail - extra)) } else { side - extra }
+    let raw_shared = ui.nonneg_f32(available - extra - trail)
+    let shared = ui.nonneg_f32(raw_shared - 9.0)
+    let (lead_full, lead_min) = band_lead_widths(s, tabs, shared, mut v)
+    let side_need = std.num.max<f32>(111.0, lead_min + 3.0)
+    let compact = n > 0 && (side < side_need + extra || side < trail + 6.0)
+    let lead_pad: f32 = 3.0
+    let gap_reserve: f32 = 9.0
+    let end_pad: f32 = 6.0
+    let lead: f32 = if compact {
+        let picker_want = std.num.min<f32>(BAND_TAB_MAX, band_picker_width(mut v, s, tabs))
+        let picker_min = std.num.min<f32>(picker_want, BAND_PICKER_MIN)
+        // Tighten the reserved gaps before clipping the lead/issue label at very narrow widths.
+        if shared < lead_min + lead_pad + picker_min {
+            lead_pad = 0.0
+            gap_reserve = 4.0
+            end_pad = 2.0
+            shared = ui.nonneg_f32(raw_shared - gap_reserve)
+        }
+        let after_picker = ui.nonneg_f32(shared - picker_want)
+        let after_min = ui.nonneg_f32(shared - picker_min)
+        if after_picker >= lead_min + lead_pad {
+            std.num.min<f32>(lead_full + lead_pad, after_picker)
+        } else if after_min >= PANE_KEY + lead_pad {
+            std.num.min<f32>(lead_min + lead_pad, after_min)
+        } else {
+            std.num.min<f32>(lead_min + lead_pad, shared * 0.45)
+        }
+    } else if n == 0 { ui.nonneg_f32(raw_shared - 12.0) } else { side - extra }
     let band = v.open_row("band", ui.Box { w: .Fill, h: .Fixed(BAND), gap: 0.0, align: .Center })
     paper.v_pad(mut v, insets(m.tray.x + inset + extra, 0.0, ui.nonneg_f32(m.width - m.tray.x - m.tray.w + inset), 0.0))
     let start = v.open_row("start", ui.Box { w: .Fixed(lead), h: .Fill, gap: 0.0, align: .Center })
-    band_lead(s, k, tabs, ui.nonneg_f32(lead - 3.0), mut v)
+    band_lead(s, k, tabs, ui.nonneg_f32(lead - lead_pad), mut v)
     v.end(move start)
     if compact {
         v.spacer("gap", .Fill, .Fixed(1.0))
-        band_picker(s, k, tabs, ui.nonneg_f32(available - extra - lead - trail - 9.0), mut v)
-        v.spacer("pad", .Fixed(6.0), .Fill)
+        band_picker(s, k, tabs, ui.nonneg_f32(raw_shared - lead - gap_reserve), mut v)
+        v.spacer("pad", .Fixed(end_pad), .Fill)
     } else {
         if n > 0 { band_tabs(s, k, tabs, track, mut v) }
         v.spacer("gap", .Fill, .Fixed(1.0))

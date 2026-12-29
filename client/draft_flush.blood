@@ -27,7 +27,29 @@ fn draft_error(fault: provider.ProviderError) -> post.DraftOutcome {
 
 fn draft_finish(mut db: sqlite.Db, job: post.DraftJob, answer: post.DraftOutcome, mut result: Transfer) -> bool
     needs { sqlite.SqliteSys, std.sys.Clock } fails { sqlite.SqliteError, post.Fault } {
-    let _ = post.draft_jobs_finish(mut db, job.id, job.attempt, answer, wall_ms())?
+    let now = wall_ms()
+    let tries: u64 = 0
+    loop {
+        let step: SettleRetry = try {
+            let _ = post.draft_jobs_finish(mut db, job.id, job.attempt, answer, now)?
+            .Done
+        } catch {
+            sqlite.SqliteError { kind, extended, offset, message } => {
+                let e = sqlite.SqliteError { kind, extended, offset, message: message.clone() }
+                if !bridge_is_busy(kind) { fail e }
+                .SqlBusy { err: e }
+            }
+            post.Fault { kind: .Busy, .. } => .FaultBusy { err: post.Fault { kind: .Busy } }
+            _ => ?
+        }
+        match move step {
+            .Done => break
+            .SqlBusy { err } => if tries >= SETTLE_BUSY_RETRIES { fail err }
+            .FaultBusy { err } => if tries >= SETTLE_BUSY_RETRIES { fail err }
+        }
+        tries += 1
+        settle_busy_pause(tries)
+    }
     if (answer is .Saved { .. } | .Retired) || (answer is .Gone && job.work is .Retire) {
         result.drafts += 1
         return true
@@ -173,7 +195,7 @@ fn provider_drafts(mut db: sqlite.Db, sessions: Vec<SignIn>, account: str, scope
             if !login.address.eq_ignore_ascii_case(profile.address) { fail provider.ProviderError.Authorization }
             flush_google_drafts(mut db, mut link, login, mut result, scope)?
         } else {
-            let server = provider.MailServer { host: login.host.clone(), port: login.port }
+            let server = login_server(login)
             let auth = login_auth(login.username, login.secret, login.oauth)
             let link = provider.imap_open(server, auth, provider.WireLimits {}, provider.ImapLimits {})?
             defer provider.ImapLink.close(move link)

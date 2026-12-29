@@ -1,7 +1,7 @@
 /// Development only: the app's motion as pictures, frame by frame on a clock of its own. Only the
-/// developer's own program calls it (libs/motion_probe), so nothing a shipped build is asked reaches it:
+/// developer's own entry calls it (client/motion_probe.blood), so nothing a shipped build is asked reaches it:
 ///
-///     ./scripts/b build motion_probe.main -o out/crypt-motion --release
+///     ./scripts/b build crypt.motion_probe.main -o out/crypt-motion --release
 ///     CRYPT_MOTION="wait:800 key:j film:light:16:20" out/crypt-motion --profile DIR --offline --capture DIR/x.png ...
 ///
 /// It takes a capture's own arguments (launch.blood). Once their gestures are through, the steps in

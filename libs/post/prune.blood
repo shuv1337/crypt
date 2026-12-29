@@ -73,9 +73,13 @@ pub fn prune_in_tx(mut db: sqlite.Db, now_ms: u64) -> PruneReport needs { sqlite
     if cutoff > 0 {
         // 4. Settled outbox rows past the newest PRUNE_OUTBOX_KEPT per account, preserving
         //    pending filing and rows keeping a `draft_continues` link alive.
+        let has_mig_raw = has_row(mut db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='migrated_submissions_raw'", [])?
+        let mig_guard = if has_mig_raw { "AND NOT EXISTS (SELECT 1 FROM migrated_submissions_raw mr WHERE mr.outbox_id = outbox.id)" } else { "" }
         exec(mut db, "DELETE FROM outbox WHERE state IN ('accepted', 'rejected', 'canceled')
             AND coalesce(filing, 'none') <> 'pending'
             AND coalesce(settled_ms, due_ms) < ?2
+            AND NOT (outbox.state = 'accepted' AND outbox.draft GLOB 'rsvp-*')
+            ${mig_guard}
             AND NOT EXISTS (SELECT 1 FROM draft_continues k WHERE k.draft = outbox.draft AND k.account = outbox.account)
             AND (SELECT count(*) FROM outbox o2 WHERE o2.account = outbox.account
                 AND o2.state IN ('accepted', 'rejected', 'canceled') AND o2.id > outbox.id) >= ?1",
@@ -117,9 +121,11 @@ pub fn prune_in_tx(mut db: sqlite.Db, now_ms: u64) -> PruneReport needs { sqlite
     r.threads = prune_changes(db)
     if cutoff > 0 {
         exec(mut db, "DELETE FROM threads WHERE messages = 0
-            AND NOT EXISTS (SELECT 1 FROM streams st WHERE st.account = threads.account AND st.resetting = 1)
-            AND NOT EXISTS (SELECT 1 FROM intents i WHERE i.account = threads.account AND i.verb = 'move' AND i.state IN ('queued', 'sending'))
-            AND EXISTS (SELECT 1 FROM thread_empty e WHERE e.account = threads.account AND e.thread = threads.id AND e.emptied_ms > 0 AND e.emptied_ms < ?1)",
+            AND NOT EXISTS (SELECT 1 FROM intents i WHERE i.account = threads.account AND i.verb = 'move' AND i.state IN ('queued', 'sending', 'uncertain'))
+            AND (NOT EXISTS (SELECT 1 FROM remotes rm WHERE rm.account = threads.account)
+                OR EXISTS (SELECT 1 FROM streams st WHERE st.account = threads.account))
+            AND EXISTS (SELECT 1 FROM thread_empty e WHERE e.account = threads.account AND e.thread = threads.id AND e.emptied_ms > 0 AND e.emptied_ms < ?1
+                AND NOT EXISTS (SELECT 1 FROM streams st WHERE st.account = threads.account AND (st.resetting = 1 OR coalesce(st.synced_ms, 0) < e.emptied_ms)))",
             [.Int(cutoff)])?
         r.threads += prune_changes(db)
     }

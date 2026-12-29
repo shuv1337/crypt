@@ -484,16 +484,26 @@ priv const wi_HEAD_OF_LINE: str = "AND NOT EXISTS (
     WHERE e.rid = i.rid AND e.id < i.id AND e.state IN ('queued', 'sending', 'uncertain')
 )"
 
+/// Excludes any single op carrying >50 queued trash or move-to-trash intents so background sync
+/// holds the destructive burst for explicit review without stalling unrelated intents.
+priv const wi_NOT_MASS_TRASH: str = "AND i.op NOT IN (
+    SELECT i2.op FROM intents i2
+    LEFT JOIN places p2 ON p2.account = i2.account AND p2.key = i2.dest
+    WHERE i2.account = i.account AND i2.state = 'queued'
+        AND (i2.verb = 'trash' OR (i2.verb = 'move' AND p2.role = 'trash'))
+    GROUP BY i2.op HAVING count(*) > 50
+)"
+
 /// Count of unblocked queued intents for `account` with `created_ms <= cutoff_ms` (capped at
 /// `max_count`) and the oldest unblocked queued intent's `created_ms`, if any.
 pub fn intents_ripe_summary(mut db: sqlite.Db, account: str, cutoff_ms: u64, max_count: u64) -> (u64, Option<u64>)
     needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
     let raw = find_int(mut db, "SELECT count(*) FROM intents i
-        WHERE i.account = ?1 AND i.state = 'queued' AND i.created_ms <= ?2 ${wi_HEAD_OF_LINE}",
+        WHERE i.account = ?1 AND i.state = 'queued' AND i.created_ms <= ?2 ${wi_HEAD_OF_LINE} ${wi_NOT_MASS_TRASH}",
         [.Text(account.clone()), .UInt(cutoff_ms)])? ?? 0
     let count = if raw <= 0 { 0u64 } else { std.num.min<u64>(raw.to_u64(), max_count) }
     let oldest_i = find_int(mut db, "SELECT min(i.created_ms) FROM intents i
-        WHERE i.account = ?1 AND i.state = 'queued' ${wi_HEAD_OF_LINE}",
+        WHERE i.account = ?1 AND i.state = 'queued' ${wi_HEAD_OF_LINE} ${wi_NOT_MASS_TRASH}",
         [.Text(account.clone())])?
     let oldest: Option<u64> = if oldest_i is .Some(ms) && ms > 0 { .Some(ms.to_u64()) } else { .None }
     (count, oldest)
@@ -503,7 +513,7 @@ priv fn wi_next_rows(mut db: sqlite.Db, account: str, limit: u64, max_created_ms
     let rows: Vec<wi_IntentRow> = []
     let st = db.prepare("SELECT i.id, i.op, i.cid, i.undo, i.verb, i.dest, i.state, i.attempt
         FROM intents i
-        WHERE i.account = ?1 AND i.state = 'queued' AND (?3 = 0 OR i.created_ms <= ?3)
+        WHERE i.account = ?1 AND i.state = 'queued' AND (?3 = 0 OR (i.created_ms <= ?3 ${wi_NOT_MASS_TRASH}))
             ${wi_HEAD_OF_LINE}
         ORDER BY i.id ASC LIMIT ?2")?
     defer { let _ = try st.close() }

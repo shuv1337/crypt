@@ -125,6 +125,16 @@ priv fn receive_mail(mut p: Pump, mut s: Shell, event: MailEvent) needs { Native
     }
 }
 
+priv fn pump_try_initial_pull(mut p: Pump, mut s: Shell, tx: std.sync.Sink<Work>) {
+    if s.native.initial_pulls.len() == 0 { return }
+    let acct = s.native.initial_pulls[0].clone()
+    match tx.try_send(Work.InitialPull { account: acct }) {
+        .Ok(_) => { let _ = try s.native.initial_pulls.remove(0) }
+        .Err(.Closed) => { p.fault = "Closed" }
+        .Err(.Full) => ()
+    }
+}
+
 fn pump(mut p: Pump, mut s: Shell, mut w: ui.Scene<Act>, tx: std.sync.Sink<Work>,
              ro_tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, blocking: bool) -> bool needs { NativeDesktop, NativeKeychain } {
     if p.fault == "Offline" && !p.waiting && s.net.queue.len() > 0 && !blocking {
@@ -170,6 +180,13 @@ fn pump(mut p: Pump, mut s: Shell, mut w: ui.Scene<Act>, tx: std.sync.Sink<Work>
             continue
         }
         if !p.waiting {
+            if s.native.auto_sync_dirty && p.fault.len() == 0 {
+                match tx.try_send(Work.SetAutoSync { on: s.prefs.auto_sync }) {
+                    .Ok(_) => { s.native.auto_sync_dirty = false; continue }
+                    .Err(.Full) => return !blocking
+                    .Err(.Closed) => { p.fault = "Closed"; continue }
+                }
+            }
             // An attachment's move that no longer fits the draft as it stands is put away
             // here, unsent, before anything is asked (files.blood).
             if reorder_lapsed(mut s) { w.invalidate(); continue }
@@ -212,6 +229,13 @@ fn pump(mut p: Pump, mut s: Shell, mut w: ui.Scene<Act>, tx: std.sync.Sink<Work>
                 Work.Import { path }
             } else {
                 let .Some(json) = pop_request(mut s) else {
+                    // Dispatch a one-shot initial pull (when auto_sync is off) after queued UI refreshes drain.
+                    if !blocking && !p.checking && p.fault == "" && !s.setup.open && !s.net.down && s.dir.network != "Offline" {
+                        if s.native.initial_pulls.len() > 0 {
+                            pump_try_initial_pull(mut p, mut s, tx)
+                            return true
+                        }
+                    }
                     // Dispatch background autosync here (before returning idle) without setting
                     // `p.waiting`, so user commands stay decoupled from periodic checks.
                     if !blocking && !p.checking && p.fault == "" && s.automatic &&

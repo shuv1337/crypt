@@ -274,7 +274,7 @@ pub fn GmailLink.draft_save(mut l: GmailLink, token: str, message: [u8], thread:
         .Some(p) => .DraftUpdate { id: p.draft.clone(), message: move bytes, thread: thread.clone() },
         .None => .DraftCreate { message: move bytes, thread: thread.clone() },
     }
-    let reply: http.FetchReply = try {
+    let reply: http.Reply = try {
         l.call(token, call)?
     } catch {
         ProviderError.Uncertain => return .Uncertain,
@@ -298,7 +298,7 @@ pub fn GmailLink.draft_remove(mut l: GmailLink, token: str, copy: GmailDraftCopy
         .Changed => return .Changed,
         .Same => (),
     }
-    let reply: http.FetchReply = try {
+    let reply: http.Reply = try {
         l.call(token, .DraftDelete(copy.draft.clone()))?
     } catch {
         ProviderError.Uncertain => return .Uncertain,

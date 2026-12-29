@@ -1,0 +1,331 @@
+/// Adding a Proton Mail Bridge account, from the address to the saved sign-in, against a
+/// scripted Bridge. No socket is opened, and the only secret file is the test's own.
+namespace crypt
+
+const BRIDGE_PIN: str = "2f4b2d302c000e26989f6c1938e03a9001a7892e3f352f78455e5ed97c7b0043"
+const OTHER_PIN: str = "e8df0d82cb9236227027c6b689a7fcc31948b5d3abf29a1203ada09d341efab4"
+
+priv struct BridgeState {
+    pin: str = ""
+    out: str = ""
+    heard: str = ""
+    tag: str = ""
+    smtp: bool = false
+}
+
+priv service BridgeScript {
+    fn show(pin: str)
+    fn pin() -> str
+    fn begin(smtp: bool)
+    fn greet()
+    fn hear(line: str)
+    fn answer() -> str
+    fn heard() -> str
+}
+
+priv fn bridge_reply(mut b: BridgeState, line: str) {
+    b.heard.push(line)
+    if b.smtp {
+        if line.starts_with("EHLO") { b.out.push("250-bridge\r\n250 AUTH PLAIN\r\n") }
+        else if line.starts_with("AUTH") { b.out.push("235 ok\r\n") }
+        else { b.out.push("221 bye\r\n") }
+        return
+    }
+    let space = std.bytes.find_byte(line, 0, line.len(), ' ')
+    if space == line.len() {
+        // The password, after the server's go-ahead.
+        b.out.push("${b.tag} OK signed in\r\n")
+        return
+    }
+    let tag = line[0..space].clone()
+    let words = line[space + 1..line.len()]
+    b.tag = tag.clone()
+    if words.starts_with("AUTHENTICATE") { b.out.push("+ \r\n"); return }
+    if words.starts_with("CAPABILITY") { b.out.push("* CAPABILITY IMAP4rev1 AUTH=PLAIN IDLE UIDPLUS MOVE\r\n") }
+    if words.starts_with("LIST") { b.out.push("* LIST (\\HasNoChildren) \"/\" INBOX\r\n") }
+    if words.starts_with("SELECT") || words.starts_with("EXAMINE") {
+        b.out.push("* FLAGS (\\Seen)\r\n* 0 EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY 7] ok\r\n* OK [UIDNEXT 1] ok\r\n")
+    }
+    if words.starts_with("UID SEARCH") { b.out.push("* SEARCH\r\n") }
+    if words.starts_with("LOGOUT") { b.out.push("* BYE\r\n") }
+    b.out.push("${tag} OK done\r\n")
+}
+
+priv layer BridgeScripted: BridgeScript {
+    let state: std.sync.Shared<std.sync.Mutex<BridgeState>> = std.sync.Shared.new_mutex<BridgeState>(BridgeState {})
+    fn show(pin: str) { state.with_mutex(|mut b: BridgeState| { b.pin = pin.clone() }) }
+    fn pin() -> str { state.with_mutex(|mut b: BridgeState| -> str { b.pin.clone() }) }
+    fn begin(smtp: bool) { state.with_mutex(|mut b: BridgeState| { b.smtp = smtp; b.out = "" }) }
+    fn greet() { state.with_mutex(|mut b: BridgeState| { b.out.push("* OK [CAPABILITY IMAP4rev1 AUTH=PLAIN] ready\r\n") }) }
+    fn hear(line: str) { state.with_mutex(|mut b: BridgeState| { bridge_reply(mut b, line) }) }
+    fn answer() -> str { state.with_mutex(|mut b: BridgeState| -> str { std.mem.take(mut b.out) }) }
+    fn heard() -> str { state.with_mutex(|mut b: BridgeState| -> str { std.mem.take(mut b.heard) }) }
+}
+
+/// Bridge as the transport reports it: only by STARTTLS, only with its own certificate.
+priv layer BridgeWire: provider.MailWire needs { BridgeScript } {
+    fn open(host: str, port: u16, timeout_ms: u64) -> u64 fails { provider.WireFault } {
+        if host != "imap.example.com" || port != 993 { fail .Invalid }
+        BridgeScript.begin(false)
+        BridgeScript.greet()
+        1
+    }
+    fn open_smtp_starttls(host: str, port: u16, timeout_ms: u64) -> u64 fails { provider.WireFault } { fail .Invalid }
+    fn open_loopback(server: provider.MailServer, start: provider.WireStart, timeout_ms: u64) -> u64 fails { provider.WireFault } {
+        if !provider.wire_pin_valid(server.pin) || server.pin != BridgeScript.pin() { fail .Tls }
+        if !(start == .Imap && server.port == 1143) && !(start == .Smtp && (server.port == 1025 || server.port == 587)) { fail .Timeout }
+        BridgeScript.begin(start == .Smtp)
+        1
+    }
+    fn loopback_pin(server: provider.MailServer, start: provider.WireStart, timeout_ms: u64) -> str fails { provider.WireFault } {
+        BridgeScript.pin()
+    }
+    fn write(conn: u64, bytes: [u8], timeout_ms: u64) fails { provider.WireFault } {
+        let text = std.text.from_utf8_slice(bytes) ?? ""
+        let from: u64 = 0
+        for i in 0..text.len() {
+            if text.byte(i) != '\n' || i == 0 { continue }
+            BridgeScript.hear(text[from..i - 1].clone())
+            from = i + 1
+        }
+    }
+    fn read(conn: u64, max: u64, timeout_ms: u64) -> Vec<u8> fails { provider.WireFault } {
+        let out: Vec<u8> = []
+        out.push_bytes(BridgeScript.answer())
+        out
+    }
+    fn close(conn: u64) {}
+}
+
+priv fn bridge_secret() -> SetupSecret {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes("bridge-pass")
+    SetupSecret { bytes }
+}
+
+priv fn bridge_lookup(address: str, smtp: bool) -> Option<SetupFound> {
+    let out = post.Out.new()
+    post.dc_write_discovery(mut out, post.dc_discovery(address))
+    setup_found(json_value("{\"discovery\":${out.finish()}}"), address, smtp)
+}
+
+test "a Proton address is offered its Bridge, and a server name is still a name" {
+    let guide = setup_guide("mira@proton.me", false)
+    assert guide.method == .Bridge && guide.host == "127.0.0.1" && guide.port == 1143
+    let sending = setup_guide("mira@proton.me", true)
+    assert sending.method == .Bridge && sending.port == 1025
+    let .Some(imap) = bridge_lookup("mira@proton.me", false) else { assert false; return }
+    assert imap.host == "127.0.0.1" && imap.port == 1143 && imap.user == "mira@proton.me"
+    let .Some(smtp) = bridge_lookup("mira@proton.me", true) else { assert false; return }
+    assert smtp.host == "127.0.0.1" && smtp.port == 1025
+    // Non-loopback SMTP 587 STARTTLS is allowed, while non-loopback IMAP STARTTLS and
+    // non-587 SMTP STARTTLS stay refused.
+    let icloud = setup_guide("mira@icloud.com", true)
+    assert icloud.host == "smtp.mail.me.com" && icloud.port == 587
+    let .Some(icloud_smtp) = bridge_lookup("mira@icloud.com", true) else { assert false; return }
+    assert icloud_smtp.host == "smtp.mail.me.com" && icloud_smtp.port == 587
+    let remote_bad = json_value("{\"discovery\":{\"address\":\"mira@example.com\",\"imap\":[{\"host\":\"imap.example.com\",\"port\":1143,\"security\":\"Starttls\",\"username\":\"Address\"}],\"smtp\":[{\"host\":\"smtp.example.com\",\"port\":1025,\"security\":\"Starttls\",\"username\":\"Address\"}]}}")
+    assert setup_found(remote_bad, "mira@example.com", false) is .None
+    assert setup_found(remote_bad, "mira@example.com", true) is .None
+    let local_587 = json_value("{\"discovery\":{\"address\":\"mira@proton.me\",\"smtp\":[{\"host\":\"localhost\",\"port\":587,\"security\":\"Starttls\",\"username\":\"Address\"}]}}")
+    let .Some(l587) = setup_found(local_587, "mira@proton.me", true) else { assert false; return }
+    assert l587.host == "localhost" && l587.port == 587
+    for host in ["127.0.0.1", "::1", "localhost", "imap.example.com"] { assert setup_host_problem(host) == "" }
+    for host in ["127.0.0.2", "192.168.1.10", "nas"] { assert setup_host_problem(host) != "" }
+}
+
+test "a Bridge account is added, sends, comes back after a restart and holds to its certificate" {
+    provide { std.sys.Host, sqlite.SqliteSys, NativeKeychain, BridgeScripted, BridgeWire } {
+        let dir = std.r#test.TempDir.with_prefix("bridge")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let profile = dir.path().clone()
+        assert kc_set_secret_file("${profile}/secrets.json")
+        defer { let _ = kc_set_secret_file("") }
+        kc_set_policy(.Write)
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        let logins: Vec<SignIn> = []
+        let address = "mira@proton.me"
+        let account = login_account("imap", "127.0.0.1", 1143, address, address)
+
+        BridgeScript.show(BRIDGE_PIN)
+        let reading = SetupEntry { ticket: 1, address: address.clone(), host: "127.0.0.1", port: 1143, username: address.clone(), secret: bridge_secret() }
+        assert word(json_value(setup_connect(mut db, mut logins, profile, false, move reading)), "reading") == account
+        assert logins.len() == 1 && logins[0].pin == BRIDGE_PIN
+        let .Some(saved) = post.account_remote(mut db, account)? else { assert false; return }
+        assert saved.imap.security == .StartTls
+        assert BridgeScript.heard().contains("AUTHENTICATE PLAIN")
+
+        let sending = SetupEntry { ticket: 2, rejoin: account.clone(), smtp: true, address: address.clone(), host: "127.0.0.1", port: 1025,
+            username: address.clone(), secret: bridge_secret() }
+        assert word(json_value(setup_connect(mut db, mut logins, profile, false, move sending)), "sending") == account
+        assert logins[0].send
+
+        let (restored, blocked) = kc_load_all_sessions(mut db, profile, false)
+        assert blocked.len() == 0 && restored.len() == 1
+        assert restored[0].pin == BRIDGE_PIN && restored[0].send && restored[0].smtp_port == 1025
+
+        // Something else answers on Bridge's port: it is told nothing, signed in to or not.
+        BridgeScript.show(OTHER_PIN)
+        let _ = BridgeScript.heard()
+        let again = SetupEntry { ticket: 3, rejoin: account.clone(), address: address.clone(), host: "127.0.0.1", port: 1143, username: address.clone(), secret: bridge_secret() }
+        assert setup_connect(mut db, mut restored, profile, false, move again) == "{\"err\":\"Pin\"}"
+        let refused = try { let _ = transfer_mail(mut db, restored[0], true)?; false } catch {
+            provider.ProviderError.Tls => true
+            _ => false
+        }
+        assert refused
+        assert BridgeScript.heard() == ""
+
+        // Signing out keeps the account and clears the saved pin; re-signing in trusts the new cert.
+        let ask = ChangeRequest { account: account.clone(), ticket: 1, login: restored[0].window_ticket, leaving: true, choice: .SignOut }
+        let out_ans = local_changes(mut db, mut restored, ask)
+        assert out_ans == "{\"ok\":{\"MailboxChanges\":{}}}"
+        kc_on_sign_out(mut db, profile, account, true)
+        assert restored.len() == 0
+        assert post.account_remote(mut db, account)? is .Some(_)
+        let recalled_imap = json_value(setup_recall(mut db, account, false))
+        let .Some(ri) = setup_found(field(field(recalled_imap, "ok"), "DiscoveredAccount"), address, false) else { assert false; return }
+        assert ri.host == "127.0.0.1" && ri.port == 1143 && ri.saved
+        let retrust = SetupEntry { ticket: 4, rejoin: account.clone(), address: address.clone(), host: "127.0.0.1", port: 1143, username: address.clone(), secret: bridge_secret() }
+        assert word(json_value(setup_connect(mut db, mut restored, profile, false, move retrust)), "reading") == account
+        assert restored.len() == 1 && restored[0].pin == OTHER_PIN
+        assert !post.has_row(mut db, "SELECT 1 FROM inbox_trouble WHERE account=?1", [.Text(account.clone())])?
+
+        // Non-TOFU pin check and sync refuse a missing pin as a certificate error without pinning.
+        let _ = BridgeScript.heard()
+        let missing = restored[0].clone()
+        missing.pin = ""
+        let no_tofu = try { let _ = login_pin(mut missing, false, false)?; false } catch {
+            provider.ProviderError.Tls => true
+            _ => false
+        }
+        assert no_tofu && missing.pin == ""
+        let sync_refused = try { let _ = transfer_mail(mut db, missing, true)?; false } catch {
+            provider.ProviderError.Tls => true
+            _ => false
+        }
+        assert sync_refused && BridgeScript.heard() == ""
+        post.sync_outcome(mut db, account, "", wall_ms())?
+
+        // Unreadable keychain policy refuses to replace an existing account's pin unseen.
+        let empty_logins: Vec<SignIn> = []
+        kc_set_policy(.None)
+        let blind = SetupEntry { ticket: 5, rejoin: account.clone(), address: address.clone(), host: "127.0.0.1", port: 1143, username: address.clone(), secret: bridge_secret() }
+        assert setup_connect(mut db, mut empty_logins, profile, false, move blind) == "{\"err\":\"Keychain\"}"
+        kc_set_policy(.Write)
+
+        // A saved sign-in from before there were pins (or with a malformed pin) is never loaded
+        // automatically and surfaces as a Certificate error until the user re-signs in.
+        let .Ok { value: old } = kc_load_silent(profile, account) else { assert false; return }
+        let .Some(remote) = post.account_remote(mut db, account)? else { assert false; return }
+        old.pin = "NOT-A-PIN"
+        assert autosync_sign_in_from_secret(old, remote) is .None
+        old.pin = ""
+        assert autosync_sign_in_from_secret(old, remote) is .None
+        assert kc_save(profile, old)
+        let (unpinned, _) = kc_load_all_sessions(mut db, profile, false)
+        assert unpinned.len() == 0
+        let auto_logins: Vec<SignIn> = []
+        let _ = autosync_load_sessions(mut db, mut auto_logins, profile, false)?
+        assert auto_logins.len() == 0
+        assert post.has_row(mut db, "SELECT 1 FROM inbox_trouble WHERE account=?1 AND kind='Certificate'", [.Text(account.clone())])?
+
+        // Explicit interactive re-sign-in recovers a migrated/unpinned account without losing it.
+        BridgeScript.show(BRIDGE_PIN)
+        let migrate = SetupEntry { ticket: 6, rejoin: account.clone(), address: address.clone(), host: "127.0.0.1", port: 1143, username: address.clone(), secret: bridge_secret() }
+        assert word(json_value(setup_connect(mut db, mut auto_logins, profile, false, move migrate)), "reading") == account
+        assert auto_logins.len() == 1 && auto_logins[0].pin == BRIDGE_PIN
+        assert !post.has_row(mut db, "SELECT 1 FROM inbox_trouble WHERE account=?1", [.Text(account.clone())])?
+
+        // A saved malformed non-empty pin is refused at startup and on non-TOFU reconnect,
+        // yet remains recoverable via explicit interactive sign-in (since Sign out is hidden).
+        let .Ok { value: bad_sec } = kc_load_silent(profile, account) else { assert false; return }
+        bad_sec.pin = "NOT-A-PIN"
+        assert kc_save(profile, bad_sec)
+        let bad_login = auto_logins[0].clone()
+        bad_login.pin = "NOT-A-PIN"
+        let bad_no_tofu = try { let _ = login_pin(mut bad_login, false, false)?; false } catch {
+            provider.ProviderError.Tls => true
+            _ => false
+        }
+        assert bad_no_tofu && bad_login.pin == "NOT-A-PIN"
+        let bad_auto: Vec<SignIn> = []
+        let _ = autosync_load_sessions(mut db, mut bad_auto, profile, false)?
+        assert bad_auto.len() == 0
+        assert post.has_row(mut db, "SELECT 1 FROM inbox_trouble WHERE account=?1 AND kind='Certificate'", [.Text(account.clone())])?
+        let recover_bad = SetupEntry { ticket: 7, rejoin: account.clone(), address: address.clone(), host: "127.0.0.1", port: 1143, username: address.clone(), secret: bridge_secret() }
+        assert word(json_value(setup_connect(mut db, mut bad_auto, profile, false, move recover_bad)), "reading") == account
+        assert bad_auto.len() == 1 && bad_auto[0].pin == BRIDGE_PIN
+        let .Ok { value: fixed_sec } = kc_load_silent(profile, account) else { assert false; return }
+        assert fixed_sec.pin == BRIDGE_PIN
+
+        // A migrated Bridge account with a legacy (non-hash) ID can rejoin IMAP and set up SMTP.
+        let legacy_id = "legacy-proton-1"
+        let legacy_addr = "sam@proton.me"
+        let legacy_remote = post.Remote {
+            account: legacy_id.clone(),
+            kind: .Imap,
+            address: legacy_addr.clone(),
+            imap: post.Endpoint { host: "127.0.0.1", port: 1143, security: .StartTls, user: legacy_addr.clone() },
+        }
+        let _ = post.account_put(mut db, legacy_remote, wall_ms())?
+        let legacy_recall = json_value(setup_recall(mut db, legacy_id, false))
+        let legacy_found = setup_found(field(field(legacy_recall, "ok"), "DiscoveredAccount"), legacy_addr, false)
+        assert legacy_found is .Some(_)
+        let ui_s = Shell {}
+        ui_s.setup.offered = true
+        ui_s.dir.accounts.push(Account { id: legacy_id.clone(), address: legacy_addr.clone(), imap: true })
+        setup_rejoin(mut ui_s, legacy_id)
+        setup_looked(mut ui_s, legacy_addr, legacy_found)
+        setup_next(mut ui_s)
+        assert ui_s.setup.step is .Asking && ui_s.setup.entry.rejoin == legacy_id
+        let legacy_logins: Vec<SignIn> = []
+        let legacy_in = SetupEntry { ticket: 8, rejoin: legacy_id.clone(), address: legacy_addr.clone(), host: "127.0.0.1", port: 1143, username: legacy_addr.clone(), secret: bridge_secret() }
+        assert word(json_value(setup_connect(mut db, mut legacy_logins, profile, false, move legacy_in)), "reading") == legacy_id
+        assert legacy_logins.len() == 1 && legacy_logins[0].account == legacy_id && legacy_logins[0].pin == BRIDGE_PIN
+        let legacy_smtp = SetupEntry { ticket: 9, rejoin: legacy_id.clone(), smtp: true, address: legacy_addr.clone(), host: "127.0.0.1", port: 1025, username: legacy_addr.clone(), secret: bridge_secret() }
+        assert word(json_value(setup_connect(mut db, mut legacy_logins, profile, false, move legacy_smtp)), "sending") == legacy_id
+        assert legacy_logins[0].send
+
+        // Rejoining remote IMAP without a live session preserves a saved loopback SMTP pin.
+        let hyb_addr = "lee@example.com"
+        let hyb_id = login_account("imap", "imap.example.com", 993, hyb_addr, hyb_addr)
+        let hyb_logins: Vec<SignIn> = []
+        BridgeScript.show(BRIDGE_PIN)
+        let hyb_in = SetupEntry { ticket: 10, address: hyb_addr.clone(), host: "imap.example.com", port: 993, username: hyb_addr.clone(), secret: bridge_secret() }
+        assert word(json_value(setup_connect(mut db, mut hyb_logins, profile, false, move hyb_in)), "reading") == hyb_id
+        let hyb_smtp = SetupEntry { ticket: 11, rejoin: hyb_id.clone(), smtp: true, address: hyb_addr.clone(), host: "127.0.0.1", port: 1025, username: hyb_addr.clone(), secret: bridge_secret() }
+        assert word(json_value(setup_connect(mut db, mut hyb_logins, profile, false, move hyb_smtp)), "sending") == hyb_id
+        let hyb_fresh: Vec<SignIn> = []
+        let hyb_rejoin = SetupEntry { ticket: 12, rejoin: hyb_id.clone(), address: hyb_addr.clone(), host: "imap.example.com", port: 993, username: hyb_addr.clone(), secret: bridge_secret() }
+        assert word(json_value(setup_connect(mut db, mut hyb_fresh, profile, false, move hyb_rejoin)), "reading") == hyb_id
+        let .Ok { value: hyb_sec } = kc_load_silent(profile, hyb_id) else { assert false; return }
+        assert hyb_sec.pin == BRIDGE_PIN && hyb_fresh[0].pin == BRIDGE_PIN
+        BridgeScript.show(OTHER_PIN)
+        let hyb_smtp_again = SetupEntry { ticket: 13, rejoin: hyb_id.clone(), smtp: true, address: hyb_addr.clone(), host: "127.0.0.1", port: 1025, username: hyb_addr.clone(), secret: bridge_secret() }
+        assert setup_connect(mut db, mut hyb_fresh, profile, false, move hyb_smtp_again) == "{\"err\":\"Pin\"}"
+    }
+}
+
+test "pin mismatch copy directs sign-out and re-sign-in without removing the account" {
+    let s = Shell {}
+    s.setup.open = true
+    s.setup.step = .Asking
+    s.setup.waiting = 7
+    setup_finish(mut s, 7, "{\"err\":\"Pin\"}")
+    let lower = std.text.ascii_lower_str(s.setup.problem)
+    assert lower.contains("sign out") && lower.contains("sign in again")
+    assert !lower.contains("remove") && !lower.contains("delete")
+
+    // SMTP TLS / pin mismatch preserves a certificate-specific waiting reason instead of "unavailable",
+    // including while the held row is inside its future retry-backoff window.
+    let d = later_attempt(provider.ProviderError.Tls, 1000)
+    assert match d { .NotSent { reason, .. } => reason == "certificate", _ => false }
+    let held = OutItem { state: .Held, why: .Certificate, due_ms: 61_000 }
+    let clk = Clock { now_ms: 1_000 }
+    assert og_phase(held, clk.now_ms) == OutPhase.Hold
+    assert outbox_status(held, clk, []).contains("certificate")
+    assert om_brief(held, clk, []).contains("certificate")
+}

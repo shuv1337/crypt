@@ -187,7 +187,7 @@ pub fn gmail_message_id_call(message_id: str) -> GmailCall fails { ProviderError
 }
 
 /// Fold a `messages.list` reply into unique message IDs capped by `call`'s `max`.
-pub fn gmail_found(call: GmailCall, reply: http.FetchReply) -> GmailFound fails { ProviderError } {
+pub fn gmail_found(call: GmailCall, reply: http.Reply) -> GmailFound fails { ProviderError } {
     let cap: u64 = match call {
         .List { max, .. } => if max == 0 { 1 } else { max.to_u64() },
         _ => fail .Protocol,

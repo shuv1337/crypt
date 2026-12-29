@@ -140,7 +140,7 @@ fn snip_live(s: Shell) -> Option<SnipTrigger> {
     if scribe.composing(s.draft.body) { return .None }
     let sel = s.draft.body.sel
     if sel.anchor != sel.caret { return .None }
-    let .Some(t) = snip_trigger(s.draft.body.doc.text, sel.caret) else { return .None }
+    let .Some(t) = snip_trigger(s.draft.body.doc.text(), sel.caret) else { return .None }
     if s.snip.hidden is .Some(at) {
         if at == t.start && s.snip.hidden_typed == t.typed { return .None }
     }
@@ -164,7 +164,7 @@ fn snip_put_in(mut s: Shell, index: u64) {
     // Words an input method is still composing are its own: nothing goes in over them.
     if scribe.composing(s.draft.body) { return }
     let range = s.draft.body.sel
-    let found = snip_trigger(s.draft.body.doc.text, range.caret)
+    let found = snip_trigger(s.draft.body.doc.text(), range.caret)
     if found is .Some(t) { range.anchor = t.start }
     let filled = snip_fill(s.prefs.snippets[index].text, snip_recipient_name(s.draft.to.value))
     // A snippet that says nothing still takes its trigger away.
@@ -178,7 +178,7 @@ fn snip_put_in(mut s: Shell, index: u64) {
 fn snip_unhide(mut s: Shell) {
     let .Some(at) = s.snip.hidden else { return }
     if s.draft.open && s.snip.draft == snip_draft_key(s) {
-        if snip_trigger(s.draft.body.doc.text, s.draft.body.sel.caret) is .Some(t) {
+        if snip_trigger(s.draft.body.doc.text(), s.draft.body.sel.caret) is .Some(t) {
             if t.start == at && t.typed == s.snip.hidden_typed { return }
         }
     }

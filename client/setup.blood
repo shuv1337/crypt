@@ -64,8 +64,7 @@ pub struct SetupEntry {
     rejoin: str = ""
     smtp: bool = false
     address: str = ""
-    /// A DNS name as the transport takes it (`provider.wire_host`), dialed with TLS from the
-    /// first byte on `port`.
+    /// A name as the transport takes it (`provider.mail_host`), dialed on `port`.
     host: str = ""
     port: u16 = 993
     username: str = ""
@@ -343,11 +342,16 @@ fn setup_submit_server(mut s: Shell) {
         setup_say(mut s, user_why, .User)
         return
     }
-    let .Some(host) = provider.wire_host(std.text.trim(s.setup.host.value)) else { return }
+    let .Some(host) = provider.mail_host(std.text.trim(s.setup.host.value)) else { return }
     let .Some(port) = setup_port(s.setup.port.value) else { return }
     let username = std.text.trim(s.setup.user.value)
     let address = std.text.trim(s.setup.address.value)
     s.setup.entry.secret.wipe()
+    if !s.setup.smtp && s.setup.rejoin != "" && !s.setup.bound_server &&
+        s.setup.rejoin != login_account("imap", host, port, username, address) {
+        s.setup.problem = "Couldn’t match this account to its saved server."
+        return
+    }
     s.setup.entry = SetupEntry { address, host, port, username, rejoin: s.setup.rejoin.clone(), smtp: s.setup.smtp }
     setup_lock(mut s, true)
     s.setup.problem = ""
@@ -432,6 +436,7 @@ pub fn setup_looked(mut s: Shell, address: str, found: Option<SetupFound>) {
         if !s.setup.smtp && s.setup.rejoin != "" { s.setup.problem = "Couldn’t read the saved server. Open this account again." }
         return
     }
+    if !s.setup.smtp && s.setup.rejoin != "" && f.saved { s.setup.bound_server = true }
     if !s.setup.host_typed && s.setup.host.value == "" { s.setup.host.set(f.host) }
     if !s.setup.port_typed { s.setup.port.set("${f.port}") }
     if !s.setup.user_typed { s.setup.user.set(f.user) }
@@ -522,7 +527,23 @@ pub fn setup_finish(mut s: Shell, ticket: u64, result: str) {
             s.prefs_open = false
         }
         red_refresh(mut s)
-        if here {
+        if reading != "" {
+            if s.prefs.auto_sync {
+                s.automatic = true
+                s.next_incoming = 1
+            } else {
+                if !s.native.initial_pulls.contains(reading) { s.native.initial_pulls.push(reading.clone()) }
+            }
+        }
+        let saved = !(field(reply, "saved") is .Bool { value: false })
+        if !saved {
+            let msg = if reading == "" {
+                "Sending enabled, but could not finish saving credentials for next launch."
+            } else {
+                "Signed in, but could not finish saving credentials for next launch."
+            }
+            s.say(msg, .Warn, "", .Nothing, 8000)
+        } else if here {
             if google {
                 s.say(if rejoined { "Signed in with Google" } else { "Google account added" }, .Quiet, "", .Nothing, 4000)
             } else if microsoft {
@@ -554,6 +575,8 @@ pub fn setup_finish(mut s: Shell, ticket: u64, result: str) {
         "Redeem" => "Couldn’t finish Google sign-in. Try again."
         "Cancelled" => "Sign-in cancelled."
         "Tls" => "Couldn’t verify this server’s certificate."
+        "Pin" => "This server’s certificate changed. Check your local mail bridge, then sign out in Settings and sign in again."
+        "Keychain" => "Couldn’t read your system keychain. Unlock it and try again."
         "Offline" => "Couldn’t connect. Check the server and your network."
         "Limited" => "Connect to an unrestricted network or allow downloads in Settings."
         "Full" => "This window already has 32 signed-in accounts."

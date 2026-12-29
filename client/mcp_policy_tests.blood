@@ -30,6 +30,16 @@ test "agent_check_tier, hold clamping, and scope parsing enforce bounds" {
     assert agent_hold_ms(AgentPolicy { send_hold_ms: std.u64.MAX }) == AGENT_HOLD_MAX_MS
     let .Some(parsed_big) = agent_parse_one("c", json_value("{\"send_hold_ms\":18446744073709551615,\"send\":true}")) else { assert false; return }
     assert parsed_big.send_hold_ms == AGENT_HOLD_MAX_MS && parsed_big.allow_send
+    // Long existing holds (e.g. 15 min) are preserved rather than clamped to 5 min.
+    let .Some(parsed_long) = agent_parse_one("c", json_value("{\"send_hold_ms\":900000,\"send\":true}")) else { assert false; return }
+    assert parsed_long.send_hold_ms == 900_000 && agent_hold_ms(parsed_long) == 900_000
+    // Overflow above u64::MAX clamps to AGENT_HOLD_MAX_MS instead of shortening to 10s.
+    let .Some(parsed_ovf) = agent_parse_one("c", json_value("{\"send_hold_ms\":99999999999999999999999}")) else { assert false; return }
+    assert parsed_ovf.send_hold_ms == AGENT_HOLD_MAX_MS
+    // Cross-platform parent/leaf split honors backslashes on Windows.
+    assert fs_split_parent_leaf_for("C:\\prof\\agents.json", true) == ("C:\\prof", "agents.json")
+    assert fs_split_parent_leaf_for("C:\\mail.sqlite3", true) == ("C:\\", "mail.sqlite3")
+    assert fs_split_parent_leaf_for("export.vcf", true) == ("", "export.vcf")
 
     assert agent_parse_scope_arg("all") is .Some(.All)
     assert agent_parse_scope_arg("[\"all\"]") is .Some(.All)
@@ -54,6 +64,9 @@ test "agent_scope_allows fails closed on empty targets and inspects @-prefixed m
     assert agent_scope_allows(scoped, "a")
     assert agent_scope_allows(scoped, "a:inbox")
     assert !agent_scope_allows(scoped, "a2")
+    assert agent_scope_allows_account(scoped, "a")
+    assert !agent_scope_allows_account(scoped, "a:private")
+    assert !agent_scope_allows_mailbox(scoped, "@live-account:a:private")
     assert agent_scope_allows(scoped, "b:inbox")
     assert !agent_scope_allows(scoped, "b")
     assert !agent_scope_allows(scoped, "b:sent")
@@ -111,6 +124,45 @@ test "agents.json fails closed on corrupt JSON or loose permissions without over
         assert fs_write_atomic_0600(path, "{\"scope\":{\"allowed_accounts\":[\"x\"]}}")
         let flat_obj = agent_get(dir, "default")
         assert !flat_obj.scope.is_all() && agent_scope_allows(flat_obj, "x") && !agent_scope_allows(flat_obj, "a")
+
+        // A keyed client map with a client literally named "scope" must NOT be misparsed as flat.
+        assert fs_write_atomic_0600(path, "{\"scope\":{\"scope\":[\"work\"]},\"assistant\":{\"scope\":[\"work\"]}}")
+        let asst = agent_get(dir, "assistant")
+        assert !asst.scope.is_all() && agent_scope_allows_account(asst, "work") && !agent_scope_allows_account(asst, "personal")
+        let sc_client = agent_get(dir, "scope")
+        assert !sc_client.scope.is_all() && agent_scope_allows_account(sc_client, "work")
+        assert agent_parse_legacy_flat(json_value("{\"scope\":{\"allow_send\":true}}")) is .None
+        assert agent_parse_legacy_flat(json_value("{\"send\":{\"allow_send\":true}}")) is .None
+        // Unsupported constraint keys, unknown flat keys, empty scope with scalar key, and duplicates fail closed.
+        for fail_closed in [
+            "{\"scope\":{\"allowed_accounts\":[\"a\"],\"exclude_queries\":[\"secret\"]}}",
+            "{\"scope\":{\"exclude_queries\":[\"secret\"]}}",
+            "{\"scope\":{}}",
+            "{\"scope\":{\"exclude_queries\":[\"secret\"]},\"assistant\":{\"scope\":[\"work\"]}}",
+            "{\"allow_send\":false,\"scope\":{}}",
+            "{\"scope\":[\"work\"],\"version\":1}",
+            "{\"scope\":[\"work\"],\"scope\":[\"work\"]}",
+        ] {
+            assert fs_write_atomic_0600(path, fail_closed)
+            let d = agent_get(dir, "default")
+            assert scope_empty(d.scope)
+        }
+
+        // Capacity cap (64) never evicts an existing restricted client.
+        let _ = try std.sys.Fs.remove(path)
+        assert agent_upsert(dir, AgentPolicy { id: "restricted-first", scope: .Only { ids: ["work"] }, seen_ms: 1 })
+        for ci in 1..AGENT_CLIENTS_MAX {
+            assert agent_upsert(dir, AgentPolicy { id: "c-${ci}", seen_ms: ci + 10 })
+        }
+        assert !agent_upsert(dir, AgentPolicy { id: "overflow-client", seen_ms: 999 })
+        let kept = agent_get(dir, "restricted-first")
+        assert !kept.scope.is_all() && agent_scope_allows_account(kept, "work") && !agent_scope_allows_account(kept, "personal")
+
+        // fs_write_new_0600 refuses to overwrite an existing file.
+        let out_f = "${dir}/export.vcf"
+        assert fs_write_new_0600(out_f, "first") is .Ok(())
+        assert match fs_write_new_0600(out_f, "second") { .Err(why) => why == "exists", .Ok(()) => false }
+        assert (std.sys.Fs.read_text(out_f) ?? "") == "first"
 
         // Non-0600 mode (0644) fails closed on Unix.
         if !std.os.windows() {

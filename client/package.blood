@@ -21,6 +21,9 @@ Package {
     } }
     deps: [
         Dep { name: "ui", allow_ffi: true }
+        Dep { name: "ui.doc" }
+        Dep { name: "ui.tokens" }
+        Dep { name: "motion" }
         Dep { name: "sqlite", allow_ffi: true }
         Dep { name: "depot", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "relay", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

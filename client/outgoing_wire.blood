@@ -99,6 +99,7 @@ fn ow_why(waiting: std.json.Value) -> OutWhy {
         "checking" => .Checking
         "offline" => .Offline
         "signIn" | "keychainWouldAsk" | "keychainBusy" => .SignIn
+        "certificate" => .Certificate
         "serverRefusing" => .Refusing
         "rateLimited" => .RateLimited
         "unavailable" => .Unavailable

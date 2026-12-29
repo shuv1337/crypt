@@ -141,13 +141,13 @@ fn in_prep_lines(mut e: Editor, mut sh: ui.Window, keep_scroll: bool) needs { ui
 
 /// One `ui.edit_step` over `e.doc.text` for grapheme and word movement or deletion.
 fn in_step(e: Editor, from: u64, dir: InDir, unit: ui.CaretUnit) -> u64 {
-    let bytes: [u8] = e.doc.text
+    let bytes: [u8] = e.doc.text()
     ui.edit_step(bytes, 0, bytes.len, from, dir is .Fwd, unit)
 }
 
 /// Document byte range `(start, end)` of the paragraph containing `pos`, excluding its `\n`.
 fn in_para(e: Editor, pos: u64) -> (u64, u64) {
-    let bytes: [u8] = e.doc.text
+    let bytes: [u8] = e.doc.text()
     let n = bytes.len
     let at = if pos > n { n } else { pos }
     let ps = at
@@ -159,7 +159,7 @@ fn in_para(e: Editor, pos: u64) -> (u64, u64) {
 
 /// Target document offset for `Option+Up` (`Back`) and `Option+Down` (`Fwd`) from `from`.
 fn in_para_step(e: Editor, from: u64, dir: InDir) -> u64 {
-    let bytes: [u8] = e.doc.text
+    let bytes: [u8] = e.doc.text()
     let n = bytes.len
     let (ps, pe) = in_para(e, from)
     if dir is .Back {
@@ -274,7 +274,7 @@ fn in_move_vert(mut e: Editor, dir: InDir, extend: bool, rows: u64) {
     if !down && line == 0 {
         pos = 0
     } else if down && line >= last_idx {
-        pos = e.doc.text.len()
+        pos = e.doc.len()
     } else {
         let target = if down {
             if rows >= last_idx - line { last_idx } else { line + rows }
@@ -294,7 +294,7 @@ fn in_move_vert(mut e: Editor, dir: InDir, extend: bool, rows: u64) {
 /// `Cmd+Up` and `Cmd+Down`: move or extend to the start or end of the document.
 fn in_move_doc_edge(mut e: Editor, dir: InDir, extend: bool) {
     let s = e.sel
-    let to = if dir is .Fwd { e.doc.text.len() } else { 0u64 }
+    let to = if dir is .Fwd { e.doc.len() } else { 0u64 }
     place(mut e, if extend { s.anchor } else { to }, to)
 }
 
@@ -380,7 +380,7 @@ fn in_word_at(e: Editor, hit: InHit) -> (u64, u64) {
     }
     let dpos = to_doc(e, vpos)
     let (ps, pe) = in_para(e, dpos)
-    let dbytes: [u8] = e.doc.text
+    let dbytes: [u8] = e.doc.text()
     let (lo, hi) = ui.edit_run(dbytes, ps, pe - ps, dpos - ps)
     (ps + lo, ps + hi)
 }
@@ -713,6 +713,6 @@ pub fn paste(mut e: Editor, mut sh: ui.Window, text: str) -> bool needs { ui.Win
 pub fn select_all(mut e: Editor) {
     let _ = unmark(mut e)
     e.ended_preedit = false
-    let n = e.doc.text.len()
+    let n = e.doc.len()
     place(mut e, 0, n)
 }

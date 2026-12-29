@@ -75,7 +75,7 @@ fn draw_dock(s: Shell, k: Look, m: Metrics, mut v: ui.View<Act>) {
     let st = float_style(k)
     paper.v_style(mut v, ui.Style {
         pad: ui.Insets.xy(DOCK_PAD, DOCK_PAD)
-        transition: .Curve(ui.motion.Spring { duration: 0.19, bounce: 0.0 })
+        transition: .Curve(motion.Spring { duration: 0.19, bounce: 0.0 })
         ..st
     })
     if s.picking() {

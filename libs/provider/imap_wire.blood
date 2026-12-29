@@ -755,6 +755,83 @@ fn imapw_parse_vanished(line: [u8], after_kw: u64) -> ImapResponse {
     .Vanished { earlier, uids }
 }
 
+fn imapw_skip_id_quoted_at(line: [u8], start: u64) -> Option<u64> {
+    if start >= line.len() || line[start] != '"' { return .None }
+    let i: u64 = start + 1
+    while i < line.len() {
+        let b: u8 = line[i]
+        if b == '\\' {
+            if i + 1 >= line.len() { return .None }
+            let esc: u8 = line[i + 1]
+            if esc != '"' && esc != '\\' { return .None }
+            i += 2
+        } else if b == '"' {
+            return .Some(i + 1)
+        } else if b == 0 || b == '\r' || b == '\n' || b >= 0x80 {
+            return .None
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+fn imapw_skip_id_literal(segs: Vec<ImapwSeg>, mut c: ImapwCursor) -> bool {
+    if c.seg >= segs.len() { return false }
+    if c.pos != segs[c.seg].line.len() { return false }
+    let .Some(bytes) = segs[c.seg].lit else { return false }
+    let n: u64 = bytes.len()
+    // RFC 3501 literal octets are CHAR8 (%x01-FF): CR/LF are valid, NUL is not.
+    if std.bytes.find_byte(bytes, 0, n, 0) < n { return false }
+    c.seg += 1
+    c.pos = 0
+    true
+}
+
+fn imapw_skip_string(segs: Vec<ImapwSeg>, mut c: ImapwCursor) -> bool {
+    if imapw_skip_id_literal(segs, mut c) { return true }
+    if imapw_peek(segs, c) != .Some('"') { return false }
+    let seg_idx: u64 = c.seg
+    let .Some(next_pos) = imapw_skip_id_quoted_at(segs[seg_idx].line, c.pos) else { return false }
+    c.pos = next_pos
+    true
+}
+
+fn imapw_skip_nstring(segs: Vec<ImapwSeg>, mut c: ImapwCursor) -> bool {
+    if imapw_skip_string(segs, mut c) { return true }
+    let .Some(tok) = imapw_cursor_token(segs, mut c) else { return false }
+    scan_is(tok, 0, tok.len(), "NIL")
+}
+
+/// RFC 2971 §4: `id_response = "ID" SPACE ("(" #(string SPACE nstring) ")" / nil)`.
+fn imapw_parse_id(segs: Vec<ImapwSeg>, after_kw: u64) -> ImapResponse {
+    let first_len: u64 = segs[0].line.len()
+    if after_kw >= first_len || segs[0].line[after_kw] != ' ' {
+        return .Skipped("unknown")
+    }
+    let c: ImapwCursor = ImapwCursor { seg: 0, pos: after_kw }
+    imapw_skip_spaces(segs, mut c)
+    if imapw_eat_byte(segs, mut c, '(') {
+        if !imapw_eat_byte(segs, mut c, ')') {
+            while true {
+                if !imapw_skip_string(segs, mut c) { return .Skipped("unknown") }
+                if !imapw_eat_byte(segs, mut c, ' ') { return .Skipped("unknown") }
+                imapw_skip_spaces(segs, mut c)
+                if !imapw_skip_nstring(segs, mut c) { return .Skipped("unknown") }
+                if imapw_eat_byte(segs, mut c, ')') { break }
+                if !imapw_eat_byte(segs, mut c, ' ') { return .Skipped("unknown") }
+                imapw_skip_spaces(segs, mut c)
+            }
+        }
+    } else {
+        let .Some(tok) = imapw_cursor_token(segs, mut c) else { return .Skipped("unknown") }
+        if !scan_is(tok, 0, tok.len(), "NIL") { return .Skipped("unknown") }
+    }
+    imapw_skip_spaces(segs, mut c)
+    if !imapw_at_end(segs, c) { return .Skipped("unknown") }
+    .Id
+}
+
 fn imapw_parse_list(segs: Vec<ImapwSeg>, after_kw: u64) -> ImapResponse {
     let first_len: u64 = segs[0].line.len()
     if after_kw >= first_len || segs[0].line[after_kw] != ' ' {
@@ -1099,6 +1176,9 @@ fn imapw_parse_response(segs: Vec<ImapwSeg>, limits: ImapLimits) -> ImapResponse
         if segs.len() != 1 { return .Skipped("unknown") }
         return .Enabled(imapw_split_atoms_upper(first, w1_sp, n))
     }
+    if scan_is(first, w1_s, w1_sp, "ID") {
+        return imapw_parse_id(segs, w1_sp)
+    }
     if scan_is(first, w1_s, w1_sp, "FLAGS") {
         if segs.len() != 1 || w1_sp >= n { return .Skipped("unknown") }
         let .Some(flags) = imapw_parse_paren_flags(first, w1_sp, n) else {
@@ -1150,9 +1230,9 @@ fn imapw_parse_response(segs: Vec<ImapwSeg>, limits: ImapLimits) -> ImapResponse
 
 // --- Command encoders, UID set helpers, COPYUID and INTERNALDATE ---
 
-/// `text` as an IMAP quoted string (`"` and `\` escaped); `.None` when it holds CR, LF, NUL or a
-/// byte >= 0x80.
-pub fn imap_astring(text: str) -> Option<str> {
+/// `text` as an RFC 3501 quoted string (always wrapped in `"`, with `"` and `\` escaped); `.None`
+/// when it holds CR, LF, NUL or a byte >= 0x80.
+pub fn imap_quoted(text: str) -> Option<str> {
     let n: u64 = text.len()
     for i in 0..n {
         let b: u8 = text.byte(i)
@@ -1170,6 +1250,12 @@ pub fn imap_astring(text: str) -> Option<str> {
     }
     out.push("\"")
     .Some(out)
+}
+
+/// `text` as an IMAP astring (encoded as a quoted string); `.None` when it holds CR, LF, NUL or a
+/// byte >= 0x80.
+pub fn imap_astring(text: str) -> Option<str> {
+    imap_quoted(text)
 }
 
 /// Sorted UID ranges without repeats or 0, with consecutive numbers merged.

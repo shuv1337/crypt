@@ -22,7 +22,7 @@ pub const ROW_INSET: f32 = 6.0
 pub const DOT_X: f32 = 31.0
 pub const TEXT_X: f32 = 48.0
 pub const END_X: f32 = 22.0
-pub const TIME_W: f32 = 68.0
+pub const TIME_W: f32 = 88.0
 /// A day's heading: 22 pt of air over 16 pt of words.
 pub const HEADING_H: f32 = 38.0
 pub const SPLIT_FROM: f32 = 960.0
@@ -216,6 +216,51 @@ pub fn font_end(pt: f32, face: u8) -> ui.Font { ui.Font.aligned(pt, ui_face(face
 
 pub fn font_mid(pt: f32, face: u8) -> ui.Font { ui.Font.aligned(pt, ui_face(face), ui.TextAlign.Center) }
 
+fn ceil_pt(x: f32) -> f32 {
+    if !(x > 0.0) { return 0.0 }
+    if x >= 1_000_000.0 { return x }
+    let whole = x.to_u64().to_f32()
+    if x > whole { whole + 1.0 } else { whole }
+}
+
+/// Measured single-line advance width of `text` in `f`, rounded up to a whole point so
+/// callers never clip a sub-pixel glyph. Uses `View.measure_text` (cached across frames and
+/// resolved same-frame by `Scene.step_host`), falling back to `pane_guess_w` only if the
+/// host reports a non-positive width for non-empty text.
+pub fn text_w(mut v: ui.View<Act>, text: str, f: ui.Font) -> f32 {
+    if text.len() == 0 { return 0.0 }
+    let pt = f.effective_pt()
+    let got = if emoji_in(text) {
+        v.measure_text(emoji_set(text, pt).words, f)
+    } else {
+        v.measure_text(text, f)
+    }
+    let raw = if got > 0.0 { got } else { pane_guess_w(text, pt) }
+    ceil_pt(raw)
+}
+
+/// Width of the right-aligned date column in one-line lists at `pt`, sized for the widest
+/// `fmt_list_date` output (two-digit day, widest month abbreviation, four-digit year) with a
+/// small safety margin and a pass-0 floor so older dates never drop their year.
+pub fn time_col_w_at(mut v: ui.View<Act>, pt: f32) -> f32 {
+    let f = font_end(pt, ui.FACE_REGULAR)
+    let floor = ceil_pt(TIME_W * (pt / PT_META))
+    let samples: [str; 13] = [
+        "28 Jan 2024", "28 Feb 2024", "30 Mar 2024", "30 Apr 2024",
+        "30 May 2024", "30 Jun 2024", "30 Jul 2024", "30 Aug 2024",
+        "30 Sep 2024", "30 Oct 2024", "30 Nov 2024", "30 Dec 2024",
+        "28 May 2028",
+    ]
+    let wide: f32 = 0.0
+    for s in samples {
+        wide = std.num.max<f32>(wide, text_w(mut v, s, f))
+    }
+    std.num.max<f32>(floor, ceil_pt(wide + 4.0))
+}
+
+/// Width of the right-aligned date column in one-line lists at `PT_META`.
+pub fn time_col_w(mut v: ui.View<Act>) -> f32 { time_col_w_at(mut v, PT_META) }
+
 pub fn insets(left: f32, top: f32, right: f32, bottom: f32) -> ui.Insets {
     ui.Insets { left, top, right, bottom }
 }
@@ -236,9 +281,9 @@ pub fn label(mut v: ui.View<Act>, key: str, text: str, f: ui.Font, color: ui.Col
     ink(mut v, color)
 }
 
-/// One line that never wraps into view: `w` wide and `h` tall, with what doesn't fit cut at a
-/// word. Every sender, subject, preview, name and address goes through this, since the toolkit
-/// wraps long text instead of cutting it.
+/// One line that never wraps into view: `w` wide and `h` tall, with native trailing ellipsis
+/// when a single line overflows. Callers that pass a multi-line height (`h > 2 * pt`, such as
+/// wrapped notes and quotes) keep `.Hug` so the toolkit wraps them inside the clipped box.
 pub fn line(mut v: ui.View<Act>, key: str, text: str, w: ui.Sizing, h: f32, f: ui.Font, color: ui.Color) {
     if emoji_in(text) {
         emoji_line(mut v, key, text, w, .Fixed(h), f, color)
@@ -246,7 +291,8 @@ pub fn line(mut v: ui.View<Act>, key: str, text: str, w: ui.Sizing, h: f32, f: u
     }
     let cell = v.open_col(key, ui.Box { w: w, h: .Fixed(h), gap: 0.0 })
     paper.v_style(mut v, ui.Style { clip_children: true })
-    v.text_box("t", text, .Fill, .Hug, v.style(ui.Style { font: f }))
+    let th: ui.Sizing = if h <= f.effective_pt() * 2.0 { .Fixed(h) } else { .Hug }
+    v.text_box("t", text, .Fill, th, v.style(ui.Style { font: f }))
     ink(mut v, color)
     v.end(move cell)
 }

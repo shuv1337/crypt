@@ -1,5 +1,5 @@
 /// Compatibility helpers preserving Blood 0.0.4 post-node `v.style` / `v.pad` / `v.clip`
-/// semantics on Blood 0.0.21 `ui.View` (where `View.style` returns a `StyleId` and padding/clip
+/// semantics on Blood 0.0.26 `ui.View` (where `View.style` returns a `StyleId` and padding/clip
 /// live on `Decl`). Calls `v.memo_edit(node)` before mutating `Decl` so memoized subtrees and
 /// `edit_gen` stay coherent. Matches 0.0.4's `node = n - 1` indexing (only invoke immediately
 /// after declaring the target node, before `View.end` of its container or leaving a scope).

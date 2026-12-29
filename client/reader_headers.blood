@@ -199,6 +199,7 @@ pub fn draw_reader_headers(s: Shell, mut v: ui.View<Act>) {
     paper.v_style(mut v, sheet_style(k))
     v.describe_dialog()
     v.describe(0, "Message details")
+    draw_modal_keys(s, .Headers, mut v)
 
     let head = v.open_row("head", ui.Box { w: .Fill, h: .Fixed(RHDR_HEAD_H), gap: 8.0, align: .Center })
     paper.v_pad(mut v, insets(RHDR_SIDE, 0.0, RHDR_SIDE, 0.0))

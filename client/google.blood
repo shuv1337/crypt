@@ -123,16 +123,17 @@ fn google_connect(mut db: sqlite.Db, mut logins: Vec<SignIn>, move entry: Google
         smtp_host: "", smtp_port: 465, smtp_username: "", smtp_secret: "", smtp_oauth: false,
         send: true, write: true
     }
-    // exchange_mail verifies the Gmail profile before registering this login.
-    // The existing session remains usable on a refusal or failed pull.
+    // verify_sign_in checks the Gmail profile before registering this login.
+    // The existing session remains usable on a refusal or failed check.
     try {
-        let _ = transfer_mail(mut db, login, true)?
+        verify_sign_in(mut db, login)?
     } catch {
         provider.ProviderError.Authorization => return google_error("Identity")
         provider.ProviderError.Tls => return google_error("Tls")
         sqlite.SqliteError { .. } => return google_error("Storage")
         _ => return google_error("Offline")
     }
+    let saved = true
     if profile_dir != "" {
         let stored = StoredSecret {
             kind: "gmail", account: account.clone(), secret: login.secret.clone(),
@@ -142,10 +143,13 @@ fn google_connect(mut db: sqlite.Db, mut logins: Vec<SignIn>, move entry: Google
             send: true, write: true,
         }
         if kc_save(profile_dir, stored.clone()) {
-            let _ = kc_meta_put(mut db, stored, address, "", wall_ms()) catch { _ => () }
+            saved = try { kc_meta_put(mut db, stored, address, "", wall_ms())?; true } catch { _ => false }
+        } else {
+            saved = false
         }
     }
     if slot == logins.len() { logins.push(move login) } else { logins[slot] = move login }
     let sending = account.clone()
-    "{\"ok\":\"Configured\",\"google\":true,\"reading\":${std.json.encode(account)},\"sending\":${std.json.encode(sending)}}"
+    let sf = if saved { "" } else { ",\"saved\":false" }
+    "{\"ok\":\"Configured\",\"google\":true,\"reading\":${std.json.encode(account)},\"sending\":${std.json.encode(sending)}${sf}}"
 }

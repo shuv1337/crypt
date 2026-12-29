@@ -486,6 +486,67 @@ priv fn upgrade_to_2(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlit
     db.exec("PRAGMA user_version = 2")?
 }
 
+/// Partial indexes kept on schema 2 without bumping `SCHEMA_VERSION`, so older 0.3.x builds can
+/// still open the store. `messages` stores flag columns after `text` and `html`; these indexes
+/// keep autocomplete, flag searches, calendar scans, and open-draft checks off message bodies.
+/// Each entry is `(name, create_sql)`.
+priv const PARTIAL_INDEXES: [(str, str); 5] = [
+    ("messages_sent", "CREATE INDEX IF NOT EXISTS messages_sent ON messages (date, recipients, cc) WHERE from_me = 1"),
+    ("messages_unread", "CREATE INDEX IF NOT EXISTS messages_unread ON messages (account, thread, date DESC, rid DESC) WHERE unread = 1"),
+    ("messages_starred", "CREATE INDEX IF NOT EXISTS messages_starred ON messages (account, thread, date DESC, rid DESC) WHERE starred = 1"),
+    ("messages_files", "CREATE INDEX IF NOT EXISTS messages_files ON messages (account, thread, date DESC, rid DESC) WHERE files > 0"),
+    ("drafts_open_thread", "CREATE INDEX IF NOT EXISTS drafts_open_thread ON drafts (account, thread) WHERE state = 'open' AND thread IS NOT NULL"),
+]
+
+/// SQLite puts tables, views, and indexes in one ASCII case-insensitive namespace, and
+/// `CREATE INDEX IF NOT EXISTS` still fails when a table or view holds the name.
+priv const SQL_SCHEMA_NAME_TAKEN: str =
+    "SELECT 1 FROM sqlite_master WHERE type IN ('table', 'view', 'index') AND name = ?1 COLLATE NOCASE"
+
+/// Returns the `CREATE INDEX` statements from `PARTIAL_INDEXES` whose names are not already held
+/// by a table, view, or index. Read-only, so an already-indexed store stays write-free on launch.
+priv fn missing_partial_indexes(mut db: sqlite.Db) -> Vec<str> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare(SQL_SCHEMA_NAME_TAKEN)?
+    defer { let _ = try st.close() }
+    let missing: Vec<str> = []
+    for entry in PARTIAL_INDEXES {
+        let (name, sql) = entry
+        st.bind_text(1, name)?
+        let taken: bool = st.step()?
+        st.reset()?
+        if !taken { missing.push(sql.clone()) }
+    }
+    missing
+}
+
+priv fn create_partial_indexes(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    for sql in missing_partial_indexes(mut db)? {
+        db.exec(sql)?
+    }
+}
+
+/// Optional backfill for an already-validated current store. Read-only connections skip
+/// installation cleanly (rolling back if a transaction started); other errors propagate.
+priv fn backfill_partial_indexes(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let started: bool = false
+    try {
+        db.exec("BEGIN IMMEDIATE")?
+        started = true
+        let marks: schema_Marks = schema_marks(mut db)?
+        schema_check(marks)?
+        if marks.version == SCHEMA_VERSION {
+            create_partial_indexes(mut db)?
+        }
+        db.exec("COMMIT")?
+    } catch {
+        err => {
+            if started { rollback_quiet(mut db) }
+            if err.kind == sqlite.ErrorKind.ReadOnly { return }
+            fail err
+        }
+    }
+}
+
 /// What the database says it is: its application id, its schema and how many objects it holds.
 @derive(Copy)
 priv struct schema_Marks {
@@ -536,6 +597,7 @@ priv fn schema_bring_up(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sq
         schema_check(marks)?
     }
     if version == 1 { upgrade_to_2(mut db)? }
+    create_partial_indexes(mut db)?
 }
 
 /// Makes an empty database this store, brings a store an older build wrote up to this schema,
@@ -562,13 +624,20 @@ pub fn init(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteE
 }
 
 /// The mail schema itself. Each change of schema is one transaction, so a file is never left
-/// between two schemas, and a store already at this one is not written at all.
+/// between two schemas, and a store already at this one is not written at all. Optional partial
+/// indexes are skipped on read-only connections for an already-current store; creating a new
+/// store and upgrading from an older schema stay strict.
 priv fn open_mail_schema(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
     let marks: schema_Marks = schema_marks(mut db)?
     let empty: bool = marks.app == 0 && marks.version == 0 && marks.objects == 0
     if !empty {
         schema_check(marks)?
-        if marks.version == SCHEMA_VERSION { return }
+        if marks.version == SCHEMA_VERSION {
+            if missing_partial_indexes(mut db)?.len() > 0 {
+                backfill_partial_indexes(mut db)?
+            }
+            return
+        }
     }
     db.exec("BEGIN IMMEDIATE")?
     try {

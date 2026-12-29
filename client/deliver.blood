@@ -43,6 +43,7 @@ fn later_attempt(fault: provider.ProviderError, now: u64) -> post.Delivered {
         }
         .Offline => "offline"
         .Authorization => "signIn"
+        .Tls => "certificate"
         .Throttled => "rateLimited"
         .Refused => "serverRefusing"
         _ => "unavailable"
@@ -61,7 +62,28 @@ fn record_delivery(mut db: sqlite.Db, p: post.Parcel, answer: provider.Delivery,
         .NotSent(e) => later_attempt(e, now)
         .Rejected(f) => .Rejected(refusal_reason(f))
     }
-    let _ = post.delivery_settle(mut db, p.id, p.attempt, outcome, now)?
+    let tries: u64 = 0
+    loop {
+        let step: SettleRetry = try {
+            let _ = post.delivery_settle(mut db, p.id, p.attempt, outcome, now)?
+            .Done
+        } catch {
+            sqlite.SqliteError { kind, extended, offset, message } => {
+                let e = sqlite.SqliteError { kind, extended, offset, message: message.clone() }
+                if !bridge_is_busy(kind) { fail e }
+                .SqlBusy { err: e }
+            }
+            post.Fault { kind: .Busy, .. } => .FaultBusy { err: post.Fault { kind: .Busy } }
+            _ => ?
+        }
+        match move step {
+            .Done => break
+            .SqlBusy { err } => if tries >= SETTLE_BUSY_RETRIES { fail err }
+            .FaultBusy { err } => if tries >= SETTLE_BUSY_RETRIES { fail err }
+        }
+        tries += 1
+        settle_busy_pause(tries)
+    }
     if answer is .Accepted { .. } { result.delivered += 1; return true }
     result.unresolved += 1
     false
@@ -76,13 +98,13 @@ fn submit_smtp(mail: letter.Mail, bytes: [u8], login: SignIn) -> provider.Delive
     let to = letter.recipients(mail)
     if to.len() == 0 { return .Rejected(provider.SendFailure.RecipientRefused) }
     let envelope = provider.Envelope { from: mail.address.clone(), to }
-    let server = provider.MailServer { host: login.smtp_host.clone(), port: login.smtp_port }
+    let server = login_smtp_server(login)
     if microsoft_smtp_endpoint(login.smtp_host, login.smtp_port) && login.smtp_oauth {
         let answer = provider.ms_smtp_send(login.smtp_username, login.smtp_secret, envelope, bytes, provider.WireLimits {})
         return move answer.delivery
     }
     let auth = login_auth(login.smtp_username, login.smtp_secret, login.smtp_oauth)
-    let answer = if login.smtp_port == provider.MS_SMTP_PORT {
+    let answer = if provider.smtp_starttls(login.smtp_host, login.smtp_port) {
         provider.smtp_send_starttls(server, auth, envelope, bytes, provider.WireLimits {})
     } else {
         provider.smtp_send(server, auth, envelope, bytes, provider.WireLimits {})

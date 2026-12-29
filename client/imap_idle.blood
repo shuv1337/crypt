@@ -32,6 +32,7 @@ pub struct IdleSpec {
     account: str
     host: str
     port: u16
+    pin: str
     username: str
     secret: str
     oauth: bool
@@ -79,6 +80,7 @@ priv fn idle_collect_specs(logins: Vec<SignIn>) -> Vec<IdleSpec> {
             account: login.account.clone(),
             host: login.host.clone(),
             port: login.port,
+            pin: login.pin.clone(),
             username: login.username.clone(),
             secret: login.secret.clone(),
             oauth: login.oauth,
@@ -200,7 +202,7 @@ priv fn idle_run_once(spec: IdleSpec, cmd_rx: std.sync.Channel<IdleCmd>, mut pen
                       ev_tx: std.sync.Sink<IdleEvent>, mail_tx: std.sync.Sink<MailEvent>,
                       nudge_tx: std.sync.Sink<u8>, host: u64, mut steady: bool) -> IdleStop
     needs { provider.MailWire, MailWake, std.sys.Clock } {
-    let server = provider.MailServer { host: spec.host.clone(), port: spec.port }
+    let server = provider.MailServer { host: spec.host.clone(), port: spec.port, pin: spec.pin.clone() }
     let auth = login_auth(spec.username, spec.secret, spec.oauth)
     let wire = provider.WireLimits { connect_ms: 10_000, write_ms: 15_000, idle_ms: 20_000, total_ms: 40_000 }
     let link = try {

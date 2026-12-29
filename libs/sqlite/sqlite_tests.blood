@@ -19,14 +19,14 @@ priv fn sqlite_use_uri() -> bool needs { SqliteSys } fails { SqliteError } {
     db.query_int("SELECT sqlite_compileoption_used('USE_URI')", no_params())? == 1i64
 }
 
-/// Opens `path` in `mode` and checks its journal mode (plus `synchronous = NORMAL` and a write when writable), closing through `defer`.
+/// Opens `path` in `mode` and checks its journal mode (plus `synchronous = FULL` and a write when writable), closing through `defer`.
 priv fn check_open_mode(path: str, mode: OpenMode, journal: str) -> bool needs { SqliteSys } fails { SqliteError } {
     let db = Db.open(path, mode)?
     defer { Db.close(move db) ?? () }
     let journal_ok: bool = db.query_text("PRAGMA journal_mode", no_params())? == journal
     if !(mode is OpenMode.ReadOnly) {
         db.exec("CREATE TABLE t (v INTEGER); INSERT INTO t VALUES (1)")?
-        journal_ok && db.query_int("PRAGMA synchronous", no_params())? == 1i64 && db.query_int("SELECT COUNT(*) FROM t", no_params())? == 1i64
+        journal_ok && db.query_int("PRAGMA synchronous", no_params())? == 2i64 && db.query_int("SELECT COUNT(*) FROM t", no_params())? == 1i64
     } else {
         journal_ok
     }
@@ -126,7 +126,7 @@ test ":memory: opens no disk file whatever mode asks for it" {
         let a = Db.open_memory()?
         let a_failed: Option<SqliteError> = try {
             assert a.query_text("PRAGMA journal_mode", no_params())? == "memory"
-            assert a.query_int("PRAGMA synchronous", no_params())? == 1i64
+            assert a.query_int("PRAGMA synchronous", no_params())? == 2i64
             a.exec("CREATE TABLE t (v INTEGER)")?
             Option.None
         } catch { err => Option.Some { value: err } }
@@ -356,7 +356,7 @@ test "a file database enables WAL and keeps committed rows across reopen" {
         let db = Db.open(path, OpenMode.ReadWrite { create: true })?
         let first: Option<SqliteError> = try {
             assert std.text.lower(db.query_text("PRAGMA journal_mode", no_params())?) == "wal"
-            assert db.query_int("PRAGMA synchronous", no_params())? == 1i64
+            assert db.query_int("PRAGMA synchronous", no_params())? == 2i64
             db.exec("CREATE TABLE k (id INTEGER PRIMARY KEY, v TEXT)")?
             let p5: std.Vec<Value> = [Value.Int { value: 7i64 }, Value.Text { value: "seven" }]
             db.exec_params("INSERT INTO k VALUES (?1, ?2)", p5)?
@@ -377,7 +377,7 @@ test "a file database enables WAL and keeps committed rows across reopen" {
 
 /// Memory databases in every spelling (including SQLite URI names when the system library
 /// enables `SQLITE_USE_URI`), SQLite's empty-path temporary database, and read-only connections
-/// keep SQLite's native journal mode; writable ones still set `synchronous = NORMAL`.
+/// keep SQLite's native journal mode; writable ones still set `synchronous = FULL`.
 test "memory, temporary, and read-only connections keep native journal modes" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, SqliteSys } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("b2_sqlite_modes")?

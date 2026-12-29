@@ -91,8 +91,24 @@ fn gmailc_edit_body(ids: Vec<str>, add: Vec<str>, remove: Vec<str>) -> str fails
     std.json.encode(obj.finish())
 }
 
+/// Request payload for one Gmail API call carried over `MailWire`.
+pub enum GmailBody {
+    Empty,
+    Text { value: str },
+    Bytes { value: Vec<u8> },
+}
+
+/// One unsigned Gmail API HTTP/1.1 request, without any authorization header.
+pub struct GmailRequest {
+    pub url: str
+    pub method: http.Method = http.Method.Get
+    pub headers: str = ""
+    pub body: GmailBody = GmailBody.Empty
+    pub max_bytes: u64 = 65536
+}
+
 /// Build one request. Only the transport adds the credential, and only to this origin.
-pub fn gmail_request(api: str, call: GmailCall) -> http.FetchRequest fails { ProviderError } {
+pub fn gmail_request(api: str, call: GmailCall) -> GmailRequest fails { ProviderError } {
     if !api.starts_with("https://") || !api.ends_with("/") { fail .Protocol }
     let url: str = api.clone()
     let body: str = ""
@@ -217,12 +233,12 @@ pub fn gmail_request(api: str, call: GmailCall) -> http.FetchRequest fails { Pro
         },
     }
     if call.is_write() {
-        http.FetchRequest {
+        GmailRequest {
             url, method: http.Method.Post, headers: "Accept: application/json\r\nContent-Type: application/json\r\n",
-            body: http.FetchBody.Text { value: body }, max_bytes, max_redirects: 0
+            body: GmailBody.Text { value: body }, max_bytes
         }
     } else {
-        http.FetchRequest { url, headers: "Accept: application/json\r\n", max_bytes, max_redirects: 0 }
+        GmailRequest { url, headers: "Accept: application/json\r\n", max_bytes }
     }
 }
 
@@ -258,7 +274,7 @@ fn gmailc_symbol(reason: Option<str>) -> str {
     }
 }
 
-fn gmailc_issue(reply: http.FetchReply, err: std.json.Value) -> ProviderFailure {
+fn gmailc_issue(reply: http.Reply, err: std.json.Value) -> ProviderFailure {
     let status: u16 = reply.status
     let fallback: Option<str> = gmailc_string(err, "status")
     let rate: bool = status == 429 || (status == 403 && fallback == .Some("RESOURCE_EXHAUSTED"))
@@ -309,7 +325,7 @@ fn gmailc_send_failure(status: u16, err: std.json.Value) -> ProviderError {
 
 /// Status takes precedence over a malformed error document. The first reason is diagnostic;
 /// a quota reason anywhere in either array still turns a 403 into a retryable refusal.
-pub fn gmail_check(call: GmailCall, reply: http.FetchReply) fails { ProviderError } {
+pub fn gmail_check(call: GmailCall, reply: http.Reply) fails { ProviderError } {
     let status: u16 = reply.status
     if status >= 200 && status < 300 { return }
     let root: std.json.Value = json_parse(reply.body, call.name()) ?? std.json.Value.Null
@@ -331,13 +347,13 @@ pub fn gmail_check(call: GmailCall, reply: http.FetchReply) fails { ProviderErro
     fail .Provider(issue)
 }
 
-// Reads request a projection. An empty response is an object with all the projected fields
-// absent, not a JSON syntax error. Shape errors include only names we supplied and indices.
-fn gmailc_object(call: GmailCall, reply: http.FetchReply) -> std.json.Value fails { ProviderError } {
+// Reads request a projection and always return a JSON object (at minimum `{}`); an empty body
+// fails closed so a truncated response never looks like an empty listing or history.
+fn gmailc_object(call: GmailCall, reply: http.Reply) -> std.json.Value fails { ProviderError } {
     gmail_check(call, reply)?
     let name: str = call.name()
-    if !call.is_write() && std.json.skip_ws(reply.body, 0) == reply.body.len() {
-        return json_parse(b"{}", name)?
+    if std.json.skip_ws(reply.body, 0) == reply.body.len() {
+        fail .Provider(ProviderFailure.shape("$name (the answer): empty"))
     }
     let obj: std.json.Value = json_parse(reply.body, name) ?? std.json.Value.Null
     if !(obj is .Object { .. }) { fail .Provider(ProviderFailure.shape("$name (the answer): invalid")) }
@@ -387,7 +403,7 @@ fn gmailc_labels(obj: std.json.Value, at: str) -> Option<Vec<str>> fails { Provi
     .Some(labels)
 }
 
-pub fn gmail_inbox_counts(reply: http.FetchReply) -> (u64, u64) fails { ProviderError } {
+pub fn gmail_inbox_counts(reply: http.Reply) -> (u64, u64) fails { ProviderError } {
     let obj = gmailc_object(.InboxCounts, reply)?
     let .Some(total) = gmailc_number(obj, "threadsTotal", "labels.get")? else { fail .Protocol }
     let .Some(unread) = gmailc_number(obj, "threadsUnread", "labels.get")? else { fail .Protocol }
@@ -395,7 +411,7 @@ pub fn gmail_inbox_counts(reply: http.FetchReply) -> (u64, u64) fails { Provider
     (total, unread)
 }
 
-pub fn gmail_profile(reply: http.FetchReply) -> GmailProfile fails { ProviderError } {
+pub fn gmail_profile(reply: http.Reply) -> GmailProfile fails { ProviderError } {
     let obj: std.json.Value = gmailc_object(.Profile, reply)?
     let .Some(email) = json_get(obj, "emailAddress") else { fail .Provider(ProviderFailure.shape("getProfile emailAddress: missing")) }
     let .Str { value: address } = email else { fail .Provider(ProviderFailure.shape("getProfile emailAddress: invalid")) }
@@ -419,7 +435,7 @@ pub struct GmailSender {
     signature: str
 }
 
-pub fn gmail_senders(reply: http.FetchReply, own: str) -> Vec<GmailSender> fails { ProviderError } {
+pub fn gmail_senders(reply: http.Reply, own: str) -> Vec<GmailSender> fails { ProviderError } {
     let obj = gmailc_object(.SendAs, reply)?
     let senders: Vec<GmailSender> = []
     let primary_seen = false
@@ -440,7 +456,7 @@ pub fn gmail_senders(reply: http.FetchReply, own: str) -> Vec<GmailSender> fails
     senders
 }
 
-pub fn gmail_labels(reply: http.FetchReply) -> Vec<GmailLabel> fails { ProviderError } {
+pub fn gmail_labels(reply: http.Reply) -> Vec<GmailLabel> fails { ProviderError } {
     let obj: std.json.Value = gmailc_object(.Labels, reply)?
     let labels: Vec<GmailLabel> = []
     for item in gmailc_array(obj, "labels", "labels.list labels")? {
@@ -453,7 +469,7 @@ pub fn gmail_labels(reply: http.FetchReply) -> Vec<GmailLabel> fails { ProviderE
     labels
 }
 
-fn gmailc_listing(call: GmailCall, reply: http.FetchReply) -> GmailListing fails { ProviderError } {
+fn gmailc_listing(call: GmailCall, reply: http.Reply) -> GmailListing fails { ProviderError } {
     let obj: std.json.Value = gmailc_object(call, reply)?
     let next_page: str = gmailc_next(obj, call.name())?
     let messages: Vec<GmailRef> = []
@@ -467,7 +483,7 @@ fn gmailc_listing(call: GmailCall, reply: http.FetchReply) -> GmailListing fails
     GmailListing { messages, next_page }
 }
 
-pub fn gmail_listing(reply: http.FetchReply) -> GmailListing fails { ProviderError } {
+pub fn gmail_listing(reply: http.Reply) -> GmailListing fails { ProviderError } {
     gmailc_listing(.List { label: "", query: "", page: "", max: 500, spam_trash: true }, reply)?
 }
 
@@ -483,7 +499,7 @@ fn gmailc_raw(text: str, max_bytes: u64) -> Vec<u8> fails { ProviderError } {
 }
 
 /// Decode either projection of messages.get. The RFC 822 document remains arbitrary bytes.
-pub fn gmail_message(reply: http.FetchReply, max_bytes: u64) -> GmailMessage fails { ProviderError } {
+pub fn gmail_message(reply: http.Reply, max_bytes: u64) -> GmailMessage fails { ProviderError } {
     let obj: std.json.Value = gmailc_object(.Raw(""), reply)?
     let id: str = gmailc_required_id(obj, "messages.get id")?
     let thread: str = match obj.get("threadId") ?? std.json.Value.Null {
@@ -557,7 +573,7 @@ fn gmailc_events(record: std.json.Value, row: u64, group: str, mut positions: Ma
     }
 }
 
-fn gmailc_history(call: GmailCall, reply: http.FetchReply) -> GmailHistory fails { ProviderError } {
+fn gmailc_history(call: GmailCall, reply: http.Reply) -> GmailHistory fails { ProviderError } {
     let obj: std.json.Value = gmailc_object(call, reply)?
     let history_id: str = json_str(obj, "historyId")
     if !gmailc_digits(history_id) { fail .InvalidCheckpoint }
@@ -591,12 +607,12 @@ fn gmailc_history(call: GmailCall, reply: http.FetchReply) -> GmailHistory fails
     GmailHistory { changes, history_id, next_page }
 }
 
-pub fn gmail_history(reply: http.FetchReply) -> GmailHistory fails { ProviderError } {
+pub fn gmail_history(reply: http.Reply) -> GmailHistory fails { ProviderError } {
     gmailc_history(.History { start: "", page: "", max: 500 }, reply)?
 }
 
 /// Once a send may have been accepted, a missing receipt is never grounds to repeat it.
-pub fn gmail_sent(reply: http.FetchReply) -> Delivery {
+pub fn gmail_sent(reply: http.Reply) -> Delivery {
     let obj: std.json.Value = try {
         gmailc_object(.Send { message: [], thread: "" }, reply)?
     } catch {
@@ -612,7 +628,7 @@ pub fn gmail_sent(reply: http.FetchReply) -> Delivery {
     .Accepted { remote: id, thread }
 }
 
-pub fn gmail_modified(call: GmailCall, reply: http.FetchReply) -> Vec<TargetResult> fails { ProviderError } {
+pub fn gmail_modified(call: GmailCall, reply: http.Reply) -> Vec<TargetResult> fails { ProviderError } {
     let results: Vec<TargetResult> = []
     if call is .BatchModify { ids, .. } {
         gmail_check(call, reply)?
@@ -720,7 +736,7 @@ pub fn gmail_pull_call(progress: str, page_size: u32) -> GmailCall fails { Provi
     step.call
 }
 
-pub fn gmail_pull_page(progress: str, reply: http.FetchReply) -> ChangePage fails { ProviderError } {
+pub fn gmail_pull_page(progress: str, reply: http.Reply) -> ChangePage fails { ProviderError } {
     let step: GmailcPull = gmailc_pull(progress, 500)?
     match step.call {
         .Profile => {

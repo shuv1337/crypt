@@ -156,7 +156,7 @@ fn dj_home(mut db: sqlite.Db, account: str) -> dj_Home needs { sqlite.SqliteSys 
 /// edited: revision 1 or its restored successor); a saved one past `saved_rev`; a refused one past
 /// the revision that was refused. A draft whose copy changed or went elsewhere is saved only
 /// when the person kept it (ResolveDraft), one sent elsewhere never.
-const dj_SAVE_DUE: str = "d.account = ?1 AND d.state = 'open' AND coalesce(r.claim, '') = ''
+const dj_SAVE_DUE: str = "d.account = ?1 AND d.state = 'open' AND coalesce(r.claim, '') = '' AND coalesce(r.uncertain, 0) = 0
     AND (r.next_ms IS NULL OR r.next_ms <= ?2 OR r.next_ms > ?2 + 2592000000)
     AND CASE coalesce(r.state, 'local')
         WHEN 'local' THEN CASE
@@ -317,7 +317,7 @@ fn dj_claim_save(mut db: sqlite.Db, account: str, due: dj_Due, home: dj_Home, no
         exec(mut db, "UPDATE draft_remote SET claim = 'save', uncertain = 0, attempt = ?2, claimed_rev = ?3, claimed_ms = ?4,
                 target = ?5, mid = ?6, marker = ?7, date_ms = ?8, reason = '', next_ms = NULL,
                 state = CASE WHEN state <> 'off' THEN state WHEN entry <> '' THEN 'saved' ELSE 'local' END
-            WHERE id = ?1 AND claim = ''",
+            WHERE id = ?1 AND claim = '' AND uncertain = 0",
             [.Int(id), .Int(attempt), .Int(due.revision), .UInt(now_ms), .Text(target.entry.clone()), .Text(mid.clone()),
              .Text(marker.clone()), .UInt(date_ms)])?
         if db.changes() != 1 { fail stale() }
@@ -353,7 +353,7 @@ fn dj_claim_retire(mut db: sqlite.Db, account: str, home: dj_Home, now_ms: u64) 
     for item in waiting {
         if !dj_ripe(item, now_ms) { continue }
         let row: dj_Row = dj_of_draft(mut db, item.draft)?
-        if row.claim.len() > 0 || !dj_wait_over(row.next_ms, now_ms) { continue }
+        if row.claim.len() > 0 || row.uncertain || !dj_wait_over(row.next_ms, now_ms) { continue }
         if row.attempt == 9223372036854775807 { fail Fault { kind: .Storage } }
         let attempt: i64 = row.attempt + 1
         let id: i64 = row.id
@@ -363,7 +363,7 @@ fn dj_claim_retire(mut db: sqlite.Db, account: str, home: dj_Home, now_ms: u64) 
             id = db.last_insert_rowid()
         } else {
             exec(mut db, "UPDATE draft_remote SET claim = 'retire', uncertain = 0, attempt = ?2, claimed_ms = ?3, target = ?4,
-                    reason = CASE WHEN state = 'off' THEN reason ELSE '' END, next_ms = NULL WHERE id = ?1 AND claim = ''",
+                    reason = CASE WHEN state = 'off' THEN reason ELSE '' END, next_ms = NULL WHERE id = ?1 AND claim = '' AND uncertain = 0",
                 [.Int(id), .Int(attempt), .UInt(now_ms), .Text(item.entry.clone())])?
             if db.changes() != 1 { fail stale() }
         }

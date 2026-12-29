@@ -2,7 +2,7 @@
 
 Typed SQLite over the system `libsqlite3`. Connections use serialized
 (`OPEN_FULLMUTEX`) access, extended errors, foreign keys, and disabled extension
-loading. Writable connections set `synchronous = NORMAL` and request
+loading. Writable connections set `synchronous = FULL` and request
 `PRAGMA journal_mode = WAL`. `Db.open` reads back the mode SQLite returns; if it is
 not `wal`, the `main` row's file column from SQLite's `PRAGMA database_list` decides
 whether the connection is a real file: a writable file database then fails closed with an

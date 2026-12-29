@@ -18,8 +18,8 @@
 ///   resolving outside allowed roots, and anything inside `cfg.profile_dir`.
 /// - `attach_file` opens via `ReadNonBlock` and checks `stat_fd` kind + `(dev, inode, inode_hi)`
 ///   to defeat FIFO hangs and symlink swaps; `save_attachments` sanitizes basenames and writes
-///   via `CreateNew` (when `!overwrite`) or `ReadWriteCreateNoFollow` (`O_NOFOLLOW`) + `stat_fd`
-///   + `truncate(0)` (when `overwrite`).
+///   via `CreateNew` (when `!overwrite`) or atomic sibling `fs_write_atomic_bytes_0600`
+///   rename (when `overwrite`, never truncating a hard-linked inode in place).
 namespace crypt
 
 priv const MCPX_READ_DEFAULT: u64 = 98_304
@@ -641,33 +641,16 @@ priv fn mcpx_write_file_nofollow(path: str, data: [u8], overwrite: bool) -> Resu
             }
         }
     }
-    let opened: Result<std.os.Fd, std.sys.IoError> = try {
-        .Ok(std.sys.Fs.open_mode_os(osp, .ReadWriteCreateNoFollow, 384u32)?)
-    } catch { e => .Err(e) }
-    match move opened {
-        .Err(_) => .Err("Could not open destination file without following symlinks.")
-        .Ok(fd) => {
-            let is_reg = try { std.sys.Fs.stat_fd(fd)?.kind is .File } catch { std.sys.IoError { .. } => false }
-            if !is_reg {
-                std.sys.Fs.close_quiet(move fd)
-                return .Err("Destination is not a regular file.")
-            }
-            let ok_w = try {
-                std.sys.Fs.truncate(fd, 0u64)?
-                std.sys.Fs.write_all(fd, data)?
-                std.sys.Fs.sync(fd, .Ordered)?
-                true
-            } catch { std.sys.IoError { .. } => false }
-            if !ok_w {
-                std.sys.Fs.close_quiet(move fd)
-                return .Err("Could not write destination file.")
-            }
-            let ok_c = try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
-            if !ok_c { return .Err("Could not finalize destination file.") }
-            let _ = NativeKeychain.mark_downloaded(path)
-            .Ok(())
-        }
+    // Replace via a fresh sibling file so we never truncate a hard-linked inode in place.
+    let target_ok = try {
+        std.sys.Fs.lstat(path)?.kind is .File
+    } catch {
+        std.sys.IoError { kind, .. } => kind is .NotFound
     }
+    if !target_ok { return .Err("Destination is not a regular file.") }
+    if !fs_write_atomic_bytes_0600(path, data) { return .Err("Could not write destination file.") }
+    let _ = NativeKeychain.mark_downloaded(path)
+    .Ok(())
 }
 
 priv fn mcpx_safe_name(raw: str) -> str {
@@ -798,7 +781,7 @@ priv fn mcpx_server_word(server: std.json.Value) -> str {
 pub fn mcpx_pick_draft_account(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
     policy: AgentPolicy, requested: str, reply_to: str, from_addr: str) -> Result<str, McpCall> {
     if requested.len() > 0 {
-        if !agent_scope_allows(policy, requested) {
+        if !agent_scope_allows_account(policy, requested) {
             return .Err(.Refused { sentence: "Account is outside client scope." })
         }
         return .Ok(requested.clone())
@@ -813,7 +796,7 @@ pub fn mcpx_pick_draft_account(tx: std.sync.Sink<Work>, rx: std.sync.Channel<Mai
             if aid.len() > best.len() && reply_to.starts_with("${aid}:") { best = aid }
         }
         if best.len() > 0 {
-            if !agent_scope_allows(policy, best) {
+            if !agent_scope_allows_account(policy, best) {
                 return .Err(.Refused { sentence: "Account is outside client scope." })
             }
             return .Ok(best)
@@ -824,7 +807,7 @@ pub fn mcpx_pick_draft_account(tx: std.sync.Sink<Work>, rx: std.sync.Channel<Mai
         for i in 0..n {
             let a = wire_at(accs, i)
             let aid = wire_string(field(field(a, "info"), "id"))
-            if aid.len() == 0 || !agent_scope_allows(policy, aid) { continue }
+            if aid.len() == 0 || !agent_scope_allows_account(policy, aid) { continue }
             let ids = field(a, "identities")
             for j in 0..length(ids) {
                 if std.text.ascii_lower_str(wire_string(field(wire_at(ids, j), "address"))) == want {
@@ -837,7 +820,7 @@ pub fn mcpx_pick_draft_account(tx: std.sync.Sink<Work>, rx: std.sync.Channel<Mai
     for i in 0..n {
         let a = wire_at(accs, i)
         let aid = wire_string(field(field(a, "info"), "id"))
-        if aid.len() == 0 || !agent_scope_allows(policy, aid) { continue }
+        if aid.len() == 0 || !agent_scope_allows_account(policy, aid) { continue }
         if wire_flag(field(a, "rights"), "can_send") { return .Ok(aid) }
         if fallback.len() == 0 { fallback = aid }
     }
@@ -880,7 +863,7 @@ priv fn mcpx_read_message(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEven
         }
         max_chars = n
     }
-    if !agent_scope_allows(policy, account) {
+    if !agent_scope_allows_account(policy, account) {
         return .Refused { sentence: "Account is outside client scope." }
     }
     let key = Key { account: account.clone(), id: conv.clone() }
@@ -964,7 +947,7 @@ priv fn mcpx_list_identities(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailE
     policy: AgentPolicy, args: std.json.Value) -> McpCall {
     if !mcpc_only(args, ["account"]) { return .Invalid { sentence: "Unknown argument for list_identities." } }
     let .Some(account) = mcpc_str(args, "account", 1024) else { return .Invalid { sentence: "account must be a string." } }
-    if account.len() > 0 && !agent_scope_allows(policy, account) {
+    if account.len() > 0 && !agent_scope_allows_account(policy, account) {
         return .Refused { sentence: "Account is outside client scope." }
     }
     let ok = match mcpc_ask(tx, rx, "\"Directory\"") { .Ok(v) => v, .Err(e) => return e }
@@ -976,7 +959,7 @@ priv fn mcpx_list_identities(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailE
     for i in 0..length(accs) {
         let a = wire_at(accs, i)
         let aid = wire_string(field(field(a, "info"), "id"))
-        if aid.len() == 0 || !agent_scope_allows(policy, aid) { continue }
+        if aid.len() == 0 || !agent_scope_allows_account(policy, aid) { continue }
         if account.len() > 0 && aid != account { continue }
         let ids = field(a, "identities")
         for j in 0..length(ids) {
@@ -1006,7 +989,7 @@ priv fn mcpx_list_message_links(tx: std.sync.Sink<Work>, rx: std.sync.Channel<Ma
     if account.len() == 0 || conv.len() == 0 || msg_id.len() == 0 {
         return .Invalid { sentence: "account, conversation, and message are required." }
     }
-    if !agent_scope_allows(policy, account) {
+    if !agent_scope_allows_account(policy, account) {
         return .Refused { sentence: "Account is outside client scope." }
     }
     let key = Key { account: account.clone(), id: conv.clone() }
@@ -1063,7 +1046,7 @@ priv fn mcpx_list_keyed(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>
     for i in 0..length(items) {
         let k = wire_key(wire_at(items, i))
         if k.account.len() == 0 || k.id.len() == 0 { continue }
-        if !agent_scope_allows(policy, k.account) { continue }
+        if !agent_scope_allows_account(policy, k.account) { continue }
         out.obj()
         out.field_text("account", k.account)
         out.field_text("conversation", k.id)
@@ -1088,7 +1071,7 @@ priv fn mcpx_send_status(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent
         return .Refused { sentence: "Could not read that outgoing operation." }
     }
     let account = wire_string(field(sub, "account"))
-    if !agent_scope_allows(policy, account) {
+    if !agent_scope_allows_account(policy, account) {
         return .Refused { sentence: "Outgoing operation is outside client scope." }
     }
     let out = post.Out.new()
@@ -1135,7 +1118,7 @@ priv fn mcpx_browse_files(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEven
         }
         limit = n
     }
-    if account.len() > 0 && !agent_scope_allows(policy, account) {
+    if account.len() > 0 && !agent_scope_allows_account(policy, account) {
         return .Refused { sentence: "Account is outside client scope." }
     }
     let scope = if scope_in.len() > 0 { scope_in }
@@ -1158,7 +1141,7 @@ priv fn mcpx_browse_files(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEven
     for i in 0..length(rows) {
         let row = wire_at(rows, i)
         let k = wire_key(field(row, "key"))
-        if !agent_scope_allows(policy, k.account) { continue }
+        if !agent_scope_allows_account(policy, k.account) { continue }
         if account.len() > 0 && scope_in.len() > 0 && k.account != account { continue }
         let msg_id = wire_string(field(row, "message"))
         let link = if k.account.len() > 0 && k.id.len() > 0 { mail_link(k, msg_id) } else { Option<str>.None }
@@ -1208,7 +1191,7 @@ priv fn mcpx_read_attachment(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailE
     let .Some(as_text) = mcpc_bool(args, "as_text", false) else {
         return .Invalid { sentence: "as_text must be a boolean." }
     }
-    if !agent_scope_allows(policy, account) {
+    if !agent_scope_allows_account(policy, account) {
         return .Refused { sentence: "Account is outside client scope." }
     }
     let cmd = "{\"Attachment\":{\"key\":${wire_key_json(Key { account, id: conv })},\"message\":${std.json.encode(msg_id)},\"part\":${std.json.encode(part)}}}"
@@ -1271,7 +1254,7 @@ priv fn mcpx_watch_thread(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEven
         return .Invalid { sentence: "account and conversation are required." }
     }
     let .Some(on) = mcpc_bool(args, "on", true) else { return .Invalid { sentence: "on must be a boolean." } }
-    if !agent_scope_allows(policy, account) {
+    if !agent_scope_allows_account(policy, account) {
         return .Refused { sentence: "Account is outside client scope." }
     }
     let k = Key { account: account.clone(), id: conv.clone() }
@@ -1378,7 +1361,7 @@ priv fn mcpx_write_draft(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent
             return .Refused { sentence: "No draft with that id." }
         }
         let cur_acc = wire_string(field(cur, "account"))
-        if !agent_scope_allows(policy, cur_acc) {
+        if !agent_scope_allows_account(policy, cur_acc) {
             return .Refused { sentence: "Draft is outside client scope." }
         }
         if req_acc.len() > 0 && req_acc != cur_acc {
@@ -1466,7 +1449,7 @@ priv fn mcpx_discard_draft(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEve
     }
     let cur = field(get_ok, "Draft")
     if !(cur is .Object { .. }) { return .Refused { sentence: "No draft with that id." } }
-    if !agent_scope_allows(policy, wire_string(field(cur, "account"))) {
+    if !agent_scope_allows_account(policy, wire_string(field(cur, "account"))) {
         return .Refused { sentence: "Draft is outside client scope." }
     }
     let rev = wire_signed(cur, "revision")
@@ -1509,7 +1492,7 @@ priv fn mcpx_attach_file(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent
     }
     let cur = field(get_ok, "Draft")
     if !(cur is .Object { .. }) { return .Refused { sentence: "No draft with that id." } }
-    if !agent_scope_allows(policy, wire_string(field(cur, "account"))) {
+    if !agent_scope_allows_account(policy, wire_string(field(cur, "account"))) {
         return .Refused { sentence: "Draft is outside client scope." }
     }
     let resolved = match mcpx_validate_local_file(raw_path, cfg.profile_dir) {
@@ -1569,7 +1552,7 @@ priv fn mcpx_attach_bytes(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEven
     }
     let cur = field(get_ok, "Draft")
     if !(cur is .Object { .. }) { return .Refused { sentence: "No draft with that id." } }
-    if !agent_scope_allows(policy, wire_string(field(cur, "account"))) {
+    if !agent_scope_allows_account(policy, wire_string(field(cur, "account"))) {
         return .Refused { sentence: "Draft is outside client scope." }
     }
     let final_name = mcpx_safe_name(name_in)
@@ -1613,7 +1596,7 @@ priv fn mcpx_forward(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
         return .Invalid { sentence: "request_read_receipt must be a boolean." }
     }
     let k = match mcpc_locate(tx, rx, conv) { .Ok(v) => v, .Err(e) => return e }
-    if !agent_scope_allows(policy, k.account) {
+    if !agent_scope_allows_account(policy, k.account) {
         return .Refused { sentence: "No conversation with that id is available to client \"${policy.id}\"." }
     }
     // Use ReaderTail so reading never marks mail read.
@@ -1696,7 +1679,7 @@ priv fn mcpx_save_attachments(tx: std.sync.Sink<Work>, rx: std.sync.Channel<Mail
     if account.len() == 0 || conv.len() == 0 || msg_id.len() == 0 {
         return .Invalid { sentence: "account, conversation, and message are required." }
     }
-    if !agent_scope_allows(policy, account) {
+    if !agent_scope_allows_account(policy, account) {
         return .Refused { sentence: "Account is outside client scope." }
     }
     let key = Key { account: account.clone(), id: conv.clone() }

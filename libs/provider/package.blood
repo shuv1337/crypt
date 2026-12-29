@@ -6,7 +6,7 @@ Package {
         symbols: ["blood_crypt_mail_*"]
         windows: Link {
             c_sources: ["native/mail_win.c"]
-            libs: ["ws2_32", "secur32"]
+            libs: ["ws2_32", "secur32", "crypt32"]
         }
         linux: Link {
             c_sources: ["native/mail_linux.c"]

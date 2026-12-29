@@ -161,21 +161,64 @@ fn pane_words(mut v: ui.View<Act>, key: str, text: str, pt: f32, face: u8, color
     ink(mut v, color)
 }
 
-/// A cautious guess at how wide `text` sets at `pt` points. The toolkit measures text only at
-/// layout, and a row decides what it has room for as it is declared: capitals and wide letters
-/// count wide, spaces and thin letters narrow, anything outside ASCII a full em a scalar.
+/// Approximate em-width of a non-ASCII Unicode scalar for `pane_guess_w`.
+fn pane_scalar_em(cp: u32) -> f32 {
+    // Combining marks, zero-width controls, and variation selectors take no advance.
+    if (cp >= 0x0300 && cp <= 0x036F) || (cp >= 0x200B && cp <= 0x200F) || (cp >= 0xFE00 && cp <= 0xFE0F) {
+        return 0.0
+    }
+    // Narrow spaces, middle dot, curly single quotes, bullet, and prime.
+    if cp == 0x00A0 || cp == 0x00B7 || (cp >= 0x2000 && cp <= 0x200A)
+        || (cp >= 0x2018 && cp <= 0x201B) || cp == 0x2022 || cp == 0x2024 || cp == 0x2032 {
+        return 0.3
+    }
+    // Curly double quotes.
+    if cp >= 0x201C && cp <= 0x201F { return 0.45 }
+    // Hyphens and en dash; em dash; horizontal ellipsis.
+    if cp >= 0x2010 && cp <= 0x2013 { return 0.5 }
+    if cp == 0x2014 { return 0.85 }
+    if cp == 0x2026 { return 0.6 }
+    // Latin-1 uppercase accented letters (excluding U+00D7 multiplication sign).
+    if cp >= 0x00C0 && cp <= 0x00DE && cp != 0x00D7 { return 0.7 }
+    // Latin-1 lowercase/punctuation, Latin Extended, Greek/Cyrillic, and Latin Extended Additional.
+    if cp < 0x0800 || (cp >= 0x1E00 && cp <= 0x1EFF) { return 0.58 }
+    // CJK, Hangul, kana, fullwidth forms, and emoji.
+    1.0
+}
+
+/// A cautious guess at how wide `text` sets at `pt` points, used where no `ui.View` is in
+/// hand (or as a fallback). Prefer `text_w` with `View.measure_text` when drawing controls.
 fn pane_guess_w(text: str, pt: f32) -> f32 {
     let em: f32 = 0.0
-    for i in 0..text.len() {
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
         let b = text.byte(i)
-        let part: f32 = if b >= 192 { 1.0 }
-            else if b >= 128 { 0.0 }
-            else if b >= 'A' && b <= 'Z' { 0.7 }
-            else if b >= '0' && b <= '9' { 0.62 }
-            else if b == 'm' || b == 'w' || b == '@' { 0.88 }
-            else if b == ' ' || b == 'i' || b == 'j' || b == 'l' || b == 't' || b == 'f' || b == '.' || b == ',' || b == ':' { 0.32 }
-            else { 0.56 }
-        em = em + part
+        if b < 0x80 {
+            let part: f32 = if b >= 'A' && b <= 'Z' { 0.7 }
+                else if b >= '0' && b <= '9' { 0.62 }
+                else if b == 'm' || b == 'w' || b == '@' { 0.88 }
+                else if b == ' ' || b == 'i' || b == 'j' || b == 'l' || b == 't' || b == 'f'
+                    || b == '.' || b == ',' || b == ':' || b == '\'' { 0.32 }
+                else { 0.56 }
+            em = em + part
+            i += 1
+        } else if b >= 0xC2 && b <= 0xDF && i + 1 < n {
+            let cp = ((b & 0x1F).to_u32() << 6) | (text.byte(i + 1) & 0x3F).to_u32()
+            em = em + pane_scalar_em(cp)
+            i += 2
+        } else if b >= 0xE0 && b <= 0xEF && i + 2 < n {
+            let cp = ((b & 0x0F).to_u32() << 12)
+                | ((text.byte(i + 1) & 0x3F).to_u32() << 6)
+                | (text.byte(i + 2) & 0x3F).to_u32()
+            em = em + pane_scalar_em(cp)
+            i += 3
+        } else if b >= 0xF0 {
+            em = em + 1.0
+            i += txt_scalar_step(text, i)
+        } else {
+            i += 1
+        }
     }
     em * pt
 }
@@ -260,6 +303,7 @@ fn pane_search(mut v: ui.View<Act>, s: Shell, k: Look) {
     let hint = "Search mail"
     if spaces_scope(s.list.scope) && s.place_of(s.list.scope) is .Some(i) { hint = "Search ${s.dir.places[i].name}" }
     v.text_field("q", hint, s.search.query, ui.FieldSpec { w: .Fill, h: .Fill, font: .Some(font(PT_CONTROL, ui.FACE_REGULAR)) }, on_search_edit)
+    if s.search.open { v.on_key(.Down, bare(), .SearchSubmit) }
     let fid = v.last_id()
     paper.v_style(mut v, ui.Style {
         bg: .Some(ui.Color.clear())
@@ -548,7 +592,8 @@ fn pane_marks_w(r: Row) -> f32 {
 fn pane_thread(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics, i: u64, r: Row, h: f32, who_w: f32) {
     let fill = triage_fill(s, k, i, r)
     let subject = if r.subject.len() == 0 { "(No subject)" } else { r.subject }
-    let room = m.list.w - TEXT_X - END_X - who_w - TIME_W - 2.0 * PANE_GAP - pane_marks_w(r)
+    let time_w = time_col_w(mut v)
+    let room = m.list.w - TEXT_X - END_X - who_w - time_w - 2.0 * PANE_GAP - pane_marks_w(r)
     let roomy = r.preview.len() > 0 && pane_guess_w(subject, PT_ROW) + PANE_GAP + PANE_PREVIEW <= room
     let box = v.open_stack("row", ui.Box { w: .Fill, h: .Fixed(h) })
     paper.v_pad(mut v, insets(ROW_INSET, 0.0, ROW_INSET, 0.0))
@@ -576,7 +621,7 @@ fn pane_thread(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics, i: u64, r: Ro
         line(mut v, "subject", subject, .Fill, PANE_ROW_LH, f, k.body)
     }
     pane_marks(mut v, k, r)
-    line(mut v, "when", r.when, .Fixed(TIME_W), PANE_META_LH, font_end(PT_META, ui.FACE_REGULAR), k.muted)
+    line(mut v, "when", r.when, .Fixed(time_w), PANE_META_LH, font_end(PT_META, ui.FACE_REGULAR), k.muted)
     v.end(move c)
     triage_check(mut v, s, k, i, r, h)
     v.end(move box)
@@ -832,6 +877,7 @@ fn pane_folders(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics) {
     paper.v_pad(mut v, insets(GUTTER, top, ui.nonneg_f32(m.width - GUTTER - sheet_w), GUTTER))
     let sheet = v.open_col("sheet", ui.Box { w: .Fill, h: .Fill, gap: 0.0 })
     paper.v_style(mut v, sheet_style(k))
+    draw_modal_keys(s, .Folders, mut v)
     let places = v.open_scroll("places", ui.Box { w: .Fill, h: .Fill, gap: 0.0 })
     paper.v_pad(mut v, insets(ROW_INSET, ROW_INSET, ROW_INSET, ROW_INSET))
     if !s.dir.loaded {

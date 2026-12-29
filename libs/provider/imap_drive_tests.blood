@@ -1,0 +1,251 @@
+namespace provider
+
+test "imapd_stream_hard_ms respects opt-in stream_ms without overriding tighter total_ms (#1)" {
+    // Default stream_ms == 0 preserves total_ms (even when total_ms < idle_ms).
+    assert imapd_stream_hard_ms(WireLimits { idle_ms: 10_000, total_ms: 20_000 }) == 20_000
+    assert imapd_stream_hard_ms(WireLimits { total_ms: 5_000 }) == 5_000
+    assert imapd_stream_hard_ms(WireLimits {}) == 600_000
+
+    // Zero total_ms, idle_ms, or write_ms disables waiting immediately.
+    assert imapd_stream_hard_ms(WireLimits { total_ms: 0, stream_ms: 600_000 }) == 0
+    assert imapd_stream_hard_ms(WireLimits { idle_ms: 0, stream_ms: 600_000 }) == 0
+    assert imapd_stream_hard_ms(WireLimits { write_ms: 0, stream_ms: 600_000 }) == 0
+
+    // Opt-in stream_ms extends listings up to stream_ms while each read stays capped at idle_ms.
+    let w = WireLimits { connect_ms: 15_000, write_ms: 20_000, idle_ms: 30_000, total_ms: 45_000, stream_ms: 600_000 }
+    assert imapd_stream_hard_ms(w) == 600_000
+    assert imapd_stream_hard_ms(WireLimits { total_ms: 900_000, stream_ms: 600_000 }) == 900_000
+
+    let start_ns: u64 = 1_000_000_000_000
+    let hard_by: u64 = wire_deadline(start_ns, imapd_stream_hard_ms(w))
+    let t120: u64 = wire_deadline(start_ns, 120_000)
+    assert wire_wait_ms(t120, hard_by, w.idle_ms) == 30_000
+    assert wire_wait_ms(t120, hard_by, w.write_ms) == 20_000
+    assert wire_wait_ms(wire_deadline(start_ns, 595_000), hard_by, w.idle_ms) == 5_000
+    assert wire_wait_ms(hard_by, hard_by, w.idle_ms) == 0
+}
+
+@derive(Copy, Eq)
+priv enum IdServerMode {
+    RequireId
+    PostAuthIdOnly
+    NoIdCap
+    RefuseIdNo
+    RefuseIdBad
+    DropOnId
+}
+
+priv struct IdServerState {
+    mode: IdServerMode = .RequireId
+    out: str = ""
+    tag: str = ""
+    authed: bool = false
+    saw_id: bool = false
+    id_count: u64 = 0
+    saw_enable: bool = false
+    drop_next_read: bool = false
+    id_line: str = ""
+    commands: Vec<str> = []
+}
+
+priv service IdServerScript {
+    fn reset(mode: IdServerMode)
+    fn greet()
+    fn hear(line: str)
+    fn answer() -> Option<str>
+    fn id_count() -> u64
+    fn id_line() -> str
+    fn saw_enable() -> bool
+}
+
+priv fn id_server_caps(st: IdServerState) -> str {
+    match st.mode {
+        .RequireId => "IMAP4rev1 AUTH=PLAIN ID",
+        .PostAuthIdOnly => if st.authed { "IMAP4rev1 ID" } else { "IMAP4rev1 AUTH=PLAIN" },
+        .NoIdCap => "IMAP4rev1 AUTH=PLAIN",
+        .RefuseIdNo => "IMAP4rev1 AUTH=PLAIN ID ENABLE CONDSTORE",
+        .RefuseIdBad => "IMAP4rev1 AUTH=PLAIN ID ENABLE CONDSTORE",
+        .DropOnId => "IMAP4rev1 AUTH=PLAIN ID",
+    }
+}
+
+priv fn id_server_reply(mut st: IdServerState, line: str) {
+    st.commands.push(line.clone())
+    let space = std.bytes.find_byte(line, 0, line.len(), ' ')
+    if space == line.len() {
+        st.authed = true
+        st.out.push("${st.tag} OK AUTHENTICATE completed\r\n")
+        return
+    }
+    let tag = line[0..space].clone()
+    let words = line[space + 1..line.len()].clone()
+    st.tag = tag.clone()
+    if words.starts_with("AUTHENTICATE PLAIN") {
+        st.out.push("+ \r\n")
+        return
+    }
+    if words == "CAPABILITY" {
+        let caps = id_server_caps(st)
+        st.out.push("* CAPABILITY ${caps}\r\n${tag} OK CAPABILITY completed\r\n")
+        return
+    }
+    if words.starts_with("ID ") {
+        st.id_count += 1
+        st.id_line = words.clone()
+        match st.mode {
+            .RefuseIdNo => st.out.push("${tag} NO ID refused\r\n"),
+            .RefuseIdBad => st.out.push("${tag} BAD ID rejected\r\n"),
+            .DropOnId => st.drop_next_read = true,
+            _ => {
+                if words == "ID (\"name\" \"Crypt\" \"version\" \"0.3.3\" \"vendor\" \"Anomaly\")" {
+                    st.saw_id = true
+                }
+                st.out.push("* ID (\"name\" \"Coremail\" \"version\" \"1.0\")\r\n${tag} OK ID completed\r\n")
+            },
+        }
+        return
+    }
+    if words.starts_with("ENABLE ") {
+        st.saw_enable = true
+        st.out.push("* ENABLED CONDSTORE\r\n${tag} OK ENABLE completed\r\n")
+        return
+    }
+    if words.starts_with("LIST ") {
+        st.out.push("* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n${tag} OK LIST completed\r\n")
+        return
+    }
+    if words.starts_with("EXAMINE ") || words.starts_with("SELECT ") {
+        if (st.mode is .RequireId | .PostAuthIdOnly) && !st.saw_id {
+            st.out.push("${tag} NO EXAMINE Unsafe Login. Please contact kefu@188.com for help\r\n")
+            return
+        }
+        st.out.push("* FLAGS (\\Seen \\Flagged)\r\n* 0 EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY 42] ok\r\n* OK [UIDNEXT 1] ok\r\n${tag} OK [READ-ONLY] EXAMINE completed\r\n")
+        return
+    }
+    if words == "LOGOUT" {
+        st.out.push("* BYE logging out\r\n${tag} OK LOGOUT completed\r\n")
+        return
+    }
+    st.out.push("${tag} BAD unexpected command\r\n")
+}
+
+priv layer IdServerScripted: IdServerScript {
+    let state: std.sync.Shared<std.sync.Mutex<IdServerState>> = std.sync.Shared.new_mutex<IdServerState>(IdServerState {})
+    fn reset(mode: IdServerMode) { state.with_mutex(|mut st: IdServerState| { st = IdServerState { mode } }) }
+    fn greet() {
+        state.with_mutex(|mut st: IdServerState| {
+            let caps = id_server_caps(st)
+            st.out.push("* OK [CAPABILITY ${caps}] Core Mail ready\r\n")
+        })
+    }
+    fn hear(line: str) { state.with_mutex(|mut st: IdServerState| { id_server_reply(mut st, line) }) }
+    fn answer() -> Option<str> {
+        state.with_mutex(|mut st: IdServerState| -> Option<str> {
+            if st.drop_next_read { return .None }
+            .Some(std.mem.take(mut st.out))
+        })
+    }
+    fn id_count() -> u64 { state.with_mutex(|mut st: IdServerState| -> u64 { st.id_count }) }
+    fn id_line() -> str { state.with_mutex(|mut st: IdServerState| -> str { st.id_line.clone() }) }
+    fn saw_enable() -> bool { state.with_mutex(|mut st: IdServerState| -> bool { st.saw_enable }) }
+}
+
+priv layer IdServerWire: MailWire needs { IdServerScript } {
+    fn open(host: str, port: u16, timeout_ms: u64) -> u64 fails { WireFault } {
+        if host != "imap.example.com" || port != 993 { fail .Invalid }
+        IdServerScript.greet()
+        1
+    }
+    fn open_smtp_starttls(host: str, port: u16, timeout_ms: u64) -> u64 fails { WireFault } { fail .Invalid }
+    fn open_loopback(server: MailServer, start: WireStart, timeout_ms: u64) -> u64 fails { WireFault } { fail .Invalid }
+    fn loopback_pin(server: MailServer, start: WireStart, timeout_ms: u64) -> str fails { WireFault } { fail .Invalid }
+    fn write(conn: u64, bytes: [u8], timeout_ms: u64) fails { WireFault } {
+        let text = std.text.from_utf8_slice(bytes) ?? ""
+        let from: u64 = 0
+        for i in 0..text.len() {
+            if text.byte(i) != '\n' || i == 0 { continue }
+            IdServerScript.hear(text[from..i - 1].clone())
+            from = i + 1
+        }
+    }
+    fn read(conn: u64, max: u64, timeout_ms: u64) -> Vec<u8> fails { WireFault } {
+        let .Some(reply) = IdServerScript.answer() else { fail .Closed }
+        let out: Vec<u8> = []
+        out.push_bytes(reply)
+        out
+    }
+    fn close(conn: u64) {}
+}
+
+test "imap_open sends RFC 2971 ID before EXAMINE when server advertises ID (#161)" {
+    provide { std.sys.Host, IdServerScripted, IdServerWire } {
+        IdServerScript.reset(.RequireId)
+        let server = MailServer { host: "imap.example.com", port: 993 }
+        let auth = SignIn.Password { user: "alice@example.com", secret: "authcode" }
+        let link = imap_open(server, auth, WireLimits {}, ImapLimits {})?
+        defer ImapLink.close(move link)
+        assert link.folders().len() == 1
+        let synced = link.sync("INBOX", "INBOX", "", [])?
+        assert synced.validity == 42
+        assert IdServerScript.id_count() == 1
+        assert IdServerScript.id_line() == "ID (\"name\" \"Crypt\" \"version\" \"0.3.3\" \"vendor\" \"Anomaly\")"
+        // Refreshing folders on the same connection does not re-send ID.
+        let refreshed = link.list()?
+        assert refreshed.len() == 1
+        assert IdServerScript.id_count() == 1
+    }
+}
+
+test "imap_open handles post-auth ID, missing ID, NO/BAD refusal, and drop during ID (#161)" {
+    let server = MailServer { host: "imap.example.com", port: 993 }
+    let auth = SignIn.Password { user: "alice@example.com", secret: "authcode" }
+
+    // ID advertised only in post-auth CAPABILITY is still sent before EXAMINE.
+    provide { std.sys.Host, IdServerScripted, IdServerWire } {
+        IdServerScript.reset(.PostAuthIdOnly)
+        let link = imap_open(server, auth, WireLimits {}, ImapLimits {})?
+        defer ImapLink.close(move link)
+        let synced = link.sync("INBOX", "INBOX", "", [])?
+        assert synced.validity == 42
+        assert IdServerScript.id_count() == 1
+    }
+
+    // Server without ID capability never receives ID.
+    provide { std.sys.Host, IdServerScripted, IdServerWire } {
+        IdServerScript.reset(.NoIdCap)
+        let link = imap_open(server, auth, WireLimits {}, ImapLimits {})?
+        defer ImapLink.close(move link)
+        let synced = link.sync("INBOX", "INBOX", "", [])?
+        assert synced.validity == 42
+        assert IdServerScript.id_count() == 0
+    }
+
+    // Tagged NO or BAD to ID still proceeds through ENABLE, LIST, and EXAMINE.
+    for mode in [IdServerMode.RefuseIdNo, IdServerMode.RefuseIdBad] {
+        provide { std.sys.Host, IdServerScripted, IdServerWire } {
+            IdServerScript.reset(mode)
+            let link = imap_open(server, auth, WireLimits {}, ImapLimits {})?
+            defer ImapLink.close(move link)
+            assert IdServerScript.id_count() == 1
+            assert IdServerScript.saw_enable()
+            assert link.folders().len() == 1
+            let synced = link.sync("INBOX", "INBOX", "", [])?
+            assert synced.validity == 42
+        }
+    }
+
+    // Connection dropped while awaiting ID fails cleanly with the transport error.
+    provide { std.sys.Host, IdServerScripted, IdServerWire } {
+        IdServerScript.reset(.DropOnId)
+        let dropped = try {
+            let link = imap_open(server, auth, WireLimits {}, ImapLimits {})?
+            ImapLink.close(move link)
+            false
+        } catch {
+            ProviderError.Offline => true,
+            _ => ?,
+        }
+        assert dropped
+        assert IdServerScript.id_count() == 1
+    }
+}

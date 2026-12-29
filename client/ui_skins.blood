@@ -155,28 +155,79 @@ pub fn ui_unread_summary(s: Shell, tabs: Vec<BandTab>, compact: bool) -> str {
     if issue == "" { summary } else { "${summary} · ${issue}" }
 }
 
-/// Renders the quiet unread count followed by an independently clickable status (such as
-/// `Keychain locked`) for the Classic and Wide layout bars.
-pub fn ui_draw_unread_status(mut v: ui.View<Act>, s: Shell, k: Look, tabs: Vec<BandTab>, compact: bool, width: f32) {
+const UI_STATUS_SEP_W: f32 = 10.0
+const UI_STATUS_SUM_PAD: f32 = 2.0
+const UI_STATUS_ISSUE_PAD: f32 = 6.0
+
+/// Picks the unread label that fits cleanly inside `room` points in `f` without truncating:
+/// `"Nothing unread"` -> `"All read"` -> `""` (hidden) when `count == 0`, and
+/// `"N unread"` -> `""` when `count > 0`. When `compact` is true, starts at `"All read"`.
+pub fn ui_fit_unread_label(mut v: ui.View<Act>, count: u64, compact: bool, room: f32, f: ui.Font) -> (str, f32) {
+    let full = band_count(count, compact)
+    let full_w = text_w(mut v, full, f)
+    if full_w <= room { return (full, full_w) }
+    if count == 0 && !compact {
+        let short = band_count(0, true)
+        let short_w = text_w(mut v, short, f)
+        if short_w <= room { return (short, short_w) }
+    }
+    ("", 0.0)
+}
+
+/// Minimum width `ui_draw_unread_status` needs to stay visible without truncating the unread
+/// label (when there is an active issue, the clickable issue alone; otherwise the shortest
+/// unread label).
+pub fn ui_unread_status_min_w(mut v: ui.View<Act>, s: Shell, tabs: Vec<BandTab>, compact: bool) -> f32 {
+    let f = font(PT_META, ui.FACE_REGULAR)
+    let (_, issue) = ui_band_issue(s)
+    if issue != "" { return text_w(mut v, issue, f) + UI_STATUS_ISSUE_PAD }
     let count = s.list.unread
     for t in tabs { if t.on { count = t.unread; break } }
-    let summary = band_count(count, compact)
+    let short = band_count(count, compact || count == 0)
+    text_w(mut v, short, f) + UI_STATUS_SUM_PAD
+}
+
+/// Exact width taken by `ui_draw_unread_status` for the best step that fits inside `room`,
+/// or `0.0` when nothing fits cleanly.
+pub fn ui_unread_status_fit_w(mut v: ui.View<Act>, s: Shell, tabs: Vec<BandTab>, compact: bool, room: f32) -> f32 {
+    let f = font(PT_META, ui.FACE_REGULAR)
+    let count = s.list.unread
+    for t in tabs { if t.on { count = t.unread; break } }
+    let (_, issue) = ui_band_issue(s)
+    if issue == "" {
+        let (shown, shown_w) = ui_fit_unread_label(mut v, count, compact, ui.nonneg_f32(room - UI_STATUS_SUM_PAD), f)
+        return if shown != "" { shown_w + UI_STATUS_SUM_PAD } else { 0.0 }
+    }
+    let issue_w = text_w(mut v, issue, f) + UI_STATUS_ISSUE_PAD
+    if room < issue_w { return 0.0 }
+    let sum_room = ui.nonneg_f32(room - UI_STATUS_SEP_W - issue_w - UI_STATUS_SUM_PAD)
+    let (shown, shown_w) = ui_fit_unread_label(mut v, count, compact, sum_room, f)
+    if shown != "" { shown_w + UI_STATUS_SUM_PAD + UI_STATUS_SEP_W + issue_w } else { issue_w }
+}
+
+/// Renders the quiet unread count followed by an independently clickable status (such as
+/// `Keychain locked`) for the Classic and Wide layout bars. Steps `"Nothing unread"` down to
+/// `"All read"` and then hides the unread count when cramped rather than middle-truncating it.
+pub fn ui_draw_unread_status(mut v: ui.View<Act>, s: Shell, k: Look, tabs: Vec<BandTab>, compact: bool, width: f32) {
+    let f = font(PT_META, ui.FACE_REGULAR)
+    let count = s.list.unread
+    for t in tabs { if t.on { count = t.unread; break } }
     let (issue_kind, issue) = ui_band_issue(s)
     if issue == "" {
-        let fitted = middle_fit(summary, pane_guess_w(summary, PT_META), width)
-        line(mut v, "unread", fitted, .Fixed(width), PANE_META_LH, font(PT_META, ui.FACE_REGULAR), k.muted)
+        let (shown, _) = ui_fit_unread_label(mut v, count, compact, ui.nonneg_f32(width - UI_STATUS_SUM_PAD), f)
+        if shown != "" {
+            line(mut v, "unread", shown, .Fixed(width), PANE_META_LH, f, k.muted)
+        }
         return
     }
-    let sep_w: f32 = 10.0
-    let issue_w = std.num.min<f32>(width, pane_guess_w(issue, PT_META) + 6.0)
-    let sum_need = pane_guess_w(summary, PT_META) + 4.0
-    let show_sum = width >= sep_w + issue_w + 36.0
+    let issue_w = std.num.min<f32>(width, text_w(mut v, issue, f) + UI_STATUS_ISSUE_PAD)
+    let sum_room = ui.nonneg_f32(width - UI_STATUS_SEP_W - issue_w - UI_STATUS_SUM_PAD)
+    let (shown, shown_w) = ui_fit_unread_label(mut v, count, compact, sum_room, f)
     let row = v.open_row("status_row", ui.Box { w: .Fixed(width), h: .Fixed(26.0), gap: 0.0, align: .Center })
-    if show_sum {
-        let sum_w = std.num.min<f32>(sum_need, ui.nonneg_f32(width - sep_w - issue_w))
-        let fitted_s = middle_fit(summary, pane_guess_w(summary, PT_META), sum_w)
-        line(mut v, "unread", fitted_s, .Fixed(sum_w), PANE_META_LH, font(PT_META, ui.FACE_REGULAR), k.muted)
-        line(mut v, "dot", "·", .Fixed(sep_w), PANE_META_LH, font_mid(PT_META, ui.FACE_REGULAR), k.faint)
+    if shown != "" {
+        let sum_w = shown_w + UI_STATUS_SUM_PAD
+        line(mut v, "unread", shown, .Fixed(sum_w), PANE_META_LH, f, k.muted)
+        line(mut v, "dot", "·", .Fixed(UI_STATUS_SEP_W), PANE_META_LH, font_mid(PT_META, ui.FACE_REGULAR), k.faint)
     }
     let said = if issue_kind == "Keychain" { "Keychain locked. Unlock Keychain" } else if issue_kind == "Offline" { "Offline. Refresh" } else { "${issue}. Open Settings" }
     let ibox = v.open_stack("issue", ui.Box { w: .Fixed(issue_w), h: .Fixed(26.0) })
@@ -184,9 +235,8 @@ pub fn ui_draw_unread_status(mut v: ui.View<Act>, s: Shell, k: Look, tabs: Vec<B
     let inner = v.open_row("text", ui.Box { w: .Fill, h: .Fill, gap: 0.0, align: .Center })
     v.decorative()
     paper.v_pad(mut v, insets(2.0, 0.0, 2.0, 0.0))
-    let fitted_i = middle_fit(issue, pane_guess_w(issue, PT_META), ui.nonneg_f32(issue_w - 4.0))
     let itone = if iid == s.hover { k.text } else if issue_kind == "Keychain" || issue_kind == "SignIn" { k.warn } else { k.muted }
-    line(mut v, "name", fitted_i, .Fill, PANE_META_LH, font(PT_META, ui.FACE_REGULAR), itone)
+    line(mut v, "name", issue, .Fill, PANE_META_LH, f, itone)
     v.end(move inner)
     v.end(move ibox)
     v.end(move row)
@@ -240,8 +290,9 @@ pub fn ui_compose_button(mut v: ui.View<Act>, s: Shell, k: Look, key: str, label
     v.decorative()
     paper.v_pad(mut v, insets(10.0, 0.0, 11.0, 0.0))
     symbol(mut v, "glyph", "square.and.pencil", 15.0, 13.0, tone)
-    line(mut v, "name", label_text, .Fixed(pane_guess_w(label_text, PT_META) + 2.0), PANE_META_LH,
-        font(PT_META, ui.FACE_MEDIUM), tone)
+    let label_f = font(PT_META, ui.FACE_MEDIUM)
+    let label_w = text_w(mut v, label_text, label_f) + 2.0
+    line(mut v, "name", label_text, .Fixed(label_w), PANE_META_LH, label_f, tone)
     v.end(move row)
     v.end(move box)
 }

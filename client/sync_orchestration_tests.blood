@@ -93,8 +93,42 @@ test "intents_ripe_summary excludes blocked queued intents and intents_claim hon
 
 test "gmail_history emits Present without duplicate Placements for newly added messages" {
     let body = "{\"history\":[{\"id\":\"10\",\"messagesAdded\":[{\"message\":{\"id\":\"g1\",\"threadId\":\"t1\",\"labelIds\":[\"INBOX\",\"UNREAD\"]}}]}],\"historyId\":\"10\"}"
-    let reply = http.FetchReply { status: 200, headers: "", body: std.bytes.of_str(body), final_url: "" }
+    let reply = http.Reply { status: 200, headers: "", body: std.bytes.of_str(body) }
     let hist = provider.gmail_history(reply)?
     assert hist.changes.len() == 1
     assert match hist.changes[0] { .Present { key, .. } => key == "g1", _ => false }
+}
+
+test "bridge_note_configured resets backoff and nudges only the reading account (#99)" {
+    let sched = AutoSync { enabled: true, interval_ms: AUTOSYNC_INTERVAL_MS }
+    sched.paces.push(AccountPace { account: "a", failures: 4, send_failures: 2, next_sync_ms: 9_000 })
+    sched.paces.push(AccountPace { account: "b", failures: 0, last_sync_ms: 100, next_sync_ms: 9_000 })
+
+    // SMTP-only setup clears send backoff without nudging a pull on either account.
+    let smtp_only = "{\"ok\":\"Configured\",\"sending\":\"a\"}"
+    assert bridge_parse_configured(smtp_only) is .Some(.SendingOnly { account: "a" })
+    bridge_note_configured(mut sched, smtp_only)
+    assert sched.paces[0].failures == 0 && sched.paces[0].send_failures == 0 && !sched.paces[0].nudged
+    assert sched.paces[1].next_sync_ms == 9_000 && !sched.paces[1].nudged
+
+    // Reading sign-in clears backoff and nudges only the signed-in account.
+    sched.paces[0].failures = 3
+    let both = "{\"ok\":\"Configured\",\"reading\":\"a\",\"sending\":\"a\"}"
+    assert bridge_parse_configured(both) is .Some(.Reading { account: "a", .. })
+    bridge_note_configured(mut sched, both)
+    assert sched.paces[0].failures == 0 && sched.paces[0].nudged && sched.paces[0].next_sync_ms == 1
+    assert sched.paces[1].next_sync_ms == 9_000 && !sched.paces[1].nudged
+
+    // Non-Configured replies are ignored.
+    assert bridge_parse_configured("{\"err\":\"Offline\"}") is .None
+    bridge_note_configured(mut sched, "{\"err\":\"Offline\"}")
+
+    // pull_work_cancels_initial only cancels for matching account or global commands.
+    assert pull_work_cancels_initial(.Command { json: "{\"Remove\":\"a\"}" }, "a")
+    assert !pull_work_cancels_initial(.Command { json: "{\"Remove\":\"b\"}" }, "a")
+    assert pull_work_cancels_initial(.Command { json: "{\"Sync\":{\"account\":\"a\"}}" }, "a")
+    assert !pull_work_cancels_initial(.Command { json: "{\"Sync\":{\"account\":\"b\"}}" }, "a")
+    assert pull_work_cancels_initial(.Command { json: "{\"CheckNow\":null}" }, "a")
+    assert pull_work_cancels_initial(.SetAutoSync { on: true }, "a")
+    assert !pull_work_cancels_initial(.SetAutoSync { on: false }, "a")
 }

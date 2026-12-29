@@ -547,7 +547,7 @@ pub fn in_new_mail(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out
 
 /// Count a message only once even when the recipient also appears on Cc. Match the parsed
 /// address, so writing to cleo doesn't also count as writing to leo.
-priv fn in_recent(mut db: sqlite.Db, wanted: Vec<str>, now_ms: u64) -> Map<str, i64> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+priv fn in_recent(mut db: sqlite.Db, wanted: Map<str, bool>, now_ms: u64) -> Map<str, i64> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
     let counts: Map<str, i64> = Map.new()
     if wanted.len() == 0 { return counts }
     let since: i64 = now_ms.to_i64() - 7776000000
@@ -555,15 +555,16 @@ priv fn in_recent(mut db: sqlite.Db, wanted: Vec<str>, now_ms: u64) -> Map<str, 
         AND NOT EXISTS (SELECT 1 FROM placements p JOIN mailboxes b ON b.id = p.mailbox WHERE p.rid = messages.rid AND b.role = 'drafts')")?
     defer { let _ = try st.close() }
     bind(mut st, [.Int(since), .UInt(now_ms)])?
+    let counted: Map<str, bool> = Map.new()
     while st.step()? {
         let recipients: str = st.text(0)?
         let cc: str = st.text(1)?
-        let counted: Vec<str> = []
+        counted.clear()
         for p in in_recipients(recipients, cc) {
             if !wanted.contains(p.address) || counted.contains(p.address) { continue }
             let n: i64 = counts.lookup(p.address) ?? 0
             counts.insert(p.address.clone(), n + 1)
-            counted.push(p.address.clone())
+            counted.insert(p.address.clone(), true)
         }
     }
     counts
@@ -585,7 +586,7 @@ pub fn in_people(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: 
     let query: str = lower(want_text(args, "query")?)
     let limit: u64 = std.num.max<i64>(1, std.num.min<i64>(want_int(args, "limit")?, 50)).to_u64()
     let hits: Vec<in_Hit> = []
-    let wanted: Vec<str> = []
+    let wanted: Map<str, bool> = Map.new()
     {
         let st = db.prepare("SELECT name, address, written, max(last_seen_ms, last_written_ms) AS activity
             FROM people WHERE instr(lower(name), ?1) > 0 OR instr(address, ?1) > 0
@@ -595,7 +596,7 @@ pub fn in_people(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: 
         while st.step()? {
             let address: str = st.text(1)?
             let written: bool = st.int(2)? > 0
-            if written { wanted.push(address.clone()) }
+            if written { wanted.insert(address.clone(), true) }
             hits.push(in_Hit { name: st.text(0)?, address, written, seen: st.int(3)? })
         }
     }

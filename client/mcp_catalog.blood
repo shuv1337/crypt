@@ -406,7 +406,7 @@ priv fn mcpc_filter_read_result(name: str, policy: AgentPolicy, unified: bool, j
     if !(root is .Object { .. }) { return .Done { json: json.clone() } }
     if name == "read_conversation" {
         let acc = wire_string(field(root, "account"))
-        if !agent_scope_allows(policy, acc) {
+        if !agent_scope_allows_account(policy, acc) {
             return .Refused { sentence: "No conversation with that id is available to client \"${policy.id}\"." }
         }
         return .Done { json: json.clone() }
@@ -453,7 +453,7 @@ priv fn mcpc_filter_read_result(name: str, policy: AgentPolicy, unified: bool, j
         let kept: u64 = 0
         if field(root, list_key) is .List { items } {
             for j in 0..items.len() {
-                if agent_scope_allows(policy, wire_string(field(items.get(j), "account"))) { kept += 1 }
+                if agent_scope_allows_account(policy, wire_string(field(items.get(j), "account"))) { kept += 1 }
             }
         }
         let out = post.Out.new()
@@ -468,7 +468,7 @@ priv fn mcpc_filter_read_result(name: str, policy: AgentPolicy, unified: bool, j
                     out.list()
                     for j in 0..items.len() {
                         let row = items.get(j)
-                        if agent_scope_allows(policy, wire_string(field(row, "account"))) {
+                        if agent_scope_allows_account(policy, wire_string(field(row, "account"))) {
                             mcpc_write_scrubbed(mut out, row)
                         }
                     }
@@ -522,7 +522,7 @@ pub fn mcp_catalog_call(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>
                 return .Refused { sentence: "Mailbox is outside client \"${policy.id}\" scope." }
             }
             let acc = wire_string(field(args, "account"))
-            if acc.len() > 0 && !agent_scope_allows(policy, acc) {
+            if acc.len() > 0 && !agent_scope_allows_account(policy, acc) {
                 return .Refused { sentence: "Account is outside client \"${policy.id}\" scope." }
             }
         }

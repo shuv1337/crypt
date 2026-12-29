@@ -1,41 +1,87 @@
 #!/bin/sh
-# Run the pinned public Blood 0.0.21 toolchain (installed via scripts/install-toolchain.sh).
+# Run the pinned public Blood 0.0.26 toolchain (installed via scripts/install-toolchain.sh).
 set -eu
 root=$(CDPATH='' cd -- "$(dirname "$0")/.." && pwd)
 cd "$root"
 if [ -n "${BLOOD_SDK:-}" ]; then
     sdk=$BLOOD_SDK
 else
-    sdk="$root/.toolchain/blood-0.0.21"
+    sdk="$root/.toolchain/blood-0.0.26"
 fi
 blood=$sdk/bin/blood
 if [ ! -x "$blood" ] || [ ! -d "$sdk/bin/std-store" ]; then
-    echo 'Run `bash scripts/install-toolchain.sh` or set BLOOD_SDK to the Blood 0.0.21 SDK.' >&2
+    echo 'Run `bash scripts/install-toolchain.sh` or set BLOOD_SDK to the Blood 0.0.26 SDK.' >&2
     exit 1
 fi
-case "$("$blood" --version)" in
-    'blood 0.0.21 (#6a1e4800,'*) ;;
-    # The published Linux x86_64 compiler carries its own build hash.
-    'blood 0.0.21 (#ecd70744,'*) ;;
-    *) echo 'Crypt requires Blood 0.0.21 (#6a1e4800).' >&2; exit 1 ;;
+# Stage-id hash in --version is per-target (macOS arm64, Linux x86_64, Linux arm64).
+ver=$("$blood" --version)
+case "$ver" in
+    'blood 0.0.26 (#26b18274,'*|'blood 0.0.26 (#9278c48e,'*|'blood 0.0.26 (#be87d287,'*) ;;
+    *) echo 'Crypt requires Blood 0.0.26 (#26b18274 / #9278c48e / #be87d287).' >&2; exit 1 ;;
 esac
 
-mkdir -p .blood
-need_pkg=0
-if [ ! -d pkg/ui ] || [ ! -d pkg/http ]; then
-    need_pkg=1
-elif [ -f "$sdk/pkg/.stamp" ]; then
-    if [ ! -f pkg/.stamp ] || ! cmp -s "$sdk/pkg/.stamp" pkg/.stamp; then
-        need_pkg=1
+# Every pkg/* workspace member declared in workspace.blood.
+req_pkgs='abi color gpu html motion tls tls/io diff verify schedule http ui/authority ui/doc ui/handoff ui/render_plan ui/tokens ui image'
+
+missing_pkg_file() {
+    base=$1
+    for p in $req_pkgs; do
+        if [ ! -f "$base/$p/package.blood" ]; then
+            printf '%s/package.blood' "$p"
+            return 0
+        fi
+    done
+    if [ ! -f "$base/http/h1/fetch.blood" ]; then
+        printf 'http/h1/fetch.blood'
+        return 0
     fi
+    return 1
+}
+
+mkdir -p .blood
+if [ -f "$sdk/pkg/.stamp" ]; then
+    want_stamp=$(cat "$sdk/pkg/.stamp")
+    case "$want_stamp" in
+        '0.0.26-'*) ;;
+        *) echo "The Blood SDK pkg/.stamp does not match Blood 0.0.26: $want_stamp" >&2; exit 1 ;;
+    esac
+else
+    # Unstamped SDK (e.g. manually extracted source archive): validate manifests and derive a
+    # version/path/manifest stamp so an older staged pkg/ (such as 0.0.21) is never reused.
+    if [ ! -d "$sdk/pkg" ]; then
+        echo 'The Blood SDK is missing pkg/.' >&2
+        exit 1
+    fi
+    if miss=$(missing_pkg_file "$sdk/pkg"); then
+        echo "The Blood SDK is missing pkg/$miss." >&2
+        exit 1
+    fi
+    sdk_pkg=$(CDPATH='' cd -- "$sdk/pkg" && pwd)
+    manifest_sig=$(for p in $req_pkgs; do printf '%s\n' "$p"; cat "$sdk_pkg/$p/package.blood"; done | cksum | tr ' ' ':')
+    want_stamp="unstamped:${ver}:${sdk_pkg}:${manifest_sig}"
+fi
+
+need_pkg=0
+if [ ! -f pkg/.stamp ] || [ "$(cat pkg/.stamp)" != "$want_stamp" ]; then
+    need_pkg=1
+elif missing_pkg_file pkg >/dev/null; then
+    need_pkg=1
 fi
 if [ "$need_pkg" -ne 0 ]; then
-    [ -d "$sdk/pkg/ui" ] && [ -d "$sdk/pkg/http" ] || {
-        echo 'The Blood SDK is missing pkg/ui or pkg/http.' >&2; exit 1
-    }
+    if miss=$(missing_pkg_file "$sdk/pkg"); then
+        echo "The Blood SDK is missing pkg/$miss." >&2
+        exit 1
+    fi
+    if ! grep -Fq 'pub fn http.Reader.head_cloned(' "$sdk/pkg/http/h1/fetch.blood" 2>/dev/null; then
+        echo 'The Blood SDK pkg/http/h1/fetch.blood is missing the Crypt Reader helper patch; run `bash scripts/install-toolchain.sh --force`.' >&2
+        exit 1
+    fi
     staging=$(mktemp -d .blood/sdk.XXXXXXXX)
     trap 'chmod -R u+w "$staging" 2>/dev/null || true; rm -rf "$staging"' EXIT
     cp -R "$sdk/pkg" "$staging/pkg"
+    if [ ! -f "$sdk/pkg/.stamp" ]; then
+        printf '%s\n' "$want_stamp" > "$staging/pkg/.stamp"
+    fi
     if [ -e pkg ]; then
         old=$(mktemp -d .blood/pkg-old.XXXXXXXX)
         rmdir "$old"

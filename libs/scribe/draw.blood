@@ -58,7 +58,7 @@ fn dr_luma(r: f32, g: f32, b: f32) -> f32 { 0.2126 * r + 0.7152 * g + 0.0722 * b
 /// over a grey lands on the stylesheet's colour exactly.
 fn dr_wash(r: u8, g: u8, b: u8, alpha: f32, ground: u8) -> ui.Color {
     let ink = ui.Color.srgb(r, g, b, alpha)
-    let under = ui.srgb_u8_to_linear(ground)
+    let under = color.from_srgb_u8(ground)
     let rest = (1.0 - alpha) * ground.to_f32() / 255.0
     let sr = dr_linear(alpha * r.to_f32() / 255.0 + rest)
     let sg = dr_linear(alpha * g.to_f32() / 255.0 + rest)
@@ -226,7 +226,7 @@ fn dr_field<Msg>(mut v: ui.View<Msg>, e: Editor) {
         std.buf.push_str(mut v.decl.bytes.items, "Message")
     }
     let value_at = v.decl.bytes.len()
-    std.buf.push_str(mut v.decl.bytes.items, e.doc.text)
+    std.buf.push_str(mut v.decl.bytes.items, e.doc.text())
     let end = v.decl.bytes.len()
     // The declaration's offsets are 32 bits wide.
     if end > 4294967295 { return }

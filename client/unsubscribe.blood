@@ -59,9 +59,10 @@ fn list_confirm(mut s: Shell, item: ListRequest) {
 
 fn list_plan(item: ListRequest, room: f32, inner: f32) -> LnkPlan {
     let offer = item.offer
-    let host = middle_fit(offer.to, lnk_wide(offer.to, PT_PALETTE, true), room)
+    let wide = lnk_wide(offer.to, PT_PALETTE, true)
+    let host = middle_fit(offer.to, wide, room)
     let lines: Vec<str> = []
-    if host != offer.to { lines = lnk_lines(offer.to, false, PT_META, room, 32) }
+    if wide > room || host != offer.to { lines = lnk_lines(offer.to, false, PT_META, room, 32) }
     if offer.subject != "" {
         for line in lnk_lines("Subject: ${offer.subject}", false, PT_META, room, 32) { lines.push(line.clone()) }
     }

@@ -107,7 +107,7 @@ fn coach_press(mut v: ui.View<Act>, k: Look, n: u64, caps: str, done: bool) {
         paper.v_style(mut v, ui.Style {
             bg: .Some(if done { k.primary } else { k.key }), border_w: 1.0, border: .Some(k.key_edge)
             radius: R_KEYCAP, pad: ui.Insets.xy(6.0, 0.0)
-            transition: .Curve(ui.motion.Spring { duration: 0.12, bounce: 0.0 })
+            transition: .Curve(motion.Spring { duration: 0.12, bounce: 0.0 })
         })
         v.text_box("t", cap_title(parts[i]), .Hug, .Hug, v.style(ui.Style { font: font(PT_SMALL, ui.FACE_MEDIUM) }))
         ink(mut v, if done { k.on_primary } else { k.muted })

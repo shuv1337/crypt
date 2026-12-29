@@ -31,6 +31,7 @@ pub enum RkAct {
     DraftFollowSet { at_ms: i64 }
     DraftFollowClear
     DraftDelete { index: u64 }
+    DraftDeleteFocused
 }
 
 /// The focused message index if `msg_cursor` is set and valid, else the newest (last) message.
@@ -436,6 +437,19 @@ pub fn rk_draft_focused(s: Shell) -> Option<u64> {
     .None
 }
 
+/// Whether any currently listed row in `PaletteMode.Drafts` refers to a local draft.
+pub fn rk_has_local_draft(s: Shell) -> bool {
+    if s.palette.mode != PaletteMode.Drafts { return false }
+    for item in s.palette.items {
+        if item.act is .DraftOpen { index } {
+            if index < s.palette.drafts.len() && s.palette.drafts[index].local { return true }
+        } else if item.act is .ReaderKey { act: .DraftDelete { index } } {
+            if index < s.palette.drafts.len() && s.palette.drafts[index].local { return true }
+        }
+    }
+    false
+}
+
 /// Appends the "Delete draft" row in `PaletteMode.Drafts` for the focused local draft.
 pub fn rk_draft_delete_row(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
     let idx = s.palette.draft_focus
@@ -459,7 +473,16 @@ pub fn rk_drafts_moved(mut s: Shell) {
             let first = s.palette.first
             s.palette.draft_focus = want
             palette_refresh(mut s)
-            if keep < s.palette.items.len() { s.palette.cursor = keep }
+            let found = false
+            for i in 0..s.palette.items.len() {
+                if s.palette.items[i].act is .DraftOpen { index: idx } && idx == index {
+                    s.palette.cursor = i
+                    found = true
+                    break
+                }
+            }
+            if !found && keep < s.palette.items.len() { s.palette.cursor = keep }
+            rk_drafts_refreshed(mut s)
             s.palette.first = first
             pal_clamp(mut s.palette)
         }
@@ -600,5 +623,10 @@ pub fn rk_reduce(mut s: Shell, act: RkAct) {
             s.say("Follow-up cleared", .Quiet, "", .Nothing, 2500)
         }
         .DraftDelete { index } => rk_delete_draft(mut s, index)
+        .DraftDeleteFocused => {
+            if s.palette.open && s.palette.mode == PaletteMode.Drafts && !snip_card(s) && !keymap_recording(s) {
+                if rk_draft_focused(s) is .Some(index) { rk_delete_draft(mut s, index) }
+            }
+        }
     }
 }

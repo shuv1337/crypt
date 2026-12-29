@@ -9,9 +9,21 @@ namespace crypt
 // Each call branches on the target itself, so other platforms' builds never name a symbol
 // only mac/beacon.m defines (`std.os.macos`'s own note).
 
-fn bcn_state(refresh: bool) -> u64 needs { NativeDesktop } {
-    if std.os.target_os() != 1u8 { return 0 }
-    NativeDesktop.beacon_state(if refresh { 1 } else { 0 })
+// Wire codes returned by `blood_crypt_beacon_state` (`BeaconAnswer` in mac/beacon.m).
+const BCN_ANSWER_UNASKED: u64 = 1
+const BCN_ANSWER_ALLOWED: u64 = 2
+const BCN_ANSWER_REFUSED: u64 = 3
+
+fn bcn_consent(code: u64) -> BeaconConsent {
+    if code == BCN_ANSWER_UNASKED { return .Unasked }
+    if code == BCN_ANSWER_ALLOWED { return .Allowed }
+    if code == BCN_ANSWER_REFUSED { return .Refused }
+    .Unavailable
+}
+
+fn bcn_state(refresh: bool) -> BeaconConsent needs { NativeDesktop } {
+    if std.os.target_os() != 1u8 { return .Unavailable }
+    bcn_consent(NativeDesktop.beacon_state(if refresh { 1 } else { 0 }))
 }
 
 fn bcn_start(host: u64) -> u64 needs { NativeDesktop } {
@@ -57,21 +69,12 @@ fn bcn_press() -> str needs { NativeDesktop } {
     std.text.from_utf8_slice(bytes[0..count]) ?? ""
 }
 
-fn bcn_consent(code: u64) -> BeaconConsent {
-    match code {
-        1 => .Unasked
-        2 => .Allowed
-        3 => .Refused
-        _ => .Unavailable
-    }
-}
-
 /// Whether this window may reach the system at all, said once when the window is up (a
 /// capture never gets here): a Mac's window, not a demo, in the packaged app. Reading that
 /// touches nothing.
 pub fn beacon_install(mut s: Shell, l: Launch) needs { NativeDesktop } {
     if !std.os.macos() || !(l.mode is .Window) || l.demo { return }
-    if bcn_state(false) == 0 { return }
+    if bcn_state(false) == BeaconConsent.Unavailable { return }
     s.beacon.live = true
     // An online window checks for new mail as it opens: what that brings in is not news.
     s.beacon.hold = l.online && !l.service
@@ -91,7 +94,7 @@ pub fn beacon_turn(mut s: Shell, host: u64) -> bool needs { NativeDesktop } {
     // Back at the window: the person may have answered in System Settings meanwhile.
     let back = s.beacon.was_away && !s.away
     s.beacon.was_away = s.away
-    let consent = bcn_consent(bcn_state(back))
+    let consent = bcn_state(back)
     let changed = consent != s.beacon.consent
     s.beacon.consent = consent
     if s.beacon.ask_next {

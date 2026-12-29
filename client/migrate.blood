@@ -190,7 +190,7 @@ pub fn migrate_swap_empty(db_path: str, bak_base: str) -> Option<Vec<str>> needs
             .Ok(true) => moved.push(sfx.clone())
             .Ok(false) => if sfx == "" { return .None }
             .Err(()) => {
-                migrate_restore_empty(db_path, bak_base, moved)
+                let _ = migrate_restore_empty(db_path, bak_base, moved)
                 return .None
             }
         }
@@ -198,11 +198,57 @@ pub fn migrate_swap_empty(db_path: str, bak_base: str) -> Option<Vec<str>> needs
     .Some(move moved)
 }
 
-pub fn migrate_restore_empty(db_path: str, bak_base: str, moved: Vec<str>) needs { std.sys.Fs } {
+pub fn migrate_restore_empty(db_path: str, bak_base: str, moved: Vec<str>) -> bool needs { std.sys.Fs } {
     cm_remove_db_files(db_path)
+    let ok: bool = true
     for sfx in moved {
-        let _ = try std.sys.Fs.rename("${bak_base}${sfx}", "${db_path}${sfx}")
+        let one = try { std.sys.Fs.rename("${bak_base}${sfx}", "${db_path}${sfx}")?; true } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !one { ok = false }
     }
+    ok
+}
+
+priv fn cm_legacy_sig(src_dir: str) -> str needs { std.sys.Fs } {
+    let dir = cm_trim_slash(src_dir)
+    let main_sig = try {
+        let st = std.sys.Fs.lstat("${dir}/inbox.sqlite")?
+        "${st.dev}:${st.inode}:${st.inode_hi}:${st.len}:${st.modified.ns}"
+    } catch { std.sys.IoError { .. } => return "" }
+    let wal_sig = try {
+        let ws = std.sys.Fs.lstat("${dir}/inbox.sqlite-wal")?
+        "${ws.len}:${ws.modified.ns}"
+    } catch { std.sys.IoError { .. } => "none" }
+    "${APP_VERSION_DEFAULT}:${post.SCHEMA_VERSION}:${main_sig}:${wal_sig}"
+}
+
+pub fn migrate_legacy_error_transient(err: str) -> bool {
+    let lo = std.text.lower(err)
+    lo.contains("snapshot") || lo.contains("locked") || lo.contains("busy") || lo.contains("rename")
+        || lo.contains("no space") || lo.contains("disk is full") || lo.contains("database is full")
+        || lo.contains("disk i/o error") || lo.contains("unable to open database file")
+        || lo.contains("permission") || lo.contains("denied")
+        || lo.starts_with("could not create destination directory")
+}
+
+pub fn migrate_legacy_failed(dst_dir: str, src_dir: str) -> bool needs { std.sys.Fs } {
+    let clean_dst = cm_trim_slash(dst_dir)
+    if clean_dst.len() == 0 { return false }
+    let sig = cm_legacy_sig(src_dir)
+    if sig.len() == 0 { return false }
+    let marker = "${clean_dst}/mail.sqlite3.legacy-failed"
+    let saved = try { std.sys.Fs.read_text(marker)? } catch { _ => return false }
+    saved.trim() == sig
+}
+
+pub fn migrate_mark_legacy_failed(dst_dir: str, src_dir: str) needs { std.sys.Fs } {
+    let clean_dst = cm_trim_slash(dst_dir)
+    if clean_dst.len() == 0 { return }
+    let sig = cm_legacy_sig(src_dir)
+    if sig.len() == 0 { return }
+    let marker = "${clean_dst}/mail.sqlite3.legacy-failed"
+    let _ = fs_write_atomic_0600(marker, "${sig}\n")
 }
 
 pub fn migrate_drop_empty(bak_base: str, moved: Vec<str>) needs { std.sys.Fs } {
@@ -215,9 +261,29 @@ pub fn migrate_rust_profile(src_dir: str, dst_db_path: str) -> post.MigrateRepor
     needs { sqlite.SqliteSys, std.sys.Fs, std.sys.Clock } {
     let rep: post.MigrateReport = post.migrate_rust_db(src_dir, dst_db_path)
     if !rep.ok { return rep }
-    let pref_warnings: Vec<str> = post.migrate_prefs(src_dir, dst_db_path)
+    let (prefs_ok, pref_warnings) = post.migrate_prefs_status(src_dir, dst_db_path)
+    rep.prefs_failed = !prefs_ok
     for w in pref_warnings { rep.warnings.push(w.clone()) }
+    let ddir = std.path.parent_in(std.path.host_flavor(), dst_db_path) ?? ""
+    if ddir.len() > 0 && !cm_copy_agents_0600(cm_trim_slash(src_dir), ddir) {
+        rep.warnings.push("Could not copy agents.json from source profile.")
+    }
     rep
+}
+
+/// Copies `agents.json` atomically with mode 0600 if present in `sdir` and absent in `ddir`.
+priv fn cm_copy_agents_0600(sdir: str, ddir: str) -> bool needs { std.sys.Fs } {
+    let src = "${sdir}/agents.json"
+    let dst = "${ddir}/agents.json"
+    let src_exists = try { let _ = std.sys.Fs.lstat(src)?; true } catch { std.sys.IoError { kind, .. } => !(kind is .NotFound) }
+    if !src_exists { return true }
+    if std.sys.Fs.exists(dst) ?? true { return true }
+    let raw = try {
+        let st = std.sys.Fs.lstat(src)?
+        if !(st.kind is .File) || st.len > AGENT_FILE_MAX { return false }
+        std.sys.Fs.read_text(src)?
+    } catch { _ => return false }
+    fs_write_atomic_0600(dst, raw)
 }
 
 /// Copies an earlier Blood Crypt preview profile (`mail.sqlite3`, `mail.sqlite3.json`,
@@ -332,14 +398,68 @@ pub fn migrate_blood_preview(src_dir: str, dst_dir: str) -> post.MigrateReport
         rep.error = chk_err
         return rep
     }
+    // Quarantine pending held/scheduled sends back to editable open drafts before publishing
+    // so reopening the original profile (sharing the OS keychain) cannot send them twice.
+    let paused: i64 = 0
+    let q_err: str = ""
+    {
+        let rw_res: Result<sqlite.Db, sqlite.SqliteError> = try {
+            .Ok(sqlite.Db.open(tmp, .ReadWrite { create: false })?)
+        } catch { e => .Err(e) }
+        match move rw_res {
+            .Err(e) => { q_err = "could not open staged copy to pause pending sends: ${e.message}" }
+            .Ok(rw) => {
+                try {
+                    // Upgrade older preview stores (e.g. schema 1 lacking outbox.settled_ms) before updating.
+                    post.init(mut rw)?
+                    let now_i = wall_ms().to_i64()
+                    rw.exec("BEGIN IMMEDIATE")?
+                    errdefer { let _ = try rw.exec("ROLLBACK") }
+                    post.exec(mut rw, "UPDATE drafts SET state = 'open' WHERE state = 'sending'
+                        AND EXISTS (SELECT 1 FROM outbox o WHERE o.account = drafts.account AND o.draft = drafts.id
+                            AND o.state IN ('held', 'scheduled'))", [])?
+                    post.exec(mut rw, "UPDATE outbox SET state = 'canceled', settled_ms = ?1
+                        WHERE state IN ('held', 'scheduled')", [.Int(now_i)])?
+                    paused = rw.changes()
+                    rw.exec("COMMIT")?
+                    let _ = try rw.exec("PRAGMA wal_checkpoint(TRUNCATE)")
+                    let jm = std.text.lower((post.find_text(mut rw, "PRAGMA journal_mode = DELETE", [])? ?? "").trim())
+                    if jm != "delete" && jm != "truncate" && jm != "persist" && jm != "memory" && jm != "off" {
+                        q_err = "could not exit WAL mode on staged copy before rename (got ${jm})"
+                    }
+                } catch { e => { q_err = "could not pause pending sends in staged copy: ${e.message}" } }
+                let close_ok = try { sqlite.Db.close(move rw)?; true } catch { sqlite.SqliteError { .. } => false }
+                if !close_ok && q_err.len() == 0 {
+                    q_err = "could not close staged copy cleanly"
+                }
+            }
+        }
+    }
+    if q_err.len() > 0 {
+        cm_remove_db_files(tmp)
+        rep.error = q_err
+        return rep
+    }
+    if paused > 0 {
+        rep.warnings.push("Moved ${paused} pending scheduled/held submission(s) back to open drafts so they are not sent twice.")
+    }
+    let dst_agents = "${ddir}/agents.json"
+    let had_agents = try { let _ = std.sys.Fs.lstat(dst_agents)?; true } catch { std.sys.IoError { kind, .. } => !(kind is .NotFound) }
+    if !cm_copy_agents_0600(sdir, ddir) {
+        cm_remove_db_files(tmp)
+        rep.error = "could not copy agents.json from source profile"
+        return rep
+    }
     cm_remove_quiet("${tmp}-wal")
     cm_remove_quiet("${tmp}-shm")
+    cm_remove_quiet("${tmp}-journal")
     let renamed: bool = try {
         std.sys.Fs.rename(tmp, dst_db)?
         true
     } catch { std.sys.IoError { .. } => false }
     if !renamed {
         cm_remove_db_files(tmp)
+        if !had_agents { cm_remove_quiet(dst_agents) }
         rep.error = "could not atomically rename staged mail.sqlite3 into place"
         return rep
     }
@@ -379,16 +499,21 @@ pub fn migrate_cli(src_dir: str, dst_db_path: str) -> u8
         return migrate_cli_error("invalid migration source or destination path")
     }
     let resolved: str = sdir.clone()
-    let is_rust: bool = std.sys.Fs.exists("${resolved}/inbox.sqlite") ?? false
-    let is_blood: bool = !is_rust && (std.sys.Fs.exists("${resolved}/mail.sqlite3") ?? false)
-    if !is_rust && !is_blood {
+    // Prefer a populated Blood store over a leftover Rust inbox.sqlite in the same folder.
+    let has_blood = std.sys.Fs.exists("${resolved}/mail.sqlite3") ?? false
+    let has_rust = std.sys.Fs.exists("${resolved}/inbox.sqlite") ?? false
+    let is_blood: bool = has_blood && (!has_rust || !migrate_store_empty("${resolved}/mail.sqlite3"))
+    let is_rust: bool = !is_blood && has_rust
+    if !is_blood && !is_rust {
         let nested: str = "${sdir}/profile"
-        if std.sys.Fs.exists("${nested}/inbox.sqlite") ?? false {
-            resolved = nested
-            is_rust = true
-        } else if std.sys.Fs.exists("${nested}/mail.sqlite3") ?? false {
+        let nb = std.sys.Fs.exists("${nested}/mail.sqlite3") ?? false
+        let nr = std.sys.Fs.exists("${nested}/inbox.sqlite") ?? false
+        if nb && (!nr || !migrate_store_empty("${nested}/mail.sqlite3")) {
             resolved = nested
             is_blood = true
+        } else if nr {
+            resolved = nested
+            is_rust = true
         }
     }
     if !is_rust && !is_blood {

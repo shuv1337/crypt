@@ -73,6 +73,7 @@ priv fn kc_encode_secret(item: StoredSecret) -> str {
     out.field_text("smtp_tls", item.smtp_tls)
     out.field_text("smtp_user", item.smtp_user)
     out.field_text("smtp_secret", item.smtp_secret)
+    out.field_text("pin", item.pin)
     out.field_text("client_id", item.client_id)
     out.field_text("client_secret", item.client_secret)
     out.field_bool("send", item.send)
@@ -122,6 +123,7 @@ priv fn kc_decode_secret(raw: str, account: str, default_kind: str) -> Option<St
         smtp_tls: kc_jstr(v, "smtp_tls"),
         smtp_user: kc_jstr(v, "smtp_user"),
         smtp_secret: kc_jstr(v, "smtp_secret"),
+        pin: kc_jstr(v, "pin"),
         client_id: kc_jstr(v, "client_id"),
         client_secret: kc_jstr(v, "client_secret"),
         send: wire_flag(v, "send"),

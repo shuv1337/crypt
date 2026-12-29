@@ -80,7 +80,7 @@ priv fn prepared_dial(mut db: sqlite.Db, login: SignIn)
     let path = post.path_state(db)
     if path.offline() { fail post.offline() }
     if path.limited() { fail post.refusal("Unavailable", "limitedNetwork") }
-    let server = provider.MailServer { host: login.host.clone(), port: login.port }
+    let server = login_server(login)
     let auth = login_auth(login.username, login.secret, false)
     let link = provider.imap_open(server, auth, provider.WireLimits { total_ms: 30000 }, provider.ImapLimits {})?
     provider.ImapLink.close(move link)

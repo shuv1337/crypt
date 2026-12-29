@@ -77,7 +77,9 @@ test "imapf_read_take ignores mismatched RFC822.SIZE, caps actual bytes, and rej
             bodies: [ImapBody { section: "", origin: .Some(0), data: .Some(b"From: a@b\r\n\r\nhi".to_vec()) }],
         }],
     }
-    assert imapf_read_take(mut r, done)?
+    // Short ranged literal below over-reported RFC822.SIZE probes offset 15, then finishes on empty EOF.
+    assert !imapf_read_take(mut r, done)?
+    assert imapf_read_take(mut r, ImapDone { kind: .FetchRaw, status: .Ok, fetched: [ImapFetch { uid: .Some(7), bodies: [ImapBody { section: "", origin: .Some(15), data: .Some([]) }] }] })?
     assert r.raw.bytes.len() == 15
 
     // Actual bytes exceeding max_bytes fail .Limit even when RFC822.SIZE is tiny.
@@ -107,6 +109,32 @@ test "imapf_read_take ignores mismatched RFC822.SIZE, caps actual bytes, and rej
     }
     let bad_empty = try { let _ = imapf_read_take(mut r_empty, done_empty)?; false } catch { ProviderError.Provider { .. } => true, _ => ? }
     assert bad_empty
+
+    // Missing or NIL BODY[] at offset > 0 must fail instead of returning EOF.
+    let r_nil = ImapRead.new(ImapPlace { mailbox: "INBOX", key: "INBOX", validity: 1 }, 10, 100)
+    r_nil.set_chunk(4)
+    assert !imapf_read_take(mut r_nil, ImapDone { kind: .FetchRaw, status: .Ok, fetched: [ImapFetch { uid: .Some(10), size: .Some(8), bodies: [ImapBody { section: "", origin: .Some(0), data: .Some(b"abcd".to_vec()) }] }] })?
+    let nil_err = try { let _ = imapf_read_take(mut r_nil, ImapDone { kind: .FetchRaw, status: .Ok, fetched: [ImapFetch { uid: .Some(10), bodies: [ImapBody { section: "", origin: .Some(4), data: .None }] }] })?; false } catch { ProviderError.Provider { .. } => true, _ => ? }
+    assert nil_err
+    let miss_err = try { let _ = imapf_read_take(mut r_nil, ImapDone { kind: .FetchRaw, status: .Ok, fetched: [ImapFetch { uid: .Some(10) }] })?; false } catch { ProviderError.Provider { .. } => true, _ => ? }
+    assert miss_err
+    // Short second chunk below RFC822.SIZE probes next offset, then finishes on explicit empty literal.
+    assert !imapf_read_take(mut r_nil, ImapDone { kind: .FetchRaw, status: .Ok, fetched: [ImapFetch { uid: .Some(10), bodies: [ImapBody { section: "", origin: .Some(4), data: .Some(b"ef".to_vec()) }] }] })?
+    assert imapf_read_take(mut r_nil, ImapDone { kind: .FetchRaw, status: .Ok, fetched: [ImapFetch { uid: .Some(10), bodies: [ImapBody { section: "", origin: .Some(6), data: .Some([]) }] }] })?
+    assert r_nil.raw.bytes.len() == 6
+    // NIL past EOF (offset >= RFC822.SIZE) also completes cleanly.
+    let r_eof_nil = ImapRead.new(ImapPlace { mailbox: "INBOX", key: "INBOX", validity: 1 }, 11, 100)
+    r_eof_nil.set_chunk(4)
+    assert !imapf_read_take(mut r_eof_nil, ImapDone { kind: .FetchRaw, status: .Ok, fetched: [ImapFetch { uid: .Some(11), size: .Some(4), bodies: [ImapBody { section: "", origin: .Some(0), data: .Some(b"abcd".to_vec()) }] }] })?
+    assert imapf_read_take(mut r_eof_nil, ImapDone { kind: .FetchRaw, status: .Ok, fetched: [ImapFetch { uid: .Some(11), bodies: [ImapBody { section: "", origin: .Some(4), data: .None }] }] })?
+
+    // PERMANENTFLAGS wildcard \* permits custom keywords only, not omitted system flags.
+    let mb = ImapMailbox { read_only: false, permanent_flags: ["\\*"] }
+    assert !imap_can_store(mb, "\\Seen")
+    assert !imap_can_store(mb, "\\Flagged")
+    assert !imap_can_store(mb, "\\Deleted")
+    assert imap_can_store(mb, "$$Important")
+    assert imap_can_store(ImapMailbox { read_only: false, permanent_flags: ["\\Seen"] }, "\\Seen")
 }
 
 test "ImapSession.login requires TLS, rejects LOGINDISABLED, and quotes credentials (#73)" {
@@ -142,4 +170,165 @@ test "ImapSession.login requires TLS, rejects LOGINDISABLED, and quotes credenti
     let _ = ok2.take_output()
     ok2.receive(b"A1 OK logged in\r\n")?
     assert ok2.state() == .Authenticated
+}
+
+
+test "gmail_pull_page rejects empty HTTP 200 body instead of returning empty complete reset" {
+    let reply = http.Reply { status: 200u16, headers: "", body: [] }
+    let rejected = try { let _ = gmail_pull_page("list:100:", reply)?; false } catch { ProviderError.Provider { .. } => true, _ => ? }
+    assert rejected
+    let ok = gmail_pull_page("list:100:", http.Reply { status: 200u16, headers: "", body: b"{}".to_vec() })?
+    assert ok.changes.len() == 0 && ok.end is .Complete(_)
+}
+
+priv fn repeat_ascii(ch: u8, count: u64) -> str {
+    let out: str = ""
+    for _ in 0..count {
+        out.push_byte(ch)
+    }
+    out
+}
+
+test "ImapClientId encodes RFC 2971 quoted strings and enforces field bounds (#161)" {
+    let def = ImapClientId.crypt()?
+    assert def.text() == "(\"name\" \"Crypt\" \"version\" \"0.3.3\" \"vendor\" \"Anomaly\")"
+
+    // Quotes and backslashes are escaped; keys and values are always quoted strings, never atoms.
+    let esc = ImapClientId.new("C\"r\\ypt", "1.0", "A B")?
+    assert esc.text() == "(\"name\" \"C\\\"r\\\\ypt\" \"version\" \"1.0\" \"vendor\" \"A B\")"
+
+    // Exact RFC 2971 Section 3.1 upper bounds are accepted.
+    let max_field = repeat_ascii('k', IMAP_ID_MAX_FIELD)
+    let max_val = repeat_ascii('v', IMAP_ID_MAX_VALUE)
+    let _ = ImapClientId.from_pairs([ImapIdPair { field: max_field, value: max_val }])?
+    let thirty: Vec<ImapIdPair> = []
+    for i in 0..IMAP_ID_MAX_PAIRS {
+        thirty.push(ImapIdPair { field: "k${i}", value: "v" })
+    }
+    let _ = ImapClientId.from_pairs(thirty)?
+
+    // Empty lists, empty fields/values, and CR/LF/NUL/non-ASCII are rejected with .Protocol.
+    let empty_list = try { let _ = ImapClientId.from_pairs([])?; false } catch { ProviderError.Protocol => true, _ => ? }
+    assert empty_list
+    let nul_str = std.text.from_utf8_slice(b"a\x00b")?
+    for bad in ["", "a\rb", "a\nb", nul_str, "caf\u{00e9}"] {
+        let bad_val = try { let _ = ImapClientId.new(bad, "1", "v")?; false } catch { ProviderError.Protocol => true, _ => ? }
+        assert bad_val
+        let bad_key = try {
+            let _ = ImapClientId.from_pairs([ImapIdPair { field: bad.clone(), value: "ok" }])?
+            false
+        } catch {
+            ProviderError.Protocol => true,
+            _ => ?,
+        }
+        assert bad_key
+    }
+
+    // Duplicate field names (exact and mixed-case) are rejected with .Protocol (RFC 2971 §3.3).
+    let dup_exact = try {
+        let _ = ImapClientId.from_pairs([
+            ImapIdPair { field: "name", value: "Crypt" },
+            ImapIdPair { field: "name", value: "Other" },
+        ])?
+        false
+    } catch { ProviderError.Protocol => true, _ => ? }
+    assert dup_exact
+    let dup_case = try {
+        let _ = ImapClientId.from_pairs([
+            ImapIdPair { field: "name", value: "Crypt" },
+            ImapIdPair { field: "NAME", value: "Other" },
+        ])?
+        false
+    } catch { ProviderError.Protocol => true, _ => ? }
+    assert dup_case
+
+    // Oversized field, value, and pair count are rejected with .Limit.
+    let over_field = try {
+        let _ = ImapClientId.from_pairs([ImapIdPair { field: repeat_ascii('k', IMAP_ID_MAX_FIELD + 1), value: "v" }])?
+        false
+    } catch { ProviderError.Limit => true, _ => ? }
+    assert over_field
+    let over_val = try {
+        let _ = ImapClientId.from_pairs([ImapIdPair { field: "k", value: repeat_ascii('v', IMAP_ID_MAX_VALUE + 1) }])?
+        false
+    } catch { ProviderError.Limit => true, _ => ? }
+    assert over_val
+    let too_many: Vec<ImapIdPair> = []
+    for i in 0..(IMAP_ID_MAX_PAIRS + 1) {
+        too_many.push(ImapIdPair { field: "k${i}", value: "v" })
+    }
+    let over_pairs = try { let _ = ImapClientId.from_pairs(too_many)?; false } catch { ProviderError.Limit => true, _ => ? }
+    assert over_pairs
+}
+
+test "ImapSession.id enforces state, sends quoted wire form, and parses untagged ID (#161)" {
+    let cid = ImapClientId.crypt()?
+
+    // Rejected before greeting, while unauthenticated (TLS or plaintext), and when closed.
+    let s = ImapSession.new(ImapLimits {}, true)
+    let in_greeting = try { s.id(cid)?; false } catch { ProviderError.Protocol => true, _ => ? }
+    assert in_greeting
+
+    let plain = ImapSession.new(ImapLimits {}, false)
+    plain.receive(b"* OK [CAPABILITY IMAP4rev1 ID] ready\r\n")?
+    let in_plain = try { plain.id(cid)?; false } catch { ProviderError.Protocol => true, _ => ? }
+    assert in_plain
+
+    s.receive(b"* OK [CAPABILITY IMAP4rev1 ID] ready\r\n")?
+    let in_unauth = try { s.id(cid)?; false } catch { ProviderError.Protocol => true, _ => ? }
+    assert in_unauth
+
+    s.login("alice@example.invalid", "secret")?
+    let _ = s.take_output()
+    s.receive(b"A1 OK [CAPABILITY IMAP4rev1 ID] logged in\r\n")?
+    let _ = s.poll()
+    assert !s.identified()
+
+    // Quoted-string ID response does not increment done.skipped; calling id() while busy fails.
+    s.id(cid)?
+    let while_busy = try { s.id(cid)?; false } catch { ProviderError.Protocol => true, _ => ? }
+    assert while_busy
+    let wire = std.text.from_utf8_slice(s.take_output().view_of())?
+    assert wire == "A2 ID (\"name\" \"Crypt\" \"version\" \"0.3.3\" \"vendor\" \"Anomaly\")\r\n"
+    s.receive(b"* ID (\"name\" \"Coremail\" \"version\" \"1.0\")\r\nA2 OK ID completed\r\n")?
+    let .Some(d1) = s.poll() else { assert false; return }
+    assert d1.kind == .Id && d1.status == .Ok && d1.skipped == 0
+    assert s.identified()
+
+    // * ID NIL, empty * ID (), NIL values, and literals (including CR/LF) decode with skipped == 0.
+    s.id(cid)?
+    let _ = s.take_output()
+    s.receive(b"* ID NIL\r\n* ID ()\r\nA3 OK done\r\n")?
+    let .Some(d2) = s.poll() else { assert false; return }
+    assert d2.skipped == 0
+
+    s.id(cid)?
+    let _ = s.take_output()
+    s.receive(b"* ID (\"name\" {8}\r\nCoremail \"vendor\" NIL \"note\" \"a\\\"b\\\\c\" \"multi\" {4}\r\na\r\nb)\r\nA4 OK done\r\n")?
+    let .Some(d3) = s.poll() else { assert false; return }
+    assert d3.skipped == 0
+
+    // Malformed * ID responses (odd list, bare atom, bad escape, NUL/CR/non-ASCII in quoted, NUL in literal) are skipped.
+    s.id(cid)?
+    let _ = s.take_output()
+    s.receive(b"* ID (\"only\")\r\n* ID (bare \"v\")\r\n* ID (\"name\" \"a\\qb\")\r\n* ID (\"name\" \"a\x00b\")\r\n* ID (\"name\" \"a\rb\")\r\n* ID (\"name\" \"a\x80b\")\r\n* ID (\"name\" {3}\r\na\x00b)\r\nA5 OK done\r\n")?
+    let .Some(d4) = s.poll() else { assert false; return }
+    assert d4.skipped == 7
+
+    // Allowed in Selected state as well.
+    s.select("INBOX", true)?
+    let _ = s.take_output()
+    s.receive(b"* 0 EXISTS\r\n* OK [UIDVALIDITY 1] ok\r\nA6 OK [READ-ONLY] ok\r\n")?
+    let _ = s.poll()
+    assert s.state() == .Selected
+    s.id(cid)?
+    let _ = s.take_output()
+    s.receive(b"* ID NIL\r\nA7 OK done\r\n")?
+    let .Some(d5) = s.poll() else { assert false; return }
+    assert d5.status == .Ok && d5.skipped == 0
+
+    // Rejected after close.
+    s.transport_closed()
+    let in_closed = try { s.id(cid)?; false } catch { ProviderError.Protocol => true, _ => ? }
+    assert in_closed
 }

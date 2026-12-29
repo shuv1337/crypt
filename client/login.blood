@@ -22,6 +22,8 @@ pub struct SignIn {
     port: u16
     smtp_host: str
     smtp_port: u16
+    /// The certificate of a server on this computer (`provider.MailServer.pin`), else "".
+    pin: str = ""
     head_only: bool = false
     skip_meta: bool = false
     retry: bool = false
@@ -44,6 +46,59 @@ fn login_part(value: str, limit: u64) -> bool {
 fn login_auth(user: str, secret: str, oauth: bool) -> provider.SignIn {
     if oauth { .OAuth { user: user.clone(), token: secret.clone() } }
     else { .Password { user: user.clone(), secret: secret.clone() } }
+}
+
+fn login_server(login: SignIn) -> provider.MailServer {
+    provider.MailServer { host: login.host.clone(), port: login.port, pin: login.pin.clone() }
+}
+
+fn login_smtp_server(login: SignIn) -> provider.MailServer {
+    provider.MailServer { host: login.smtp_host.clone(), port: login.smtp_port, pin: login.pin.clone() }
+}
+
+fn imap_security(host: str, port: u16) -> post.Security {
+    if provider.imap_starttls(host, port) { .StartTls } else { .Tls }
+}
+
+fn smtp_security(host: str, port: u16) -> post.Security {
+    if provider.smtp_starttls(host, port) { .StartTls } else { .Tls }
+}
+
+/// Pin the certificate a server on this computer shows before a password is sent to it, or
+/// hold it to the one already pinned: false when it shows another. When `allow_tofu` is false,
+/// a missing pin fails with `ProviderError.Tls` instead of pinning whatever is presented.
+/// Any non-loopback server passes unchanged.
+fn login_pin(mut login: SignIn, smtp: bool, allow_tofu: bool) -> bool
+    needs { provider.MailWire, std.sys.Clock } fails { provider.ProviderError } {
+    let server = if smtp { login_smtp_server(login) } else { login_server(login) }
+    if provider.wire_loopback(server.host) is .None { return true }
+    let has_valid_pin = provider.wire_pin_valid(login.pin)
+    if !has_valid_pin && !allow_tofu { fail .Tls }
+    let seen = provider.wire_pin(server, smtp, provider.WireLimits {})?
+    if !provider.wire_pin_valid(seen) { fail .Tls }
+    if has_valid_pin && login.pin != seen { return false }
+    login.pin = seen
+    true
+}
+
+/// The valid pin an account already has, "" when it has none (or only a malformed value that can
+/// never match a digest and blocks automatic sign-in). `None` when a server on this computer may
+/// have one that can't be read now: it is not replaced unseen.
+priv fn login_kept_pin(logins: Vec<SignIn>, profile_dir: str, account: str, host: str, existing: bool) -> Option<str>
+    needs { NativeKeychain } {
+    if provider.wire_loopback(host) is .None { return .Some("") }
+    for login in logins {
+        if login.account == account && provider.wire_pin_valid(login.pin) { return .Some(login.pin.clone()) }
+    }
+    if profile_dir == "" { return .Some("") }
+    if kc_policy() is .None { return if existing { .None } else { .Some("") } }
+    match kc_load_silent(profile_dir, account) {
+        .Ok { value } => .Some(if provider.wire_pin_valid(value.pin) { value.pin.clone() } else { "" })
+        .Missing => .Some("")
+        // Legacy pre-pin items never carried a pin; only a locked/denied Crypt slot can hide one.
+        .Locked | .Denied => if kc_crypt_is_missing(profile_dir, account) { .Some("") } else { .None }
+        _ => .None
+    }
 }
 
 priv fn login_fields(v: std.json.Value) -> bool {
@@ -162,9 +217,9 @@ priv fn parse_login(v: std.json.Value) -> Option<SignIn> {
 
 /// Only the local window can initiate this transfer. Keep the supplied secret
 /// out of the service protocol, request journal and error path.
-fn window_sign_in(mut db: sqlite.Db, mut logins: Vec<SignIn>, ticket: u64, account: str, address: str, host: str, port: u16, user: str, secret: str) -> str
+fn window_sign_in(mut db: sqlite.Db, mut logins: Vec<SignIn>, ticket: u64, account: str, address: str, host: str, port: u16, user: str, secret: str, pin: str, allow_tofu: bool) -> str
     needs { provider.MailWire, std.sys.Clock, sqlite.SqliteSys } {
-    if ticket == 0 || !letter.mailbox_valid(address) || !login_part(address, 320) || provider.wire_host(host) is .None ||
+    if ticket == 0 || account == "" || !letter.mailbox_valid(address) || !login_part(address, 320) || provider.mail_host(host) is .None ||
             port == 0 || !login_part(user, 512) || !login_part(secret, 32768) {
         return "{\"err\":\"Invalid\"}"
     }
@@ -206,10 +261,12 @@ fn window_sign_in(mut db: sqlite.Db, mut logins: Vec<SignIn>, ticket: u64, accou
             send: false, write: true, window_ticket: ticket,
         }
     }
+    if pin != "" { login.pin = pin.clone() }
     // Authenticate before registering an account. A failed reconnect must
     // never replace another login already serving the window.
     try {
-        let _ = transfer_mail(mut db, login, true)?
+        if !login_pin(mut login, false, allow_tofu)? { return "{\"err\":\"Pin\"}" }
+        verify_sign_in(mut db, login)?
     } catch {
         provider.ProviderError.Authorization => return "{\"err\":\"SignInNeeded\"}"
         provider.ProviderError.Tls => return "{\"err\":\"Tls\"}"
@@ -227,20 +284,20 @@ fn window_sign_in(mut db: sqlite.Db, mut logins: Vec<SignIn>, ticket: u64, accou
 fn setup_recall(mut db: sqlite.Db, account: str, smtp: bool) -> str needs { NativeKeychain, sqlite.SqliteSys, std.sys.Clock } {
     let old = post.account_remote(mut db, account) catch { _ => return "{\"err\":\"Storage\"}" }
     let .Some(a) = old else { return "{\"err\":\"Invalid\"}" }
-    if !a.enabled || !(a.kind is .Imap) || !(a.imap.security is .Tls) {
+    if !a.enabled || !(a.kind is .Imap) || a.imap.port > 65535 || a.smtp.port > 65535 ||
+        a.imap.security != imap_security(a.imap.host, a.imap.port.to_u16()) {
         return "{\"err\":\"Invalid\"}"
     }
     if smtp && a.smtp.host == "" { return local_command(mut db, setup_discover_command(a.address)) }
-    let smtp_starttls = smtp && a.smtp.security is .StartTls && a.smtp.port == provider.MS_SMTP_PORT.to_u32()
-    let smtp_tls = smtp && a.smtp.security is .Tls && a.smtp.port != provider.MS_SMTP_PORT.to_u32()
-    if smtp && !smtp_tls && !smtp_starttls { return "{\"err\":\"Invalid\"}" }
+    if smtp && (a.smtp.security != smtp_security(a.smtp.host, a.smtp.port.to_u16()) ||
+        !sending_port(a.smtp.port.to_u16())) { return "{\"err\":\"Invalid\"}" }
     let server = if smtp { a.smtp.clone() } else { a.imap.clone() }
+    let security = setup_security_word(server.host, server.port.to_u16(), smtp)
     let channel = if smtp { "smtp" } else { "imap" }
-    let sec_word = if smtp_starttls { "Starttls" } else { "Implicit" }
     let address = std.json.encode(a.address)
     let host = std.json.encode(server.host)
     let user = std.json.encode(server.user)
-    let target = "{\"host\":${host},\"port\":${server.port},\"security\":\"${sec_word}\",\"username\":{\"Literal\":${user}}}"
+    let target = "{\"host\":${host},\"port\":${server.port},\"security\":\"${security}\",\"username\":{\"Literal\":${user}}}"
     // Microsoft's sign-in again goes through the app registration the account was saved with.
     let app = ""
     if !smtp && microsoft_endpoint(a.imap.host, a.imap.port.to_u16(), a.imap.user, a.address) {
@@ -259,13 +316,16 @@ fn setup_connect(mut db: sqlite.Db, mut logins: Vec<SignIn>, profile_dir: str, d
     defer { entry.secret.wipe() }
     if demo || entry.ticket == 0 || entry.port == 143 { return "{\"err\":\"Invalid\"}" }
     if entry.smtp { return setup_smtp(mut db, mut logins, profile_dir, mut entry) }
-    // An account brought over from Rust Crypt keeps the id it had there.
-    let account = if entry.rejoin != "" { entry.rejoin.clone() }
-        else { login_account("imap", entry.host, entry.port, entry.username, entry.address) }
+    // Keep the registered account ID on a verified rejoin (migrated accounts retain legacy IDs).
+    let account = if entry.rejoin != "" {
+        entry.rejoin.clone()
+    } else {
+        login_account("imap", entry.host, entry.port, entry.username, entry.address)
+    }
     let old = post.account_remote(mut db, account) catch { _ => return "{\"err\":\"Storage\"}" }
     if entry.rejoin != "" {
         let .Some(a) = old else { return "{\"err\":\"Stale\"}" }
-        if !a.enabled || !(a.kind is .Imap) || !(a.imap.security is .Tls) ||
+        if !a.enabled || !(a.kind is .Imap) || a.imap.security != imap_security(entry.host, entry.port) ||
             !a.address.eq_ignore_ascii_case(entry.address) || !a.imap.host.eq_ignore_ascii_case(entry.host) ||
             a.imap.port != entry.port.to_u32() || a.imap.user != entry.username {
             return "{\"err\":\"Stale\"}"
@@ -274,28 +334,54 @@ fn setup_connect(mut db: sqlite.Db, mut logins: Vec<SignIn>, profile_dir: str, d
             if current.account == account && current.window_ticket == 0 { return "{\"err\":\"Active\"}" }
         }
     } else if old is .Some(_) { return "{\"err\":\"Stale\"}" }
+    let .Some(pin) = login_kept_pin(logins, profile_dir, account, entry.host, entry.rejoin != "") else { return "{\"err\":\"Keychain\"}" }
     let secret = entry.secret.reveal()
-    let answer = window_sign_in(mut db, mut logins, entry.ticket, account, entry.address, entry.host, entry.port, entry.username, secret)
+    // Explicit interactive sign-in (initial, migrated without a pin, or after signing out) may pin
+    // when no saved pin exists; any existing saved pin is still enforced strictly.
+    let answer = window_sign_in(mut db, mut logins, entry.ticket, account, entry.address, entry.host, entry.port, entry.username, secret, pin, true)
     if answer == "{\"ok\":\"Configured\"}" {
+        let saved = true
         if profile_dir != "" {
             let had_prev = false
-            let stored = match kc_load_silent(profile_dir, account) {
-                .Ok { value: prev } => { had_prev = true; prev }
-                _ => StoredSecret {}
+            let prev_opt: Option<StoredSecret> = match kc_load_silent(profile_dir, account) {
+                .Ok { value: prev } => { had_prev = true; .Some(prev) }
+                .Missing => .Some(StoredSecret {})
+                .Error { why } => if why == "keychainMalformed" { .Some(StoredSecret {}) } else { .None }
+                .Locked | .Denied => if kc_crypt_is_missing(profile_dir, account) { .Some(StoredSecret {}) } else { .None }
             }
-            stored.kind = "imap"
-            stored.account = account.clone()
-            stored.secret = secret
-            stored.host = entry.host.clone()
-            stored.port = entry.port
-            stored.tls = "tls"
-            stored.user = entry.username.clone()
-            if !had_prev { stored.write = true }
-            if kc_save(profile_dir, stored.clone()) {
-                let _ = kc_meta_put(mut db, stored, entry.address, "", wall_ms()) catch { _ => () }
+            match move prev_opt {
+                .Some(stored) => {
+                    stored.kind = "imap"
+                    stored.account = account.clone()
+                    stored.secret = secret
+                    stored.host = entry.host.clone()
+                    stored.port = entry.port
+                    if provider.wire_loopback(entry.host) is .Some(_) {
+                        for login in logins {
+                            if login.account == account { stored.pin = login.pin.clone() }
+                        }
+                    } else if provider.wire_pin_valid(stored.pin) {
+                        // Preserve an existing loopback SMTP pin when updating only remote IMAP.
+                        for i in 0..logins.len() {
+                            if logins[i].account == account && logins[i].pin == "" {
+                                logins[i].pin = stored.pin.clone()
+                            }
+                        }
+                    }
+                    stored.tls = imap_security(entry.host, entry.port).word()
+                    stored.user = entry.username.clone()
+                    if !had_prev { stored.write = true }
+                    if kc_save(profile_dir, stored.clone()) {
+                        saved = try { kc_meta_put(mut db, stored, entry.address, "", wall_ms())?; true } catch { _ => false }
+                    } else {
+                        saved = false
+                    }
+                }
+                .None => { saved = false }
             }
         }
-        return "{\"ok\":\"Configured\",\"reading\":${std.json.encode(account)}}"
+        let sf = if saved { "" } else { ",\"saved\":false" }
+        return "{\"ok\":\"Configured\",\"reading\":${std.json.encode(account)}${sf}}"
     }
     answer
 }
@@ -304,24 +390,24 @@ fn setup_connect(mut db: sqlite.Db, mut logins: Vec<SignIn>, profile_dir: str, d
 /// another host. A successful check authenticates and quits without sending.
 fn setup_smtp(mut db: sqlite.Db, mut logins: Vec<SignIn>, profile_dir: str, mut entry: SetupEntry) -> str
     needs { NativeKeychain, provider.MailWire, std.sys.Clock, sqlite.SqliteSys } {
-    if entry.rejoin == "" || !sending_port(entry.port) || provider.wire_host(entry.host) is .None ||
+    if entry.rejoin == "" || !sending_port(entry.port) || provider.mail_host(entry.host) is .None ||
         !login_part(entry.username, 512) { return "{\"err\":\"Invalid\"}" }
     let remote = post.account_remote(mut db, entry.rejoin) catch { _ => return "{\"err\":\"Storage\"}" }
     let .Some(a) = remote else { return "{\"err\":\"Stale\"}" }
     if !a.enabled || !(a.kind is .Imap) || !a.address.eq_ignore_ascii_case(entry.address) ||
-        !(a.imap.security is .Tls) || a.imap.port > 65535 {
+        a.imap.port > 65535 || a.imap.security != imap_security(a.imap.host, a.imap.port.to_u16()) {
         return "{\"err\":\"Stale\"}"
     }
-    let want_starttls = entry.port == provider.MS_SMTP_PORT
-    let sec_ok = if want_starttls { a.smtp.security is .StartTls } else { a.smtp.security is .Tls }
     if a.smtp.host != "" && (!a.smtp.host.eq_ignore_ascii_case(entry.host) ||
-        a.smtp.port != entry.port.to_u32() || !sec_ok || a.smtp.user != entry.username) {
+        a.smtp.port != entry.port.to_u32() || a.smtp.security != smtp_security(entry.host, entry.port) || a.smtp.user != entry.username) {
         return "{\"err\":\"Stale\"}"
     }
     let live = post.path_state(db)
     if live.offline() { return "{\"err\":\"Offline\"}" }
     for i in 0..logins.len() {
         if logins[i].account != entry.rejoin || logins[i].kind != "imap" { continue }
+        if !logins[i].host.eq_ignore_ascii_case(a.imap.host) || logins[i].port.to_u32() != a.imap.port ||
+            logins[i].username != a.imap.user { return "{\"err\":\"Stale\"}" }
         if logins[i].oauth { return "{\"err\":\"Invalid\"}" }
         if logins[i].window_ticket == 0 || logins[i].send { return "{\"err\":\"Active\"}" }
         let login = logins[i].clone()
@@ -333,10 +419,16 @@ fn setup_smtp(mut db: sqlite.Db, mut logins: Vec<SignIn>, profile_dir: str, mut 
         login.smtp_oauth = false
         login.send = true
         if !login_part(login.smtp_secret, 1024) { return "{\"err\":\"Invalid\"}" }
-        let server = provider.MailServer { host: login.smtp_host.clone(), port: login.smtp_port }
+        if login.pin == "" {
+            let .Some(kept) = login_kept_pin(logins, profile_dir, login.account, entry.host, a.smtp.host != "") else { return "{\"err\":\"Keychain\"}" }
+            if kept != "" { login.pin = kept }
+        }
+        let allow_smtp_tofu = provider.wire_loopback(login.host) is .None
         let auth = login_auth(login.smtp_username, login.smtp_secret, false)
         try {
-            if want_starttls {
+            if !login_pin(mut login, true, allow_smtp_tofu)? { return "{\"err\":\"Pin\"}" }
+            let server = login_smtp_server(login)
+            if provider.smtp_starttls(server.host, server.port) {
                 provider.smtp_check_starttls(server, auth, provider.WireLimits { total_ms: 30000 })?
             } else {
                 provider.smtp_check(server, auth, provider.WireLimits { total_ms: 30000 })?
@@ -351,28 +443,43 @@ fn setup_smtp(mut db: sqlite.Db, mut logins: Vec<SignIn>, profile_dir: str, mut 
             post.Fault { .. } => return "{\"err\":\"Stale\"}"
             _ => return "{\"err\":\"Offline\"}"
         }
+        let saved = true
         if profile_dir != "" {
-            let stored = match kc_load_silent(profile_dir, login.account) {
-                .Ok { value: prev } => prev
-                _ => StoredSecret {
-                    kind: login.kind.clone(), account: login.account.clone(), secret: login.secret.clone(),
-                    host: login.host.clone(), port: login.port, tls: "tls", user: login.username.clone(),
-                    write: login.write,
-                }
+            let fresh_smtp = StoredSecret {
+                kind: login.kind.clone(), account: login.account.clone(), secret: login.secret.clone(),
+                host: login.host.clone(), port: login.port, tls: imap_security(login.host, login.port).word(),
+                user: login.username.clone(), pin: login.pin.clone(), write: login.write,
             }
-            stored.account = login.account.clone()
-            stored.smtp_host = login.smtp_host.clone()
-            stored.smtp_port = login.smtp_port
-            stored.smtp_tls = if want_starttls { "starttls" } else { "tls" }
-            stored.smtp_user = login.smtp_username.clone()
-            stored.smtp_secret = login.smtp_secret.clone()
-            stored.send = true
-            if kc_save(profile_dir, stored.clone()) {
-                let _ = kc_meta_put(mut db, stored, login.address, "", wall_ms()) catch { _ => () }
+            let prev_opt: Option<StoredSecret> = match kc_load_silent(profile_dir, login.account) {
+                .Ok { value: prev } => .Some(prev)
+                .Missing => .Some(move fresh_smtp)
+                .Error { why } => if why == "keychainMalformed" { .Some(move fresh_smtp) } else { .None }
+                .Locked | .Denied => if kc_crypt_is_missing(profile_dir, login.account) { .Some(move fresh_smtp) } else { .None }
+            }
+            match move prev_opt {
+                .Some(stored) => {
+                    stored.account = login.account.clone()
+                    stored.smtp_host = login.smtp_host.clone()
+                    stored.smtp_port = login.smtp_port
+                    if provider.wire_loopback(login.smtp_host) is .Some(_) || login.pin != "" {
+                        stored.pin = login.pin.clone()
+                    }
+                    stored.smtp_tls = smtp_security(login.smtp_host, login.smtp_port).word()
+                    stored.smtp_user = login.smtp_username.clone()
+                    stored.smtp_secret = login.smtp_secret.clone()
+                    stored.send = true
+                    if kc_save(profile_dir, stored.clone()) {
+                        saved = try { kc_meta_put(mut db, stored, login.address, "", wall_ms())?; true } catch { _ => false }
+                    } else {
+                        saved = false
+                    }
+                }
+                .None => { saved = false }
             }
         }
         logins[i] = move login
-        return "{\"ok\":\"Configured\",\"sending\":${std.json.encode(entry.rejoin)}}"
+        let sf = if saved { "" } else { ",\"saved\":false" }
+        return "{\"ok\":\"Configured\",\"sending\":${std.json.encode(entry.rejoin)}${sf}}"
     }
     "{\"err\":\"NotConnected\"}"
 }

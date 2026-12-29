@@ -52,7 +52,7 @@ pub fn dj_server(mut db: sqlite.Db, draft: str, live: bool, mut out: Out) needs 
     let revision: i64 = st.int(11)?
     if claim == "save" && uncertain == 0 {
         dj_server_unit(mut out, "Saving")
-    } else if claim == "save" && uncertain == 1 {
+    } else if uncertain == 1 {
         dj_server_waiting(mut out, "checking", .None)
     } else if (state == "conflict" || state == "deleted") && keep == 1 {
         dj_server_unit(mut out, "Pending")

@@ -196,28 +196,44 @@ priv fn up_parse_target(targets: std.json.Value, key: str) -> Option<UpTarget> {
     .Some(UpTarget { url, sha256, size })
 }
 
-priv fn up_get(url: str, max_bytes: u64, channel: str, version: str, roots: tls.TrustStore) -> Option<Vec<u8>>
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } {
-    let req = http.FetchRequest {
-        url: url.clone(),
-        headers: "Accept: application/json, application/octet-stream\r\nUser-Agent: crypt/${channel}/${version}\r\n",
-        max_bytes,
-        timeout_ms: 15_000,
-        max_redirects: 0,
-        allow_http: false,
-        allow_private_ips: false,
-    }
-    let reply = try {
-        provide { http.DnsLookup } { let pool = http.Pool.new(1, 0); defer http.Pool.close(move pool); pool.send(req, roots)? }
-    } catch { _ => return .None }
-    if reply.status != 200 || reply.body.len() > max_bytes { return .None }
-    .Some(reply.body)
+@derive(Copy)
+priv enum UpGetError {
+    Tls,
+    Other,
 }
 
-priv fn up_get_verified(origin: str, t: UpTarget, cap: u64, channel: str, version: str, roots: tls.TrustStore) -> Option<Vec<u8>>
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } {
+priv layer UpRoots(move src: std.sys.RootSource): std.sys.TlsRoots {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        src.clone()
+    }
+}
+
+priv fn up_get(url: str, max_bytes: u64, channel: str, version: str) -> Result<Vec<u8>, UpGetError>
+    needs { http.Client } {
+    let reply = try {
+        let headers = http.ClientHeaders.new()
+        headers.set("Accept", "application/json, application/octet-stream")?
+        headers.set("User-Agent", "crypt/${channel}/${version}")?
+        let req = http.ClientRequest {
+            method: http.Method.Get,
+            url: url.clone(),
+            headers,
+            timeout: http.ClientTimeout { connect_ms: 15_000, headers_ms: 15_000, total_ms: 15_000, idle_ms: 15_000 },
+            max_response_bytes: max_bytes,
+        }
+        http.Client.execute(req)?
+    } catch {
+        http.ClientError.Request { kind: http.RequestError.Tls { .. }, .. } => return .Err(.Tls),
+        _ => return .Err(.Other),
+    }
+    if reply.status != 200 || reply.body.len() > max_bytes { return .Err(.Other) }
+    .Ok(reply.body)
+}
+
+priv fn up_get_verified(origin: str, t: UpTarget, cap: u64, channel: str, version: str) -> Option<Vec<u8>>
+    needs { http.Client } {
     let url = up_target_url(origin, t, cap)?
-    let bytes = up_get(url, cap, channel, version, roots)?
+    let bytes = up_get(url, cap, channel, version).ok()?
     if bytes.len() != t.size { return .None }
     if post.sha256_hex(bytes) != std.text.ascii_lower_str(t.sha256) { return .None }
     .Some(bytes)
@@ -234,10 +250,31 @@ priv fn up_err(msg: str) -> UpdateResult {
 pub fn updater_check(support_dir: str, channel: str, origin: str, current_version: str, current_build: u64,
                      target: str, signed_build: bool, pubkey_hex: str) -> UpdateResult
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Fs } {
+    // Read system TLS roots once (preserving its distinct error) and share one ClientFetch layer
+    // across all three GETs so the parsed TrustStore is cached and reused.
+    let root_src = try { std.sys.TlsRoots.system_roots()? } catch { _ => return up_err("Couldn’t load system TLS roots.") }
+    let cfg = http.ClientFetchConfig { allow_http: false, allow_private_ips: false }
+    provide { UpRoots(move root_src) } {
+        provide { http.DnsLookup, http.ClientFetch(cfg) } {
+            updater_check_with_client(support_dir, channel, origin, current_version, current_build, target, signed_build, pubkey_hex)
+        }
+    }
+}
+
+priv fn updater_check_with_client(support_dir: str, channel: str, origin: str, current_version: str, current_build: u64,
+                                  target: str, signed_build: bool, pubkey_hex: str) -> UpdateResult
+    needs { http.Client, std.sys.TlsRoots, std.sys.Fs, std.sys.Random } {
     let feed_url = "${origin}/release/crypt/desktop/${channel}.json"
-    let roots = try { tls.TrustStore.system()? } catch { _ => return up_err("Couldn’t load system TLS roots.") }
-    let .Some(feed_bytes) = up_get(feed_url, UP_MANIFEST_MAX, channel, current_version, roots) else {
-        return up_err("Couldn’t reach the update server.")
+    let feed_bytes = match up_get(feed_url, UP_MANIFEST_MAX, channel, current_version) {
+        .Ok(bytes) => bytes,
+        .Err(.Tls) => {
+            // Distinguish a malformed local root bundle (e.g. broken PEM) from a remote TLS error.
+            if (try tls.TrustStore.system()) is .Err(_) {
+                return up_err("Couldn’t load system TLS roots.")
+            }
+            return up_err("Couldn’t reach the update server.")
+        },
+        .Err(.Other) => return up_err("Couldn’t reach the update server."),
     }
     let feed = std.json.decode_value_bytes(feed_bytes, 16) ?? std.json.Value.Null
     if wire_num(feed, "schema") != 1 || word(feed, "app") != "crypt" ||
@@ -258,10 +295,10 @@ pub fn updater_check(support_dir: str, channel: str, origin: str, current_versio
     let .Some(sig_t) = up_parse_target(targets, "update-sig") else {
         return up_err("Release manifest is missing signature.")
     }
-    let .Some(meta_bytes) = up_get_verified(origin, meta_t, UP_SIGNED_MAX, channel, current_version, roots) else {
+    let .Some(meta_bytes) = up_get_verified(origin, meta_t, UP_SIGNED_MAX, channel, current_version) else {
         return up_err("Release metadata checksum mismatch.")
     }
-    let .Some(sig_bytes) = up_get_verified(origin, sig_t, UP_SIG_LEN, channel, current_version, roots) else {
+    let .Some(sig_bytes) = up_get_verified(origin, sig_t, UP_SIG_LEN, channel, current_version) else {
         return up_err("Release signature checksum mismatch.")
     }
     if sig_bytes.len() != UP_SIG_LEN {

@@ -77,7 +77,7 @@ pub fn mcp_events_rpc_err(err: EventsErr) -> (i64, str) {
 /// Formats one page of `events_list` (scoped by `policy`), returning JSON text.
 pub fn mcp_events_page(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, policy: AgentPolicy,
     after: i64, limit: u64, account: str, types: Vec<str>) -> Result<str, EventsErr> {
-    if account.len() > 0 && !agent_scope_allows(policy, account) {
+    if account.len() > 0 && !agent_scope_allows_account(policy, account) {
         return .Ok("{\"cursor\":${after},\"events\":[],\"has_more\":false}")
     }
     let we = match mcp_events_fetch(tx, rx, after, limit, account, types) {
@@ -96,7 +96,7 @@ pub fn mcp_events_page(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
         let ev = wire_at(events, i)
         if !(ev is .Object { .. }) { continue }
         let ev_acc = wire_string(field(ev, "account"))
-        if !agent_scope_allows(policy, ev_acc) { continue }
+        if !agent_scope_allows_account(policy, ev_acc) { continue }
         let conv = wire_string(field(ev, "conversation_id"))
         let msg = wire_string(field(ev, "message_id"))
         out.obj()
@@ -266,7 +266,7 @@ pub fn mcp_tool_new_mail(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent
         let row = wire_at(items, i)
         if !(row is .Object { .. }) { continue }
         let k = wire_key(field(row, "key"))
-        if !agent_scope_allows(policy, k.account) { continue }
+        if !agent_scope_allows_account(policy, k.account) { continue }
         let arrived = wire_signed(row, "arrived_ms")
         if since_ms > 0 && arrived <= since_ms { continue }
         let msg = wire_string(field(row, "message"))

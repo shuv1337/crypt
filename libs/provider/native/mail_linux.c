@@ -58,6 +58,7 @@ struct mail_conn {
     int killed;
     int busy;
     int closing;
+    uint64_t cancel_gen;
 };
 
 struct table_slot {
@@ -423,11 +424,14 @@ static uint32_t map_ssl_failure(const struct mail_conn *c) {
     return (uint32_t)BLOOD_CRYPT_MAIL_TLS;
 }
 
-static int wait_fd(int fd, short events, uint64_t deadline_ns, short *out_revents,
-                   uint32_t *out_status) {
-    uint64_t gen = atomic_load_explicit(&g_cancel_gen, memory_order_acquire);
+static int cancel_gen_changed(uint64_t gen) {
+    return atomic_load_explicit(&g_cancel_gen, memory_order_acquire) != gen;
+}
+
+static int wait_fd_gen(int fd, short events, uint64_t deadline_ns, uint64_t gen,
+                       short *out_revents, uint32_t *out_status) {
     for (;;) {
-        if (atomic_load_explicit(&g_cancel_gen, memory_order_acquire) != gen) {
+        if (cancel_gen_changed(gen)) {
             *out_status = (uint32_t)BLOOD_CRYPT_MAIL_CLOSED;
             return 0;
         }
@@ -670,7 +674,7 @@ static uint32_t resolve_host(const char *host_copy, size_t host_len, uint16_t po
     return (uint32_t)BLOOD_CRYPT_MAIL_OK;
 }
 
-static uint32_t connect_addresses(const struct addrinfo *list, uint64_t deadline_ns, int *out_fd) {
+static uint32_t connect_addresses(const struct addrinfo *list, uint64_t deadline_ns, uint64_t gen, int *out_fd) {
     *out_fd = -1;
     size_t total = 0;
     for (const struct addrinfo *ai = list; ai != NULL; ai = ai->ai_next) {
@@ -689,6 +693,9 @@ static uint32_t connect_addresses(const struct addrinfo *list, uint64_t deadline
         uint64_t now = 0;
         if (!monotonic_now_ns(&now)) {
             return (uint32_t)BLOOD_CRYPT_MAIL_FAILED;
+        }
+        if (cancel_gen_changed(gen)) {
+            return (uint32_t)BLOOD_CRYPT_MAIL_CLOSED;
         }
         if (now >= deadline_ns) {
             return (uint32_t)BLOOD_CRYPT_MAIL_TIMEOUT;
@@ -736,11 +743,14 @@ static uint32_t connect_addresses(const struct addrinfo *list, uint64_t deadline
 
         short revents = 0;
         uint32_t wait_st = (uint32_t)BLOOD_CRYPT_MAIL_FAILED;
-        if (!wait_fd(fd, (short)POLLOUT, attempt_deadline, &revents, &wait_st)) {
+        if (!wait_fd_gen(fd, (short)POLLOUT, attempt_deadline, gen, &revents, &wait_st)) {
             int close_rc = close(fd);
             (void)close_rc;
+            if (cancel_gen_changed(gen)) {
+                return (uint32_t)BLOOD_CRYPT_MAIL_CLOSED;
+            }
             if (wait_st == (uint32_t)BLOOD_CRYPT_MAIL_FAILED) {
-                return (uint32_t)BLOOD_CRYPT_MAIL_FAILED;
+                return wait_st;
             }
             if (wait_st == (uint32_t)BLOOD_CRYPT_MAIL_TIMEOUT && untried == 1u) {
                 return (uint32_t)BLOOD_CRYPT_MAIL_TIMEOUT;
@@ -779,8 +789,28 @@ static uint32_t connect_addresses(const struct addrinfo *list, uint64_t deadline
     return (uint32_t)BLOOD_CRYPT_MAIL_CLOSED;
 }
 
+// What a server on this computer must show, and did: SHA-256 of its certificate.
+struct mail_pin {
+    int pinned;
+    uint8_t want[BLOOD_CRYPT_MAIL_PIN];
+    int showed;
+    uint8_t seen[BLOOD_CRYPT_MAIL_PIN];
+};
+
+static int matches_pin(SSL *ssl, struct mail_pin *pin) {
+    X509 *leaf = SSL_get0_peer_certificate(ssl);
+    unsigned int len = 0;
+    if (leaf == NULL || X509_digest(leaf, EVP_sha256(), pin->seen, &len) != 1 ||
+        len != (unsigned int)BLOOD_CRYPT_MAIL_PIN) {
+        return 0;
+    }
+    pin->showed = 1;
+    return pin->pinned && CRYPTO_memcmp(pin->seen, pin->want, sizeof(pin->want)) == 0;
+}
+
+// `pin` is NULL except for a server on this computer, whose host is a loopback address.
 static uint32_t handshake_tls(struct mail_conn *c, char *host_copy, size_t host_len,
-                              uint64_t deadline_ns) {
+                              struct mail_pin *pin, uint64_t deadline_ns) {
     uint64_t start_now = 0;
     if (!monotonic_now_ns(&start_now)) {
         return (uint32_t)BLOOD_CRYPT_MAIL_FAILED;
@@ -796,18 +826,23 @@ static uint32_t handshake_tls(struct mail_conn *c, char *host_copy, size_t host_
         return (uint32_t)BLOOD_CRYPT_MAIL_FAILED;
     }
 
-    X509_VERIFY_PARAM *vpm = SSL_get0_param(ssl);
-    if (vpm == NULL) {
-        SSL_free(ssl);
-        ERR_clear_error();
-        return (uint32_t)BLOOD_CRYPT_MAIL_FAILED;
-    }
-    X509_VERIFY_PARAM_set_hostflags(vpm, (unsigned int)X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
-    if (X509_VERIFY_PARAM_set1_host(vpm, host_copy, host_len) != 1 ||
-        SSL_set_tlsext_host_name(ssl, host_copy) != 1L) {
-        SSL_free(ssl);
-        ERR_clear_error();
-        return (uint32_t)BLOOD_CRYPT_MAIL_FAILED;
+    if (pin != NULL) {
+        // No authority vouches for it: matches_pin decides below, before the connection is used.
+        SSL_set_verify(ssl, SSL_VERIFY_NONE, NULL);
+    } else {
+        X509_VERIFY_PARAM *vpm = SSL_get0_param(ssl);
+        if (vpm == NULL) {
+            SSL_free(ssl);
+            ERR_clear_error();
+            return (uint32_t)BLOOD_CRYPT_MAIL_FAILED;
+        }
+        X509_VERIFY_PARAM_set_hostflags(vpm, (unsigned int)X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+        if (X509_VERIFY_PARAM_set1_host(vpm, host_copy, host_len) != 1 ||
+            SSL_set_tlsext_host_name(ssl, host_copy) != 1L) {
+            SSL_free(ssl);
+            ERR_clear_error();
+            return (uint32_t)BLOOD_CRYPT_MAIL_FAILED;
+        }
     }
 
     BIO *bio = BIO_new(g_bio_meth);
@@ -822,6 +857,9 @@ static uint32_t handshake_tls(struct mail_conn *c, char *host_copy, size_t host_
     c->ssl = ssl;
 
     for (;;) {
+        if (cancel_gen_changed(c->cancel_gen)) {
+            return (uint32_t)BLOOD_CRYPT_MAIL_CLOSED;
+        }
         ERR_clear_error();
         int rc = SSL_connect(c->ssl);
         int ssl_err = SSL_get_error(c->ssl, rc);
@@ -830,10 +868,13 @@ static uint32_t handshake_tls(struct mail_conn *c, char *host_copy, size_t host_
         if (rc == 1) {
             break;
         }
+        if (cancel_gen_changed(c->cancel_gen)) {
+            return (uint32_t)BLOOD_CRYPT_MAIL_CLOSED;
+        }
         if (ssl_err == SSL_ERROR_WANT_READ || ssl_err == SSL_ERROR_WANT_WRITE) {
             short ev = (ssl_err == SSL_ERROR_WANT_READ) ? (short)POLLIN : (short)POLLOUT;
             uint32_t wait_st = (uint32_t)BLOOD_CRYPT_MAIL_FAILED;
-            if (!wait_fd(c->fd, ev, deadline_ns, NULL, &wait_st)) {
+            if (!wait_fd_gen(c->fd, ev, deadline_ns, c->cancel_gen, NULL, &wait_st)) {
                 return wait_st;
             }
             continue;
@@ -841,9 +882,10 @@ static uint32_t handshake_tls(struct mail_conn *c, char *host_copy, size_t host_
         return map_ssl_failure(c);
     }
 
-    if (SSL_get_verify_result(c->ssl) != (long)X509_V_OK ||
+    if (SSL_version(c->ssl) < TLS1_2_VERSION ||
         SSL_get0_peer_certificate(c->ssl) == NULL ||
-        SSL_version(c->ssl) < TLS1_2_VERSION) {
+        (pin != NULL ? !matches_pin(c->ssl, pin)
+                     : SSL_get_verify_result(c->ssl) != (long)X509_V_OK)) {
         ERR_clear_error();
         return (uint32_t)BLOOD_CRYPT_MAIL_TLS;
     }
@@ -910,7 +952,7 @@ static uint64_t publish_slot(size_t slot, struct mail_conn *c) {
     if (pthread_mutex_lock(&g_table_lock) != 0) {
         return 0;
     }
-    if (g_next_conn_id == 0) {
+    if (g_next_conn_id == 0 || cancel_gen_changed(c->cancel_gen)) {
         pthread_mutex_unlock(&g_table_lock);
         return 0;
     }
@@ -1003,15 +1045,16 @@ static int smtp_line_is_starttls(const uint8_t *line, size_t n) {
     return n == 12 || line[12] == ' ' || line[12] == '\t';
 }
 
-static uint32_t smtp_plain_write_all(int fd, const uint8_t *buf, size_t len, uint64_t deadline_ns) {
+static uint32_t smtp_plain_write_all(int fd, const uint8_t *buf, size_t len, uint64_t deadline_ns, uint64_t gen) {
     size_t sent = 0;
     while (sent < len) {
+        if (cancel_gen_changed(gen)) return (uint32_t)BLOOD_CRYPT_MAIL_CLOSED;
         ssize_t n = send(fd, buf + sent, len - sent, MSG_NOSIGNAL);
         if (n > 0) { sent += (size_t)n; continue; }
         if (n < 0 && errno == EINTR) continue;
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
             uint32_t st = (uint32_t)BLOOD_CRYPT_MAIL_FAILED;
-            if (!wait_fd(fd, (short)POLLOUT, deadline_ns, NULL, &st)) return st;
+            if (!wait_fd_gen(fd, (short)POLLOUT, deadline_ns, gen, NULL, &st)) return st;
             continue;
         }
         return (uint32_t)BLOOD_CRYPT_MAIL_CLOSED;
@@ -1019,14 +1062,15 @@ static uint32_t smtp_plain_write_all(int fd, const uint8_t *buf, size_t len, uin
     return (uint32_t)BLOOD_CRYPT_MAIL_OK;
 }
 
-static uint32_t smtp_starttls_prelude(int fd, uint64_t deadline_ns) {
-    uint8_t buf[4098];
+static uint32_t smtp_starttls_prelude(int fd, uint64_t deadline_ns, uint64_t gen) {
+    uint8_t buf[4099];
     size_t len = 0;
     int stage = 0; // 0 = greeting, 1 = ehlo, 2 = starttls
     int has_starttls = 0;
     uint16_t reply_code = 0;
     size_t reply_lines = 0;
     for (;;) {
+        if (cancel_gen_changed(gen)) return (uint32_t)BLOOD_CRYPT_MAIL_CLOSED;
         if (len >= sizeof(buf)) return (uint32_t)BLOOD_CRYPT_MAIL_TLS;
         ssize_t n = recv(fd, buf + len, sizeof(buf) - len, 0);
         if (n == 0) return (uint32_t)BLOOD_CRYPT_MAIL_CLOSED;
@@ -1034,7 +1078,7 @@ static uint32_t smtp_starttls_prelude(int fd, uint64_t deadline_ns) {
             if (errno == EINTR) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
                 uint32_t st = (uint32_t)BLOOD_CRYPT_MAIL_FAILED;
-                if (!wait_fd(fd, (short)POLLIN, deadline_ns, NULL, &st)) return st;
+                if (!wait_fd_gen(fd, (short)POLLIN, deadline_ns, gen, NULL, &st)) return st;
                 continue;
             }
             return (uint32_t)BLOOD_CRYPT_MAIL_CLOSED;
@@ -1047,7 +1091,7 @@ static uint32_t smtp_starttls_prelude(int fd, uint64_t deadline_ns) {
             const uint8_t *line = buf + pos;
             pos = i + 2;
             i++;
-            if (line_len < 3 || line_len > 4096 ||
+            if (line_len < 3 || !mail_wire_line_ok(line, line_len) ||
                 line[0] < '2' || line[0] > '5' || line[1] < '0' || line[1] > '9' ||
                 line[2] < '0' || line[2] > '9') return (uint32_t)BLOOD_CRYPT_MAIL_TLS;
             if (line_len > 3 && line[3] != ' ' && line[3] != '-') return (uint32_t)BLOOD_CRYPT_MAIL_TLS;
@@ -1064,13 +1108,13 @@ static uint32_t smtp_starttls_prelude(int fd, uint64_t deadline_ns) {
             if (stage == 0) {
                 if (code != 220) return (uint32_t)BLOOD_CRYPT_MAIL_TLS;
                 static const uint8_t ehlo[] = "EHLO [127.0.0.1]\r\n";
-                uint32_t wst = smtp_plain_write_all(fd, ehlo, sizeof(ehlo) - 1, deadline_ns);
+                uint32_t wst = smtp_plain_write_all(fd, ehlo, sizeof(ehlo) - 1, deadline_ns, gen);
                 if (wst != (uint32_t)BLOOD_CRYPT_MAIL_OK) return wst;
                 stage = 1;
             } else if (stage == 1) {
                 if (code != 250 || !has_starttls) return (uint32_t)BLOOD_CRYPT_MAIL_TLS;
                 static const uint8_t cmd[] = "STARTTLS\r\n";
-                uint32_t wst = smtp_plain_write_all(fd, cmd, sizeof(cmd) - 1, deadline_ns);
+                uint32_t wst = smtp_plain_write_all(fd, cmd, sizeof(cmd) - 1, deadline_ns, gen);
                 if (wst != (uint32_t)BLOOD_CRYPT_MAIL_OK) return wst;
                 stage = 2;
             } else {
@@ -1082,19 +1126,78 @@ static uint32_t smtp_starttls_prelude(int fd, uint64_t deadline_ns) {
             len -= pos;
             if (len > 0) memmove(buf, buf + pos, len);
         }
-        if (len > 4096) return (uint32_t)BLOOD_CRYPT_MAIL_TLS;
+        if (!mail_wire_partial_ok(buf, len)) return (uint32_t)BLOOD_CRYPT_MAIL_TLS;
     }
 }
 
+static uint32_t imap_starttls_prelude(int fd, uint64_t deadline_ns, uint64_t gen) {
+    uint8_t buf[4099];
+    size_t len = 0;
+    MailWireImapStart state = {0, 0, 0};
+    for (;;) {
+        if (cancel_gen_changed(gen)) return (uint32_t)BLOOD_CRYPT_MAIL_CLOSED;
+        if (len >= sizeof(buf)) return (uint32_t)BLOOD_CRYPT_MAIL_TLS;
+        ssize_t n = recv(fd, buf + len, sizeof(buf) - len, 0);
+        if (n == 0) return (uint32_t)BLOOD_CRYPT_MAIL_CLOSED;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                uint32_t st = (uint32_t)BLOOD_CRYPT_MAIL_FAILED;
+                if (!wait_fd_gen(fd, (short)POLLIN, deadline_ns, gen, NULL, &st)) return st;
+                continue;
+            }
+            return (uint32_t)BLOOD_CRYPT_MAIL_CLOSED;
+        }
+        len += (size_t)n;
+        size_t pos = 0;
+        for (size_t i = 0; i + 1 < len; i++) {
+            if (buf[i] != '\r' || buf[i + 1] != '\n') continue;
+            size_t line_len = i - pos;
+            if (line_len > 4096) return (uint32_t)BLOOD_CRYPT_MAIL_TLS;
+            int next = mail_wire_imap_line(&state, buf + pos, line_len);
+            pos = i + 2;
+            i++;
+            if (next == MAIL_WIRE_IMAP_MORE) continue;
+            // Nothing may follow a line that is answered, least of all the last (CVE-2011-0411).
+            if (next == MAIL_WIRE_IMAP_REFUSED || pos != len) return (uint32_t)BLOOD_CRYPT_MAIL_TLS;
+            if (next == MAIL_WIRE_IMAP_READY) return (uint32_t)BLOOD_CRYPT_MAIL_OK;
+            const char *cmd = next == MAIL_WIRE_IMAP_ASK ? BLOOD_CRYPT_MAIL_IMAP_CAPABILITY
+                                                         : BLOOD_CRYPT_MAIL_IMAP_STARTTLS;
+            uint32_t wst = smtp_plain_write_all(fd, (const uint8_t *)cmd, strlen(cmd), deadline_ns, gen);
+            if (wst != (uint32_t)BLOOD_CRYPT_MAIL_OK) return wst;
+        }
+        if (pos > 0) {
+            len -= pos;
+            if (len > 0) memmove(buf, buf + pos, len);
+        }
+        if (!mail_wire_partial_ok(buf, len)) return (uint32_t)BLOOD_CRYPT_MAIL_TLS;
+    }
+}
+
+static uint32_t starttls_prelude(int fd, uint64_t start, uint64_t deadline_ns, uint64_t gen) {
+    if (start == (uint64_t)BLOOD_CRYPT_MAIL_START_IMAP) return imap_starttls_prelude(fd, deadline_ns, gen);
+    if (start == (uint64_t)BLOOD_CRYPT_MAIL_START_SMTP) return smtp_starttls_prelude(fd, deadline_ns, gen);
+    return (uint32_t)BLOOD_CRYPT_MAIL_OK;
+}
+
 static uint64_t open_mail(const uint8_t *host, uint64_t host_len, uint64_t port,
-                          uint64_t timeout_ms, int picture, int starttls, uint32_t *status) {
+                          uint64_t timeout_ms, int picture, uint64_t start, struct mail_pin *pin,
+                          uint32_t *status) {
     if (status == NULL) {
         return 0;
     }
+    uint64_t open_gen = atomic_load_explicit(&g_cancel_gen, memory_order_acquire);
 
     char host_copy[MAIL_HOST_MAX + 1];
     memset(host_copy, 0, sizeof(host_copy));
-    if (port == 0 || port > 65535ULL || !validate_and_lower_host(host, host_len, host_copy)) {
+    int named = 0;
+    if (pin == NULL) {
+        named = validate_and_lower_host(host, host_len, host_copy);
+    } else if (mail_wire_loopback(host, host_len)) {
+        memcpy(host_copy, host, (size_t)host_len);
+        named = 1;
+    }
+    if (port == 0 || port > 65535ULL || !named) {
         OPENSSL_cleanse(host_copy, sizeof(host_copy));
         *status = (uint32_t)BLOOD_CRYPT_MAIL_INVALID;
         return 0;
@@ -1128,7 +1231,7 @@ static uint64_t open_mail(const uint8_t *host, uint64_t host_len, uint64_t port,
     if (st != (uint32_t)BLOOD_CRYPT_MAIL_OK) {
         release_reserved_slot(slot);
         OPENSSL_cleanse(host_copy, sizeof(host_copy));
-        *status = st;
+        *status = cancel_gen_changed(open_gen) ? (uint32_t)BLOOD_CRYPT_MAIL_CLOSED : st;
         return 0;
     }
 
@@ -1136,14 +1239,15 @@ static uint64_t open_mail(const uint8_t *host, uint64_t host_len, uint64_t port,
     if (picture && !valid_picture_addresses(addrs)) {
         st = (uint32_t)BLOOD_CRYPT_MAIL_INVALID;
     } else {
-        st = connect_addresses(addrs, deadline_ns, &fd);
+        st = connect_addresses(addrs, deadline_ns, open_gen, &fd);
     }
     freeaddrinfo(addrs);
     addrs = NULL;
     if (st != (uint32_t)BLOOD_CRYPT_MAIL_OK) {
         release_reserved_slot(slot);
         OPENSSL_cleanse(host_copy, sizeof(host_copy));
-        *status = st;
+        *status = (st != (uint32_t)BLOOD_CRYPT_MAIL_INVALID && cancel_gen_changed(open_gen))
+            ? (uint32_t)BLOOD_CRYPT_MAIL_CLOSED : st;
         return 0;
     }
 
@@ -1157,26 +1261,39 @@ static uint64_t open_mail(const uint8_t *host, uint64_t host_len, uint64_t port,
         return 0;
     }
     c->fd = fd;
+    c->cancel_gen = open_gen;
 
-    st = starttls ? smtp_starttls_prelude(c->fd, deadline_ns) : (uint32_t)BLOOD_CRYPT_MAIL_OK;
+    st = starttls_prelude(c->fd, start, deadline_ns, open_gen);
     if (st == (uint32_t)BLOOD_CRYPT_MAIL_OK) {
-        st = handshake_tls(c, host_copy, hlen, deadline_ns);
+        st = handshake_tls(c, host_copy, hlen, pin, deadline_ns);
     }
     OPENSSL_cleanse(host_copy, sizeof(host_copy));
     if (st != (uint32_t)BLOOD_CRYPT_MAIL_OK) {
+        if (cancel_gen_changed(open_gen)) {
+            c->killed = 1;
+            st = (uint32_t)BLOOD_CRYPT_MAIL_CLOSED;
+        }
         close_and_free_conn(c);
         release_reserved_slot(slot);
         *status = st;
         return 0;
     }
 
+    if (cancel_gen_changed(open_gen)) {
+        c->killed = 1;
+        close_and_free_conn(c);
+        release_reserved_slot(slot);
+        *status = (uint32_t)BLOOD_CRYPT_MAIL_CLOSED;
+        return 0;
+    }
     c->handshake_done = 1;
     uint64_t id = publish_slot(slot, c);
     if (id == 0) {
         release_reserved_slot(slot);
         c->killed = 1;
         close_and_free_conn(c);
-        *status = (uint32_t)BLOOD_CRYPT_MAIL_FAILED;
+        *status = cancel_gen_changed(open_gen)
+            ? (uint32_t)BLOOD_CRYPT_MAIL_CLOSED : (uint32_t)BLOOD_CRYPT_MAIL_FAILED;
         return 0;
     }
 
@@ -1186,18 +1303,45 @@ static uint64_t open_mail(const uint8_t *host, uint64_t host_len, uint64_t port,
 
 uint64_t blood_crypt_mail_open(const uint8_t *host, uint64_t host_len, uint64_t port,
                                uint64_t timeout_ms, uint32_t *status) {
-    return open_mail(host, host_len, port, timeout_ms, 0, 0, status);
+    return open_mail(host, host_len, port, timeout_ms, 0, (uint64_t)BLOOD_CRYPT_MAIL_START_TLS, NULL, status);
 }
 
 uint64_t blood_crypt_mail_open_picture(const uint8_t *host, uint64_t host_len,
                                        uint64_t timeout_ms, uint32_t *status) {
     return open_mail(host, host_len, (uint64_t)BLOOD_CRYPT_MAIL_PICTURE_PORT,
-                     timeout_ms, 1, 0, status);
+                     timeout_ms, 1, (uint64_t)BLOOD_CRYPT_MAIL_START_TLS, NULL, status);
 }
 
 uint64_t blood_crypt_mail_open_smtp_starttls(const uint8_t *host, uint64_t host_len, uint64_t port,
                                              uint64_t timeout_ms, uint32_t *status) {
-    return open_mail(host, host_len, port, timeout_ms, 0, 1, status);
+    return open_mail(host, host_len, port, timeout_ms, 0, (uint64_t)BLOOD_CRYPT_MAIL_START_SMTP, NULL, status);
+}
+
+uint64_t blood_crypt_mail_open_loopback(const uint8_t *host, uint64_t host_len, uint64_t port,
+                                        uint64_t start, const uint8_t *pin, uint64_t pin_len,
+                                        uint8_t *seen, uint64_t seen_cap, uint64_t timeout_ms,
+                                        uint32_t *status) {
+    if (status == NULL) {
+        return 0;
+    }
+    if (start > (uint64_t)BLOOD_CRYPT_MAIL_START_SMTP || seen == NULL ||
+        seen_cap < (uint64_t)BLOOD_CRYPT_MAIL_PIN ||
+        (pin_len != 0 && (pin == NULL || pin_len != (uint64_t)BLOOD_CRYPT_MAIL_PIN))) {
+        *status = (uint32_t)BLOOD_CRYPT_MAIL_INVALID;
+        return 0;
+    }
+    struct mail_pin local;
+    memset(&local, 0, sizeof(local));
+    local.pinned = pin_len != 0;
+    if (local.pinned) {
+        memcpy(local.want, pin, sizeof(local.want));
+    }
+    uint64_t id = open_mail(host, host_len, port, timeout_ms, 0, start, &local, status);
+    if (local.showed && (*status == (uint32_t)BLOOD_CRYPT_MAIL_OK ||
+                         *status == (uint32_t)BLOOD_CRYPT_MAIL_TLS)) {
+        memcpy(seen, local.seen, sizeof(local.seen));
+    }
+    return id;
 }
 
 uint32_t blood_crypt_mail_write(uint64_t conn, const uint8_t *bytes, uint64_t len,
@@ -1216,7 +1360,8 @@ uint32_t blood_crypt_mail_write(uint64_t conn, const uint8_t *bytes, uint64_t le
         finish_conn(c);
         return (uint32_t)BLOOD_CRYPT_MAIL_OK;
     }
-    if (c->killed || c->eof) {
+    if (c->killed || c->eof || cancel_gen_changed(c->cancel_gen)) {
+        if (cancel_gen_changed(c->cancel_gen)) c->killed = 1;
         finish_conn(c);
         return (uint32_t)BLOOD_CRYPT_MAIL_CLOSED;
     }
@@ -1239,6 +1384,11 @@ uint32_t blood_crypt_mail_write(uint64_t conn, const uint8_t *bytes, uint64_t le
     uint64_t deadline_ns = compute_deadline_ns(now, timeout_ms);
 
     for (;;) {
+        if (cancel_gen_changed(c->cancel_gen)) {
+            c->killed = 1;
+            finish_conn(c);
+            return (uint32_t)BLOOD_CRYPT_MAIL_CLOSED;
+        }
         size_t written = 0;
         ERR_clear_error();
         int rc = SSL_write_ex(c->ssl, bytes, total, &written);
@@ -1258,7 +1408,7 @@ uint32_t blood_crypt_mail_write(uint64_t conn, const uint8_t *bytes, uint64_t le
         if (ssl_err == SSL_ERROR_WANT_READ || ssl_err == SSL_ERROR_WANT_WRITE) {
             short ev = (ssl_err == SSL_ERROR_WANT_READ) ? (short)POLLIN : (short)POLLOUT;
             uint32_t wait_st = (uint32_t)BLOOD_CRYPT_MAIL_FAILED;
-            if (!wait_fd(c->fd, ev, deadline_ns, NULL, &wait_st)) {
+            if (!wait_fd_gen(c->fd, ev, deadline_ns, c->cancel_gen, NULL, &wait_st)) {
                 c->killed = 1;
                 finish_conn(c);
                 return wait_st;
@@ -1300,7 +1450,8 @@ uint64_t blood_crypt_mail_read(uint64_t conn, uint8_t *out, uint64_t cap, uint64
         return 0;
     }
 
-    if (c->killed) {
+    if (c->killed || cancel_gen_changed(c->cancel_gen)) {
+        c->killed = 1;
         finish_conn(c);
         *status = (uint32_t)BLOOD_CRYPT_MAIL_CLOSED;
         return 0;
@@ -1321,6 +1472,12 @@ uint64_t blood_crypt_mail_read(uint64_t conn, uint8_t *out, uint64_t cap, uint64
     uint64_t deadline_ns = compute_deadline_ns(now, timeout_ms);
 
     for (;;) {
+        if (cancel_gen_changed(c->cancel_gen)) {
+            c->killed = 1;
+            finish_conn(c);
+            *status = (uint32_t)BLOOD_CRYPT_MAIL_CLOSED;
+            return 0;
+        }
         size_t got = 0;
         ERR_clear_error();
         int rc = SSL_read_ex(c->ssl, out, limit, &got);
@@ -1346,7 +1503,7 @@ uint64_t blood_crypt_mail_read(uint64_t conn, uint8_t *out, uint64_t cap, uint64
         if (ssl_err == SSL_ERROR_WANT_READ || ssl_err == SSL_ERROR_WANT_WRITE) {
             short ev = (ssl_err == SSL_ERROR_WANT_READ) ? (short)POLLIN : (short)POLLOUT;
             uint32_t wait_st = (uint32_t)BLOOD_CRYPT_MAIL_FAILED;
-            if (!wait_fd(c->fd, ev, deadline_ns, NULL, &wait_st)) {
+            if (!wait_fd_gen(c->fd, ev, deadline_ns, c->cancel_gen, NULL, &wait_st)) {
                 if (wait_st != (uint32_t)BLOOD_CRYPT_MAIL_TIMEOUT) {
                     c->killed = 1;
                 }

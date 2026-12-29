@@ -674,7 +674,7 @@ fn om_status(s: Shell, it: OutItem, brief: bool) -> str {
                 let when = when_words(it.due_ms, s.clock, s.out.zone)
                 return "Queued · after ${when}"
             }
-            .Hold => return "Queued for the next transfer"
+            .Hold => if it.why != OutWhy.Certificate { return "Queued for the next transfer" }
             .Waiting => {
                 if it.why == OutWhy.Manual || it.why == OutWhy.Unsaid { return "Waiting for the next transfer" }
             }
@@ -693,8 +693,12 @@ pub fn outbox_status(it: OutItem, c: Clock, z: Vec<ZoneStep>) -> str {
             if when.len() == 0 { "Scheduled" } else { "Scheduled · ${when}" }
         }
         .Hold => {
-            let left = om_seconds(it.due_ms, now)
-            "Sends in ${left} s"
+            if it.why == OutWhy.Certificate {
+                om_waiting(it, now, c, z)
+            } else {
+                let left = om_seconds(it.due_ms, now)
+                "Sends in ${left} s"
+            }
         }
         .Waiting => om_waiting(it, now, c, z)
         .Sending => {
@@ -722,6 +726,7 @@ fn om_brief(it: OutItem, c: Clock, z: Vec<ZoneStep>) -> str {
             let when = when_brief(it.due_ms, c, z)
             if when.len() == 0 { "Scheduled" } else { "Scheduled · ${when}" }
         }
+        .Hold if it.why == OutWhy.Certificate => "Couldn't send · certificate problem"
         .Unsure => "Not sure it was sent"
         .Refused => match it.refused {
             .Recipient => "Couldn't send · recipient refused"
@@ -739,6 +744,7 @@ fn om_brief(it: OutItem, c: Clock, z: Vec<ZoneStep>) -> str {
             .Checking => "Checking whether it went"
             .Offline => "Waiting to send · offline"
             .SignIn => "Couldn't send · sign in again"
+            .Certificate => "Couldn't send · certificate problem"
             .Storage => "Couldn't send · no space left"
             .Manual => "Waiting to send · won't go by itself"
             .Refusing => "Waiting to send · server refused it"
@@ -793,6 +799,7 @@ fn om_waiting(it: OutItem, now: i64, c: Clock, z: Vec<ZoneStep>) -> str {
         .Checking => "Checking whether it went"
         .Offline => "Waiting to send · offline"
         .SignIn => "Couldn't send · sign in to this account again"
+        .Certificate => "Couldn't send · check the server's certificate in Settings"
         .Storage => "Couldn't send · no space left on this device to keep it"
         .Manual => "Waiting to send · it won't go by itself"
         .Refusing => om_again("Waiting to send · the server refused it", it, now, c, z)

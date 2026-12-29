@@ -43,3 +43,54 @@ test "mig_snapshot_source captures a consistent WAL database via vacuum_into" {
         assert (find_text(mut snap, "SELECT v FROM t WHERE k = 1", [])? ?? "") == "ok"
     }
 }
+
+
+test "migrate_prefs_status reports failure and mig_insert_draft_json rejects mismatched attachment digests" {
+    provide { std.sys.Host, sqlite.SqliteSys } {
+        let base = std.sys.Env.var("TMPDIR") ?? (std.sys.Env.var("TEMP") ?? "/tmp")
+        let clean = if base.ends_with("/") && base.len() > 1 { base[0..base.len() - 1].clone() } else { base }
+        let (pid, seed) = std.sys.Fs.temp_seed("crypt-migv")
+        let dir = "${clean}/crypt-migv-${pid}-${seed}"
+        let _ = try std.sys.Fs.create_dir_mode(dir, 448u32)
+        let _ = try std.sys.Fs.create_dir_mode("${dir}/outgoing-blobs", 448u32)
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        std.sys.Fs.write_atomic("${dir}/outgoing-blobs/b1", "tampered")?
+        std.sys.Fs.write_atomic("${dir}/outgoing-blobs/b2", "good")?
+        let good_sha = sha256_hex(b"good")
+        let bad_sha = sha256_hex(b"expected")
+        let dst = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move dst) ?? () }
+        init(mut dst)?
+        exec(mut dst, "INSERT INTO accounts (id, name, kind, owner, address, hue, ordinal, created_ms) VALUES ('a', 'A', 'local', 'A', 'a@example.invalid', 0, 1, 1000)", [])?
+        let warnings: Vec<str> = []
+        let data = "{\"mode\":\"New\",\"fields\":{\"to\":[],\"cc\":[],\"bcc\":[],\"subject\":\"s\",\"body\":\"b\"},\"attachments\":[{\"id\":\"1\",\"name\":\"bad.bin\",\"blob\":\"b1\",\"size\":8,\"sha256\":\"${bad_sha}\"},{\"id\":\"2\",\"name\":\"ok.bin\",\"blob\":\"b2\",\"size\":4,\"sha256\":\"${good_sha}\"}]}"
+        mig_insert_draft_json(dir, mut dst, "d1", "a", 3, data, "open", 1000, .None, mut warnings)?
+        assert get_int(mut dst, "SELECT revision FROM drafts WHERE id = 'd1'", [])? == 3
+        assert get_int(mut dst, "SELECT count(*) FROM draft_files WHERE draft = 'd1'", [])? == 1
+        assert (find_text(mut dst, "SELECT id FROM draft_files WHERE draft = 'd1'", [])? ?? "") == "2"
+        assert warnings.len() == 1 && warnings[0].contains("Corrupted")
+
+        let (prefs_ok, _) = migrate_prefs_status(dir, "${dir}/corrupt.sqlite3")
+        assert prefs_ok
+        std.sys.Fs.write_atomic("${dir}/corrupt.sqlite3", "bad")?
+        let (prefs_ok2, _) = migrate_prefs_status(dir, "${dir}/corrupt.sqlite3")
+        assert !prefs_ok2
+    }
+}
+
+test "uncertain draft_remote row with empty claim is excluded from automatic save" {
+    provide { std.sys.Host, sqlite.SqliteSys } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        init(mut db)?
+        exec(mut db, "INSERT INTO accounts (id, name, kind, owner, address, hue, ordinal, created_ms) VALUES ('a', 'A', 'imap', 'A', 'a@example.invalid', 0, 1, 1000)", [])?
+        exec(mut db, "INSERT INTO remotes (account, provider, enabled, registered_ms, updated_ms) VALUES ('a', 'imap', 1, 1000, 1000)", [])?
+        exec(mut db, "INSERT INTO drafts (id, account, revision, mode, recipients, cc, bcc, receipt, subject, body, quote, refs, state, saved_ms) VALUES ('d1', 'a', 1, 'New', '[]', '[]', '[]', 0, 'hi', 'body', '', '[]', 'open', 1000)", [])?
+        exec(mut db, "INSERT INTO draft_remote (draft, account, state, claim, uncertain, attempt, claimed_rev, mid, marker, server, entry, saved_rev, remote_ms, other, keep, reason) VALUES ('d1', 'a', 'local', '', 1, 0, 0, 'm', 'k', '', '', 0, 0, '', 0, '')", [])?
+        assert dj_next_save(mut db, "a", 2000)? is .None
+        // Re-running init_draft_remote repairs latent claim='' AND uncertain=1 rows.
+        init_draft_remote(mut db)?
+        assert dj_next_save(mut db, "a", 2000)? is .Some(_)
+    }
+}

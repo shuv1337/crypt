@@ -22,6 +22,7 @@ pub struct MigrateReport {
     messages: u64 = 0
     attachments: u64 = 0
     drafts: u64 = 0
+    prefs_failed: bool = false
     warnings: Vec<str> = []
     error: str = ""
 }
@@ -31,6 +32,7 @@ pub fn migrate_report_json(r: MigrateReport) -> str {
     let o: Out = Out.new()
     o.obj()
     o.field_bool("ok", r.ok)
+    if r.prefs_failed { o.field_bool("prefs_failed", true) }
     o.field_text("from_kind", r.from_kind)
     o.field_uint("accounts", r.accounts)
     o.field_uint("mailboxes", r.mailboxes)
@@ -1072,7 +1074,7 @@ priv fn mig_copy_ops(
         }
     }
     if pending_count > 0 {
-        warnings.push("Preserved ${pending_count} pending legacy write op(s) in migrated_write_jobs; visible placements reflect them, and initial sync will reconcile.")
+        warnings.push("Archived ${pending_count} pending legacy write op(s) in migrated_write_jobs; they are not replayed automatically and initial sync reflects server state.")
     }
     // `label_undo` -> `ops` (kind='label') + `op_labels` + `op_label_members`.
     if mig_has_table(mut src, "label_undo")? {
@@ -1173,7 +1175,15 @@ priv fn mig_insert_draft_json(
         let aname: str = match field(a, "name") { .Str { value } => value.clone(), _ => "attachment" }
         let amime: str = match field(a, "mime") { .Str { value } => value.clone(), _ => "application/octet-stream" }
         let blob_id: str = match field(a, "blob") { .Str { value } => value.clone(), _ => "" }
-        let sha: str = match field(a, "sha256") { .Str { value } => value.clone(), _ => "" }
+        let sha_v = field(a, "sha256")
+        let sha_type_bad: bool = !(sha_v is .Null) && !(sha_v is .Str { .. })
+        let sha: str = match sha_v { .Str { value } => value.clone(), _ => "" }
+        let size_v = field(a, "size")
+        let want_size: Option<i64> = match size_v {
+            .Null => .None
+            .Number { value } => try { .Some(std.num.parse_i64(value.text)?) } catch { _ => .Some(-1) }
+            _ => .Some(-1)
+        }
         let taken: i64 = match field(a, "taken_ms") { .Number { value } => std.num.parse_i64(value.text) ?? saved_ms, _ => saved_ms }
         let src_msg: Option<str> = .None
         let src_part: Option<str> = .None
@@ -1182,14 +1192,23 @@ priv fn mig_insert_draft_json(
             if list_at(src_v, 0) is .Str { value } { src_msg = .Some(value.clone()) }
             if list_at(src_v, 1) is .Str { value } { src_part = .Some(value.clone()) }
         }
-        if aid.len() == 0 || !mig_safe_leaf(blob_id) { continue }
+        if aid.len() == 0 || !mig_safe_leaf(blob_id) {
+            warnings.push("Skipped invalid outgoing blob reference for draft ${id} attachment ${aname}.")
+            continue
+        }
         let bytes_opt: Option<std.bytes.Bytes> = mig_read_file_bounded("${src_dir}/outgoing-blobs/${blob_id}", MIG_FILE_LIMIT)
         if bytes_opt is .None {
             bytes_opt = mig_read_file_bounded("${src_dir}/blobs/${blob_id}", MIG_FILE_LIMIT)
         }
         if bytes_opt is .Some(bytes) {
             let bv: [u8] = bytes.view_of()
-            let digest: str = if sha.len() == 64 { sha } else { sha256_hex(bv) }
+            let digest: str = sha256_hex(bv)
+            let size_bad: bool = match want_size { .Some(ws) => ws < 0 || ws.to_u64() != bv.len, .None => false }
+            let sha_bad: bool = sha_type_bad || (sha.len() > 0 && (sha.len() != 64 || !digest.eq_ignore_ascii_case(sha)))
+            if size_bad || sha_bad {
+                warnings.push("Corrupted or mismatched outgoing blob for draft ${id} attachment ${aname}; skipped file bytes.")
+                continue
+            }
             let st = dst.prepare("INSERT OR IGNORE INTO draft_files
                 (draft, id, ordinal, name, mime, size, sha256, taken_ms, source_message, source_part, data)
                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, coalesce(?11, zeroblob(0)))")?
@@ -1279,13 +1298,16 @@ priv fn mig_copy_drafts(
             } else if rs == "saving" || rs == "pending" || rs == "waiting" {
                 if saved_rev > 0 { "saved" } else { "local" }
             } else { "local" }
-            let unc: i64 = if rs == "saving" { 1 } else { 0 }
+            // Import `saving` rows with empty claim and uncertain=0 (preserving the store invariant
+            // that only claimed rows are uncertain) so drafts remain editable and syncable until a
+            // pending-claim resolver exists; a first save with no recorded entry id may create a copy.
+            let raw_att: i64 = mig_int0(st, 9, 0)?
             let keep: i64 = if mig_int0(st, 12, 0)? != 0 { 1 } else { 0 }
             exec(mut dst, "INSERT OR REPLACE INTO draft_remote
                 (draft, account, state, claim, uncertain, attempt, claimed_rev, mid, marker, server, entry,
                  saved_rev, saved_ms, remote_ms, other, keep, reason, next_ms)
-                VALUES (?1, ?2, ?3, '', ?4, ?5, 0, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
-                [.Text(st.text(0)?), .Text(a), .Text(bstate), .Int(unc), .Int(mig_int0(st, 9, 0)?),
+                VALUES (?1, ?2, ?3, '', 0, ?4, 0, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                [.Text(st.text(0)?), .Text(a), .Text(bstate), .Int(raw_att),
                  .Text(mig_text0(st, 4)?), .Text(mig_text0(st, 14)?), .Text(mig_text0(st, 2)?), .Text(mig_text0(st, 3)?),
                  .Int(saved_rev), int_or_null(mig_opt_int(st, 6)?), .Int(mig_int0(st, 8, 0)?),
                  .Text(mig_text0(st, 13)?), .Int(keep), .Text(mig_text0(st, 11)?), int_or_null(mig_opt_int(st, 10)?)])?
@@ -1313,14 +1335,21 @@ priv fn mig_copy_outbox(
     let st = src.prepare(sql)?
     defer { let _ = try st.close() }
     let active_in_flight: u64 = 0
+    let active_quarantined: u64 = 0
     while st.step()? {
         let sid: i64 = st.int(0)?
         let a: str = mig_text0(st, 1)?
         if !account_exists(mut dst, a)? { continue }
         let rs: str = mig_text0(st, 2)?
-        let bstate: str = if rs == "held" || rs == "scheduled" || rs == "uncertain" || rs == "unconfirmed" ||
+        let paused_unsent: bool = rs == "held" || rs == "scheduled"
+        let bstate: str = if rs == "uncertain" || rs == "unconfirmed" ||
             rs == "accepted" || rs == "rejected" || rs == "canceled" {
             rs.clone()
+        } else if paused_unsent {
+            // Move imported unsent submissions back to open drafts (canceled outbox) so an older
+            // profile never auto-sends without review and never locks up the Outbox UI as uncertain.
+            active_quarantined += 1
+            "canceled"
         } else {
             // Never auto-replay an in-flight `submitting` or unknown submission.
             if rs == "submitting" { active_in_flight += 1 }
@@ -1355,7 +1384,7 @@ priv fn mig_copy_outbox(
         let fv: std.json.Value = std.json.decode_value_bytes(frozen, 24) ?? std.json.Value.Null
         let draft_id: str = match field(fv, "id") { .Str { value } => if value.len() > 0 { value.clone() } else { "migrated-draft-${sid}" }, _ => "migrated-draft-${sid}" }
         let filed: Option<str> = match local_entry { .Some(le) => .Some(le), .None => remote_entry.clone() }
-        let settled: Option<i64> = if bstate == "accepted" || bstate == "rejected" { .Some(due) } else { .None }
+        let settled: Option<i64> = if paused_unsent { .Some(now_ms.to_i64()) } else if bstate == "accepted" || bstate == "rejected" { .Some(due) } else { .None }
         let created: i64 = sched ?? due
         exec(mut dst, "INSERT OR IGNORE INTO outbox
             (id, account, draft, frozen, sender, state, due_ms, scheduled_ms, released_ms, mid, conversation,
@@ -1368,8 +1397,8 @@ priv fn mig_copy_outbox(
              text_or_null(failure), text_or_null(remote_entry), .Text(bfiling),
              text_or_null(filed), int_or_null(settled)])?
         if dst.changes() == 0 { continue }
-        // Preserve raw RFC 5322 image for non-terminal submissions so nothing unsent is lost.
-        if has_raw && bstate != "accepted" && bstate != "canceled" {
+        // Preserve raw RFC 5322 image for non-terminal or paused-unsent submissions so nothing unsent is lost.
+        if has_raw && (paused_unsent || (bstate != "accepted" && bstate != "canceled")) {
             let raw: Vec<u8> = st.blob(6)?
             let ins_r = dst.prepare("INSERT OR REPLACE INTO migrated_submissions_raw (outbox_id, raw, envelope) VALUES (?1, coalesce(?2, zeroblob(0)), ?3)")?
             defer { let _ = try ins_r.close() }
@@ -1378,11 +1407,15 @@ priv fn mig_copy_outbox(
             ins_r.bind_text(3, envelope)?
             let _ = ins_r.step()?
         }
-        // Keep a matching `sending` draft row for active submissions if not already migrated.
-        if bstate == "held" || bstate == "scheduled" || bstate == "uncertain" || bstate == "unconfirmed" {
+        // Keep a matching draft row (preserving the frozen revision): paused held/scheduled sends
+        // reopen as editable `open` drafts; uncertain/unconfirmed stay `sending`.
+        if paused_unsent || bstate == "uncertain" || bstate == "unconfirmed" {
+            let raw_rev: i64 = match field(fv, "revision") { .Number { value } => std.num.parse_i64(value.text) ?? 1, _ => 1 }
+            let frozen_rev: i64 = if raw_rev < 1 { 1 } else { raw_rev }
+            let dstate: str = if paused_unsent { "open" } else { "sending" }
             if !has_row(mut dst, "SELECT 1 FROM drafts WHERE id = ?1", [.Text(draft_id.clone())])? {
-                mig_insert_draft_json(src_dir, mut dst, draft_id, a.clone(), 1, frozen, "sending", created, .None, mut warnings)?
-            } else {
+                mig_insert_draft_json(src_dir, mut dst, draft_id, a.clone(), frozen_rev, frozen, dstate, created, .None, mut warnings)?
+            } else if !paused_unsent {
                 exec(mut dst, "UPDATE drafts SET state = 'sending' WHERE id = ?1 AND state = 'open'", [.Text(draft_id)])?
             }
         }
@@ -1403,6 +1436,9 @@ priv fn mig_copy_outbox(
     }
     if active_in_flight > 0 {
         warnings.push("Marked ${active_in_flight} in-flight submission(s) as 'uncertain' so they will not be replayed automatically.")
+    }
+    if active_quarantined > 0 {
+        warnings.push("Moved ${active_quarantined} pending legacy submission(s) back to open drafts so they are not sent automatically after migration.")
     }
 }
 

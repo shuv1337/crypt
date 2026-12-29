@@ -99,6 +99,7 @@ pub fn prefs_json(s: Shell) -> str { find_prefs_json(prefs_encode(s.prefs), s.fi
 pub fn apply_prefs(mut s: Shell, json: str) -> bool {
     let v = try { std.json.decode_value_bytes(json, 16)? } catch { std.json.Bad { .. } => return false }
     if !(v is .Object { .. }) { return false }
+    if mcpc_has(v, "auto_sync") && !(field(v, "auto_sync") is .Bool { .. }) { return false }
     prefs_decode_value(mut s.prefs, v)
     s.find.saved = find_prefs_saved_value(v)
     let m = metrics(s)
@@ -201,10 +202,10 @@ fn body_blur(mut s: Shell, mut sh: ui.Window) needs { ui.WindowHost } {
     // one that holds nothing in the host: the old one's place is taken down by hand, or
     // every letter typed after would still go to an input method with nowhere to put it.
     let held = s.draft.body.ime.live
-    let before = s.draft.body.doc.rev
+    let before = s.draft.body.doc.rev()
     scribe.blur(mut s.draft.body, mut sh)
     if !held { let _ = sh.set_ime_cursor(ui.ImeCursor.inactive()) }
-    if s.draft.body.doc.rev != before { draft_edited(mut s) }
+    if s.draft.body.doc.rev() != before { draft_edited(mut s) }
 }
 
 /// The longest two calls of `clock` may stand apart for the caret to go on blinking between them.
@@ -252,9 +253,9 @@ fn body_layout(mut s: Shell, m: Metrics, mut sh: ui.Window) needs { ui.WindowHos
 /// One event to the editor. True when the editor used it. A change to its text is a change to
 /// the draft (the autosave's clock starts again), whichever key, paste or undo made it.
 fn body_feed(mut s: Shell, mut w: ui.Scene<Act>, mut sh: ui.Window, ev: ui.engine.HostEvent) -> bool needs { ui.WindowHost } {
-    let before = s.draft.body.doc.rev
+    let before = s.draft.body.doc.rev()
     let used = scribe.input(mut s.draft.body, mut sh, ev)
-    if s.draft.body.doc.rev != before { draft_edited(mut s) }
+    if s.draft.body.doc.rev() != before { draft_edited(mut s) }
     if used { w.invalidate() }
     used
 }
@@ -476,7 +477,7 @@ pub fn host_input(mut s: Shell, mut w: ui.Scene<Act>, mut sh: ui.Window, ev: ui.
     // Whether the window has the keys: the message's caret blinks only while it does.
     if ev.kind == ui.engine.EV_FOCUS { s.away = false } else if ev.kind == ui.engine.EV_BLUR { s.away = true }
     if split_input(mut s, mut w, ev) { return true }
-    if s.signature.address != "" {
+    if active_key_owner(s) is .Signature {
         if ev.kind == ui.engine.EV_TICK {
             if scribe.tick(mut s.signature.editor, ev.t_ns) { w.invalidate() }
             return false

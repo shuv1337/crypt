@@ -20,6 +20,7 @@
 #include <subauth.h>
 #include <security.h>
 #include <schannel.h>
+#include <wincrypt.h>
 
 #include "mail_wire.h"
 #include <limits.h>
@@ -40,9 +41,16 @@ typedef struct {
     CtxtHandle context;
     SecPkgContext_StreamSizes sizes;
     DWORD protocol;
+    // Only for a server on this computer: the certificate it must show, and the one it did.
+    BOOL local;
+    BOOL pinned;
+    uint8_t pin[BLOOD_CRYPT_MAIL_PIN];
+    BOOL showed;
+    uint8_t seen[BLOOD_CRYPT_MAIL_PIN];
     BOOL established;
     BOOL killed;
     BOOL eof;
+    LONG64 cancel_gen;
     ULONG buffered;
     ULONG start;
     ULONG available;
@@ -114,6 +122,21 @@ static BOOL initializing;
 static BOOL initialized;
 static BOOL winsock_ready;
 static CredHandle credentials;
+// For servers on this computer alone: Schannel leaves the certificate to check_pin.
+static CredHandle local_credentials;
+
+static BOOL acquire(DWORD validation, CredHandle *into) {
+    TLS_PARAMETERS tls = {0};
+    tls.grbitDisabledProtocols = ~(DWORD)(SP_PROT_TLS1_2_CLIENT | SP_PROT_TLS1_3_CLIENT);
+    SCH_CREDENTIALS config = {0};
+    config.dwVersion = SCH_CREDENTIALS_VERSION;
+    config.dwFlags = validation | SCH_CRED_NO_DEFAULT_CREDS | SCH_USE_STRONG_CRYPTO;
+    config.cTlsParameters = 1;
+    config.pTlsParameters = &tls;
+    TimeStamp expiry;
+    return AcquireCredentialsHandleW(NULL, UNISP_NAME_W, SECPKG_CRED_OUTBOUND, NULL,
+                                     &config, NULL, NULL, into, &expiry) == SEC_E_OK;
+}
 
 static BOOL configure(void) {
     if (!winsock_ready) {
@@ -121,16 +144,10 @@ static BOOL configure(void) {
         if (WSAStartup(MAKEWORD(2, 2), &data) != 0) return FALSE;
         winsock_ready = TRUE;
     }
-    TLS_PARAMETERS tls = {0};
-    tls.grbitDisabledProtocols = ~(DWORD)(SP_PROT_TLS1_2_CLIENT | SP_PROT_TLS1_3_CLIENT);
-    SCH_CREDENTIALS config = {0};
-    config.dwVersion = SCH_CREDENTIALS_VERSION;
-    config.dwFlags = SCH_CRED_AUTO_CRED_VALIDATION | SCH_CRED_NO_DEFAULT_CREDS | SCH_USE_STRONG_CRYPTO;
-    config.cTlsParameters = 1;
-    config.pTlsParameters = &tls;
-    TimeStamp expiry;
-    return AcquireCredentialsHandleW(NULL, UNISP_NAME_W, SECPKG_CRED_OUTBOUND, NULL,
-                                     &config, NULL, NULL, &credentials, &expiry) == SEC_E_OK;
+    if (!acquire(SCH_CRED_AUTO_CRED_VALIDATION, &credentials)) return FALSE;
+    if (acquire(SCH_CRED_MANUAL_CRED_VALIDATION, &local_credentials)) return TRUE;
+    FreeCredentialsHandle(&credentials);
+    return FALSE;
 }
 
 // Only one caller builds the shared credential. Other callers retain their own deadlines.
@@ -282,13 +299,16 @@ static volatile LONG64 g_cancel_gen = 0;
 
 enum SocketWait { ForConnect, ForRead, ForWrite };
 
-static uint32_t wait_socket(SOCKET sock, enum SocketWait operation, uint64_t deadline) {
+static BOOL cancel_gen_changed(LONG64 gen) {
+    return InterlockedCompareExchange64(&g_cancel_gen, 0, 0) != gen;
+}
+
+static uint32_t wait_socket_gen(SOCKET sock, enum SocketWait operation, uint64_t deadline, LONG64 gen) {
     // select shows a reset or closed peer only as readable. A blocked writer watches for
     // that too, or it would sit out its whole timeout on a dead connection.
     BOOL watch_peer = operation == ForWrite;
-    LONG64 gen = InterlockedCompareExchange64(&g_cancel_gen, 0, 0);
     for (;;) {
-        if (InterlockedCompareExchange64(&g_cancel_gen, 0, 0) != gen) {
+        if (cancel_gen_changed(gen)) {
             return BLOOD_CRYPT_MAIL_CLOSED;
         }
         fd_set ready = {1, {sock}};
@@ -344,7 +364,7 @@ static BOOL usable(const ADDRINFOW *a) {
            (a->ai_family == AF_INET6 && a->ai_addrlen >= sizeof(SOCKADDR_IN6));
 }
 
-static uint32_t connect_one(SOCKET sock, const ADDRINFOW *a, uint64_t deadline) {
+static uint32_t connect_one(SOCKET sock, const ADDRINFOW *a, uint64_t deadline, LONG64 gen) {
     u_long nonblocking = 1;
     int enabled = 1;
     if (ioctlsocket(sock, (long)FIONBIO, &nonblocking) == SOCKET_ERROR ||
@@ -356,7 +376,7 @@ static uint32_t connect_one(SOCKET sock, const ADDRINFOW *a, uint64_t deadline) 
     int error = WSAGetLastError();
     if (error != WSAEWOULDBLOCK && error != WSAEINPROGRESS && error != WSAEALREADY &&
         error != WSAEINTR) return socket_fault(error);
-    return wait_socket(sock, ForConnect, deadline);
+    return wait_socket_gen(sock, ForConnect, deadline, gen);
 }
 
 static uint32_t dial(Stream *stream, const ADDRINFOW *addresses, uint64_t deadline) {
@@ -367,6 +387,7 @@ static uint32_t dial(Stream *stream, const ADDRINFOW *addresses, uint64_t deadli
     if (!remaining) return BLOOD_CRYPT_MAIL_NO_ADDRESS;
     for (const ADDRINFOW *a = addresses; a; a = a->ai_next) {
         if (!usable(a)) continue;
+        if (cancel_gen_changed(stream->cancel_gen)) return BLOOD_CRYPT_MAIL_CLOSED;
         uint64_t now = now_ms();
         if (now >= deadline) return BLOOD_CRYPT_MAIL_TIMEOUT;
         uint64_t slice = (deadline - now) / remaining;
@@ -381,12 +402,13 @@ static uint32_t dial(Stream *stream, const ADDRINFOW *addresses, uint64_t deadli
                 return BLOOD_CRYPT_MAIL_FAILED;
             continue;
         }
-        uint32_t status = connect_one(sock, a, until);
+        uint32_t status = connect_one(sock, a, until, stream->cancel_gen);
         if (status == BLOOD_CRYPT_MAIL_OK) {
             stream->socket = sock;
             return status;
         }
         closesocket(sock);
+        if (cancel_gen_changed(stream->cancel_gen)) return BLOOD_CRYPT_MAIL_CLOSED;
         if (status == BLOOD_CRYPT_MAIL_FAILED) return status;
     }
     return wait_ms(deadline) ? BLOOD_CRYPT_MAIL_CLOSED : BLOOD_CRYPT_MAIL_TIMEOUT;
@@ -394,11 +416,12 @@ static uint32_t dial(Stream *stream, const ADDRINFOW *addresses, uint64_t deadli
 
 // Only a wait is timed. Bytes the kernel takes at once are never reported as late: a caller
 // told TIMEOUT for a write that was in fact sent whole could send it twice.
-static uint32_t send_all(SOCKET sock, const void *buffer, ULONG length, uint64_t deadline) {
+static uint32_t send_all(Stream *stream, const void *buffer, ULONG length, uint64_t deadline) {
     const char *bytes = buffer;
     while (length) {
+        if (cancel_gen_changed(stream->cancel_gen)) return BLOOD_CRYPT_MAIL_CLOSED;
         int chunk = length > INT_MAX ? INT_MAX : (int)length;
-        int n = send(sock, bytes, chunk, 0);
+        int n = send(stream->socket, bytes, chunk, 0);
         if (n > 0) {
             bytes += n;
             length -= (ULONG)n;
@@ -407,7 +430,7 @@ static uint32_t send_all(SOCKET sock, const void *buffer, ULONG length, uint64_t
         if (!n) return BLOOD_CRYPT_MAIL_CLOSED;
         int error = WSAGetLastError();
         if (error != WSAEWOULDBLOCK && error != WSAEINTR) return socket_fault(error);
-        uint32_t status = wait_socket(sock, ForWrite, deadline);
+        uint32_t status = wait_socket_gen(stream->socket, ForWrite, deadline, stream->cancel_gen);
         if (status != BLOOD_CRYPT_MAIL_OK) return status;
     }
     return BLOOD_CRYPT_MAIL_OK;
@@ -418,6 +441,7 @@ static uint32_t send_all(SOCKET sock, const void *buffer, ULONG length, uint64_t
 static uint32_t receive_more(Stream *stream, uint64_t deadline, BOOL wait) {
     if (stream->buffered >= InputCapacity) return BLOOD_CRYPT_MAIL_TLS;
     for (;;) {
+        if (cancel_gen_changed(stream->cancel_gen)) return BLOOD_CRYPT_MAIL_CLOSED;
         int n = recv(stream->socket, (char *)stream->input + stream->buffered,
                      (int)(InputCapacity - stream->buffered), 0);
         if (n > 0) {
@@ -428,7 +452,7 @@ static uint32_t receive_more(Stream *stream, uint64_t deadline, BOOL wait) {
         int error = WSAGetLastError();
         if (error != WSAEWOULDBLOCK && error != WSAEINTR) return socket_fault(error);
         if (!wait) return BLOOD_CRYPT_MAIL_OK;
-        uint32_t status = wait_socket(stream->socket, ForRead, deadline);
+        uint32_t status = wait_socket_gen(stream->socket, ForRead, deadline, stream->cancel_gen);
         if (status != BLOOD_CRYPT_MAIL_OK) return status;
     }
 }
@@ -452,7 +476,8 @@ static uint32_t retain_extra(Stream *stream, const SecBufferDesc *input) {
 }
 
 // The same target is mandatory on every round, including key updates and shutdown.
-// With automatic validation, SEC_E_OK is Schannel's chain and server-name verdict.
+// With automatic validation, SEC_E_OK is Schannel's chain and server-name verdict. A server on
+// this computer has its own credential instead, and is checked by check_pin.
 static SECURITY_STATUS context_step(Stream *stream, SecBufferDesc *input, SecBuffer *token,
                                     ULONG *attributes) {
     SecBufferDesc output = {SECBUFFER_VERSION, 1, token};
@@ -460,7 +485,8 @@ static SECURITY_STATUS context_step(Stream *stream, SecBufferDesc *input, SecBuf
     ULONG flags = ISC_REQ_SEQUENCE_DETECT | ISC_REQ_REPLAY_DETECT | ISC_REQ_CONFIDENTIALITY |
                   ISC_REQ_ALLOCATE_MEMORY | ISC_REQ_STREAM | ISC_REQ_USE_SUPPLIED_CREDS;
     TimeStamp expiry;
-    return InitializeSecurityContextW(&credentials, previous, stream->host, flags, 0,
+    return InitializeSecurityContextW(stream->local ? &local_credentials : &credentials, previous,
+                                      stream->host, flags, 0,
                                       SECURITY_NATIVE_DREP, input, 0, &stream->context,
                                       &output, attributes, &expiry);
 }
@@ -479,7 +505,7 @@ static uint32_t exchange(Stream *stream, uint64_t deadline, SECURITY_STATUS *res
     // Only a round that moved the handshake on has bytes the peer must see. A failed round
     // keeps its own verdict whatever became of the socket.
     if (token.cbBuffer && (*result == SEC_E_OK || *result == SEC_I_CONTINUE_NEEDED)) {
-        status = token.pvBuffer ? send_all(stream->socket, token.pvBuffer, token.cbBuffer, deadline)
+        status = token.pvBuffer ? send_all(stream, token.pvBuffer, token.cbBuffer, deadline)
                                 : BLOOD_CRYPT_MAIL_TLS;
     }
     if (token.pvBuffer) FreeContextBuffer(token.pvBuffer);
@@ -495,6 +521,20 @@ static uint32_t exchange(Stream *stream, uint64_t deadline, SECURITY_STATUS *res
     return tls_fault(*result);
 }
 
+static uint32_t check_pin(Stream *stream) {
+    PCCERT_CONTEXT shown = NULL;
+    SECURITY_STATUS result = QueryContextAttributesW(&stream->context, SECPKG_ATTR_REMOTE_CERT_CONTEXT,
+                                                     (void *)&shown);
+    if (result != SEC_E_OK) return tls_fault(result);
+    if (!shown) return BLOOD_CRYPT_MAIL_TLS;
+    DWORD size = (DWORD)sizeof(stream->seen);
+    stream->showed = CertGetCertificateContextProperty(shown, CERT_SHA256_HASH_PROP_ID, stream->seen, &size) &&
+                     size == sizeof(stream->seen);
+    CertFreeCertificateContext(shown);
+    return stream->showed && stream->pinned && mail_wire_pin_eq(stream->seen, stream->pin)
+        ? BLOOD_CRYPT_MAIL_OK : BLOOD_CRYPT_MAIL_TLS;
+}
+
 static uint32_t check_session(Stream *stream) {
     SecPkgContext_ConnectionInfo info = {0};
     SECURITY_STATUS result = QueryContextAttributesW(&stream->context, SECPKG_ATTR_CONNECTION_INFO,
@@ -502,6 +542,10 @@ static uint32_t check_session(Stream *stream) {
     if (result != SEC_E_OK) return tls_fault(result);
     if (info.dwProtocol != SP_PROT_TLS1_2_CLIENT && info.dwProtocol != SP_PROT_TLS1_3_CLIENT)
         return BLOOD_CRYPT_MAIL_TLS;
+    if (stream->local) {
+        uint32_t status = check_pin(stream);
+        if (status != BLOOD_CRYPT_MAIL_OK) return status;
+    }
     stream->protocol = info.dwProtocol;
 
     SecPkgContext_StreamSizes *sizes = &stream->sizes;
@@ -517,10 +561,12 @@ static uint32_t check_session(Stream *stream) {
 static uint32_t handshake(Stream *stream, uint64_t deadline) {
     BOOL retried = FALSE;
     for (;;) {
+        if (cancel_gen_changed(stream->cancel_gen)) return BLOOD_CRYPT_MAIL_CLOSED;
         if (!wait_ms(deadline)) return BLOOD_CRYPT_MAIL_TIMEOUT;
         ULONG before = stream->buffered;
         SECURITY_STATUS result;
         uint32_t status = exchange(stream, deadline, &result);
+        if (cancel_gen_changed(stream->cancel_gen)) return BLOOD_CRYPT_MAIL_CLOSED;
         if (!wait_ms(deadline)) return BLOOD_CRYPT_MAIL_TIMEOUT;
         if (status != BLOOD_CRYPT_MAIL_OK) return status;
         if (result == SEC_E_OK) return check_session(stream);
@@ -626,7 +672,7 @@ static uint32_t send_record(Stream *stream, const uint8_t *bytes, ULONG n, uint6
         length += parts[i].cbBuffer;
     }
     if (!length) return BLOOD_CRYPT_MAIL_TLS;
-    return send_all(stream->socket, stream->output, length, deadline);
+    return send_all(stream, stream->output, length, deadline);
 }
 
 static uint32_t write_bytes(Stream *stream, const uint8_t *bytes, uint64_t len, uint64_t deadline) {
@@ -735,8 +781,8 @@ static Slot *begin_call(uint64_t number, uint32_t *status) {
 
 static void end_call(Slot *slot, uint32_t status, BOOL writing) {
     Stream *stream = slot->stream;
-    if (!stream->killed && !stream->eof && status != BLOOD_CRYPT_MAIL_OK &&
-        (writing || status != BLOOD_CRYPT_MAIL_TIMEOUT)) disconnect(stream);
+    if (!stream->killed && (!stream->eof || cancel_gen_changed(stream->cancel_gen)) &&
+        status != BLOOD_CRYPT_MAIL_OK && (writing || status != BLOOD_CRYPT_MAIL_TIMEOUT)) disconnect(stream);
 
     AcquireSRWLockExclusive(&table_lock);
     BOOL unlisted = !slot->number;
@@ -784,6 +830,7 @@ static uint32_t smtp_starttls_prelude(Stream *stream, uint64_t deadline) {
     uint16_t reply_code = 0;
     size_t reply_lines = 0;
     for (;;) {
+        if (cancel_gen_changed(stream->cancel_gen)) return BLOOD_CRYPT_MAIL_CLOSED;
         if (stream->buffered >= 4098) return BLOOD_CRYPT_MAIL_TLS;
         uint32_t st = receive_more(stream, deadline, TRUE);
         if (st != BLOOD_CRYPT_MAIL_OK) return st;
@@ -794,7 +841,7 @@ static uint32_t smtp_starttls_prelude(Stream *stream, uint64_t deadline) {
             const uint8_t *line = stream->input + pos;
             pos = i + 2;
             i++;
-            if (line_len < 3 || line_len > 4096 ||
+            if (line_len < 3 || !mail_wire_line_ok(line, line_len) ||
                 line[0] < '2' || line[0] > '5' || line[1] < '0' || line[1] > '9' ||
                 line[2] < '0' || line[2] > '9') return BLOOD_CRYPT_MAIL_TLS;
             if (line_len > 3 && line[3] != ' ' && line[3] != '-') return BLOOD_CRYPT_MAIL_TLS;
@@ -812,13 +859,13 @@ static uint32_t smtp_starttls_prelude(Stream *stream, uint64_t deadline) {
             if (stage == 0) {
                 if (code != 220) return BLOOD_CRYPT_MAIL_TLS;
                 static const char ehlo[] = "EHLO [127.0.0.1]\r\n";
-                st = send_all(stream->socket, ehlo, (ULONG)(sizeof(ehlo) - 1), deadline);
+                st = send_all(stream, ehlo, (ULONG)(sizeof(ehlo) - 1), deadline);
                 if (st != BLOOD_CRYPT_MAIL_OK) return st;
                 stage = 1;
             } else if (stage == 1) {
                 if (code != 250 || !has_starttls) return BLOOD_CRYPT_MAIL_TLS;
                 static const char cmd[] = "STARTTLS\r\n";
-                st = send_all(stream->socket, cmd, (ULONG)(sizeof(cmd) - 1), deadline);
+                st = send_all(stream, cmd, (ULONG)(sizeof(cmd) - 1), deadline);
                 if (st != BLOOD_CRYPT_MAIL_OK) return st;
                 stage = 2;
             } else {
@@ -832,15 +879,66 @@ static uint32_t smtp_starttls_prelude(Stream *stream, uint64_t deadline) {
             stream->buffered -= (ULONG)pos;
             if (stream->buffered > 0) memmove(stream->input, stream->input + pos, stream->buffered);
         }
-        if (stream->buffered > 4096) return BLOOD_CRYPT_MAIL_TLS;
+        if (!mail_wire_partial_ok(stream->input, (size_t)stream->buffered)) return BLOOD_CRYPT_MAIL_TLS;
     }
 }
 
+static uint32_t imap_starttls_prelude(Stream *stream, uint64_t deadline) {
+    MailWireImapStart state = {0, 0, 0};
+    for (;;) {
+        if (cancel_gen_changed(stream->cancel_gen)) return BLOOD_CRYPT_MAIL_CLOSED;
+        if (stream->buffered >= 4098) return BLOOD_CRYPT_MAIL_TLS;
+        uint32_t st = receive_more(stream, deadline, TRUE);
+        if (st != BLOOD_CRYPT_MAIL_OK) return st;
+        size_t pos = 0;
+        for (size_t i = 0; i + 1 < (size_t)stream->buffered; i++) {
+            if (stream->input[i] != '\r' || stream->input[i + 1] != '\n') continue;
+            size_t line_len = i - pos;
+            if (line_len > 4096) return BLOOD_CRYPT_MAIL_TLS;
+            int next = mail_wire_imap_line(&state, stream->input + pos, line_len);
+            pos = i + 2;
+            i++;
+            if (next == MAIL_WIRE_IMAP_MORE) continue;
+            // Nothing may follow a line that is answered, least of all the last (CVE-2011-0411).
+            if (next == MAIL_WIRE_IMAP_REFUSED || pos != (size_t)stream->buffered) return BLOOD_CRYPT_MAIL_TLS;
+            stream->buffered = 0;
+            if (next == MAIL_WIRE_IMAP_READY) return BLOOD_CRYPT_MAIL_OK;
+            const char *cmd = next == MAIL_WIRE_IMAP_ASK ? BLOOD_CRYPT_MAIL_IMAP_CAPABILITY
+                                                         : BLOOD_CRYPT_MAIL_IMAP_STARTTLS;
+            st = send_all(stream, cmd, (ULONG)strlen(cmd), deadline);
+            if (st != BLOOD_CRYPT_MAIL_OK) return st;
+            pos = 0;
+            break;
+        }
+        if (pos > 0) {
+            stream->buffered -= (ULONG)pos;
+            if (stream->buffered > 0) memmove(stream->input, stream->input + pos, stream->buffered);
+        }
+        if (!mail_wire_partial_ok(stream->input, (size_t)stream->buffered)) return BLOOD_CRYPT_MAIL_TLS;
+    }
+}
+
+static uint32_t starttls_prelude(Stream *stream, uint64_t start, uint64_t deadline) {
+    if (start == BLOOD_CRYPT_MAIL_START_IMAP) return imap_starttls_prelude(stream, deadline);
+    if (start == BLOOD_CRYPT_MAIL_START_SMTP) return smtp_starttls_prelude(stream, deadline);
+    return BLOOD_CRYPT_MAIL_OK;
+}
+
+// `seen` is NULL except for a server on this computer, whose host is a loopback address.
 static uint64_t open_stream(const uint8_t *host, uint64_t host_len, uint64_t port,
-                            uint64_t timeout_ms, BOOL picture, BOOL starttls, uint32_t *status) {
+                            uint64_t timeout_ms, BOOL picture, uint64_t start, const uint8_t *pin,
+                            uint8_t *seen, uint32_t *status) {
     if (!status) return 0;
+    LONG64 open_gen = InterlockedCompareExchange64(&g_cancel_gen, 0, 0);
     WCHAR name[NameCapacity] = {0};
-    if (!port || port > 65535 || !copy_host(name, host, host_len)) {
+    BOOL named = FALSE;
+    if (!seen) {
+        named = copy_host(name, host, host_len);
+    } else if (mail_wire_loopback(host, host_len)) {
+        for (uint64_t i = 0; i < host_len; ++i) name[i] = host[i];
+        named = TRUE;
+    }
+    if (!port || port > 65535 || !named) {
         *status = BLOOD_CRYPT_MAIL_INVALID;
         return 0;
     }
@@ -863,8 +961,12 @@ static uint64_t open_stream(const uint8_t *host, uint64_t host_len, uint64_t por
         return 0;
     }
     stream->socket = INVALID_SOCKET;
+    stream->cancel_gen = open_gen;
     SecInvalidateHandle(&stream->context);
     memcpy(stream->host, name, sizeof(name));
+    stream->local = seen != NULL;
+    stream->pinned = pin != NULL;
+    if (pin) memcpy(stream->pin, pin, sizeof(stream->pin));
     ADDRINFOW *addresses = NULL;
     *status = resolve(stream->host, (uint16_t)port, deadline, &addresses);
     if (*status == BLOOD_CRYPT_MAIL_OK) {
@@ -873,15 +975,23 @@ static uint64_t open_stream(const uint8_t *host, uint64_t host_len, uint64_t por
         else *status = dial(stream, addresses, deadline);
         FreeAddrInfoW(addresses);
     }
-    if (*status == BLOOD_CRYPT_MAIL_OK && starttls) *status = smtp_starttls_prelude(stream, deadline);
+    if (*status == BLOOD_CRYPT_MAIL_OK) *status = starttls_prelude(stream, start, deadline);
     if (*status == BLOOD_CRYPT_MAIL_OK) *status = handshake(stream, deadline);
 
     uint64_t number = 0;
     // A host refused for its addresses stays refused, however late that was settled.
-    if (*status != BLOOD_CRYPT_MAIL_INVALID && !wait_ms(deadline)) *status = BLOOD_CRYPT_MAIL_TIMEOUT;
+    if (*status != BLOOD_CRYPT_MAIL_INVALID) {
+        if (cancel_gen_changed(open_gen)) *status = BLOOD_CRYPT_MAIL_CLOSED;
+        else if (!wait_ms(deadline)) *status = BLOOD_CRYPT_MAIL_TIMEOUT;
+    }
+    if (seen && stream->showed && (*status == BLOOD_CRYPT_MAIL_OK || *status == BLOOD_CRYPT_MAIL_TLS)) {
+        memcpy(seen, stream->seen, sizeof(stream->seen));
+    }
     if (*status == BLOOD_CRYPT_MAIL_OK) {
         AcquireSRWLockExclusive(&table_lock);
-        if (!wait_ms(deadline)) {
+        if (cancel_gen_changed(open_gen)) {
+            *status = BLOOD_CRYPT_MAIL_CLOSED;
+        } else if (!wait_ms(deadline)) {
             *status = BLOOD_CRYPT_MAIL_TIMEOUT;
         } else if (last_number != UINT64_MAX) {
             number = ++last_number;
@@ -893,23 +1003,40 @@ static uint64_t open_stream(const uint8_t *host, uint64_t host_len, uint64_t por
         }
         ReleaseSRWLockExclusive(&table_lock);
     }
-    if (!number) retire(slot, stream);
+    if (!number) {
+        if (cancel_gen_changed(open_gen) && !stream->killed) disconnect(stream);
+        retire(slot, stream);
+    }
     return number;
 }
 
 uint64_t blood_crypt_mail_open(const uint8_t *host, uint64_t host_len, uint64_t port,
                                uint64_t timeout_ms, uint32_t *status) {
-    return open_stream(host, host_len, port, timeout_ms, FALSE, FALSE, status);
+    return open_stream(host, host_len, port, timeout_ms, FALSE, BLOOD_CRYPT_MAIL_START_TLS, NULL, NULL, status);
 }
 
 uint64_t blood_crypt_mail_open_picture(const uint8_t *host, uint64_t host_len,
                                        uint64_t timeout_ms, uint32_t *status) {
-    return open_stream(host, host_len, BLOOD_CRYPT_MAIL_PICTURE_PORT, timeout_ms, TRUE, FALSE, status);
+    return open_stream(host, host_len, BLOOD_CRYPT_MAIL_PICTURE_PORT, timeout_ms, TRUE,
+                       BLOOD_CRYPT_MAIL_START_TLS, NULL, NULL, status);
 }
 
 uint64_t blood_crypt_mail_open_smtp_starttls(const uint8_t *host, uint64_t host_len, uint64_t port,
                                              uint64_t timeout_ms, uint32_t *status) {
-    return open_stream(host, host_len, port, timeout_ms, FALSE, TRUE, status);
+    return open_stream(host, host_len, port, timeout_ms, FALSE, BLOOD_CRYPT_MAIL_START_SMTP, NULL, NULL, status);
+}
+
+uint64_t blood_crypt_mail_open_loopback(const uint8_t *host, uint64_t host_len, uint64_t port,
+                                        uint64_t start, const uint8_t *pin, uint64_t pin_len,
+                                        uint8_t *seen, uint64_t seen_cap, uint64_t timeout_ms,
+                                        uint32_t *status) {
+    if (!status) return 0;
+    if (start > BLOOD_CRYPT_MAIL_START_SMTP || !seen || seen_cap < BLOOD_CRYPT_MAIL_PIN ||
+        (pin_len && (!pin || pin_len != BLOOD_CRYPT_MAIL_PIN))) {
+        *status = BLOOD_CRYPT_MAIL_INVALID;
+        return 0;
+    }
+    return open_stream(host, host_len, port, timeout_ms, FALSE, start, pin_len ? pin : NULL, seen, status);
 }
 
 uint32_t blood_crypt_mail_write(uint64_t conn, const uint8_t *bytes, uint64_t len,
@@ -919,7 +1046,8 @@ uint32_t blood_crypt_mail_write(uint64_t conn, const uint8_t *bytes, uint64_t le
     uint32_t status;
     Slot *slot = begin_call(conn, &status);
     if (!slot) return status;
-    status = write_bytes(slot->stream, bytes, len, deadline);
+    // Leave killed FALSE on newly observed cancellation so end_call runs disconnect().
+    status = (slot->stream->killed || cancel_gen_changed(slot->stream->cancel_gen)) ? BLOOD_CRYPT_MAIL_CLOSED : write_bytes(slot->stream, bytes, len, deadline);
     end_call(slot, status, TRUE);
     return status;
 }
@@ -936,7 +1064,8 @@ uint64_t blood_crypt_mail_read(uint64_t conn, uint8_t *out, uint64_t cap, uint64
     Slot *slot = begin_call(conn, status);
     if (!slot) return 0;
     Stream *stream = slot->stream;
-    uint32_t result = stream->killed ? BLOOD_CRYPT_MAIL_CLOSED : advance(stream, deadline, TRUE);
+    // Leave killed FALSE on newly observed cancellation so end_call runs disconnect().
+    uint32_t result = (stream->killed || cancel_gen_changed(stream->cancel_gen)) ? BLOOD_CRYPT_MAIL_CLOSED : advance(stream, deadline, TRUE);
     ULONG n = 0;
     if (result == BLOOD_CRYPT_MAIL_OK && !stream->eof) {
         n = stream->available;

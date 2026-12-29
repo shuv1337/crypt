@@ -17,6 +17,7 @@ test "load_settings locks on corrupt JSON or invalid UTF-8 and never overwrites 
         let s1 = start()
         let st1 = load_settings(mut s1, bad_json)
         assert st1 is .Locked
+        assert !s1.prefs.auto_sync
         s1.prefs.dark = !s1.prefs.dark
         assert !save_settings(mut st1, s1)
         assert std.sys.Fs.read_text(bad_json)? == "{not valid json"
@@ -28,6 +29,7 @@ test "load_settings locks on corrupt JSON or invalid UTF-8 and never overwrites 
         let s2 = start()
         let st2 = load_settings(mut s2, bad_utf8)
         assert st2 is .Locked
+        assert !s2.prefs.auto_sync
         assert !save_settings(mut st2, s2)
         assert std.sys.Fs.stat(bad_utf8)?.len == 3
 
@@ -166,4 +168,21 @@ test "leftnav_list nests IMAP folders using advertised delimiter (#78)" {
     assert tabs_pin_name(Place { name: "Travel.2026", delimiter: ".", depth: 1 }) == "2026"
     assert tabs_pin_name(Place { name: "Travel.Q1/Q2", delimiter: ".", depth: 1 }) == "Q1/Q2"
     assert tabs_pin_name(Place { name: "Flat/NotChild", delimiter: "", depth: 1 }) == "Flat/NotChild"
+}
+
+
+test "parse_cgroup_pids_max distinguishes unlimited max from finite limits" {
+    assert parse_cgroup_pids_max("max\n") is .None
+    assert parse_cgroup_pids_max("") is .None
+    assert parse_cgroup_pids_max("0\n") == .Some(0u64)
+    assert parse_cgroup_pids_max("4\n") == .Some(4u64)
+    assert parse_cgroup_pids_max("7\n") == .Some(7u64)
+    assert parse_cgroup_pids_max("8\n") == .Some(8u64)
+    assert parse_cgroup_pids_max("16") == .Some(16u64)
+    assert parse_proc_max_processes("Max processes             unlimited            unlimited            processes \n") is .None
+    assert parse_proc_max_processes("Max processes             6                    12                   processes \n") == .Some(6u64)
+    assert parse_proc_max_processes("Max open files            1024                 4096                 files \n") is .None
+    assert parse_cgroup_pids_max("bogus") is .None
+    let _ = face_color("alice@example.invalid", false)
+    let _ = face_color("alice@example.invalid", true)
 }

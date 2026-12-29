@@ -41,6 +41,7 @@ pub struct AccountPace {
     flush_failures: u32 = 0
     idle_active: bool = false
     nudged: bool = false
+    allow_reset: bool = false
 }
 
 pub struct AutoSync {
@@ -48,6 +49,7 @@ pub struct AutoSync {
     interval_ms: u64 = AUTOSYNC_INTERVAL_MS
     started_ms: u64 = 0
     cursor: u64 = 0
+    pending_wake: u64 = 0
     paces: Vec<AccountPace> = []
 }
 
@@ -71,21 +73,23 @@ pub fn autosync_backoff_ms(failures: u32) -> u64 {
 }
 
 /// Read `auto_sync` directly from the profile's settings file (`<db_path>.json`).
-/// Returns `true` when absent, unreadable, or in-memory.
+/// Returns `true` when absent or in-memory; fails closed (`false`) when present but unreadable or malformed.
 pub fn autosync_enabled_for_path(db_path: str) -> bool needs { std.sys.Fs } {
     if db_path == "" || db_path == ":memory:" { return true }
     let prefs_path = "${db_path}.json"
     let raw = try {
         let st = std.sys.Fs.stat(prefs_path)?
-        if !(st.kind is .File) || st.len > 8_388_608 { return true }
+        if !(st.kind is .File) || st.len > 8_388_608 { return false }
         std.sys.Fs.read_text(prefs_path)?
     } catch {
-        std.sys.IoError { .. } => return true
-        std.Malformed { .. } => return true
+        std.sys.IoError { kind, .. } => return kind is .NotFound
+        std.Malformed { .. } => return false
     }
     let v = std.json.decode_value_bytes(raw, 16) ?? std.json.Value.Null
+    if !(v is .Object { .. }) { return false }
+    if !mcpc_has(v, "auto_sync") { return true }
     if field(v, "auto_sync") is .Bool { value } { return value }
-    true
+    false
 }
 
 /// Create a fresh scheduler seeded with the profile's `auto_sync` preference and startup time.
@@ -136,6 +140,23 @@ pub fn autosync_nudge(mut sched: AutoSync, account: str) {
     sched.paces[idx].next_sync_ms = 1
     sched.paces[idx].nudged = true
     sched.paces[idx].failures = 0
+}
+
+/// Permit the next pull opened for `account` (after sign-in/reconnect) to recover an expired checkpoint.
+pub fn autosync_allow_reset(mut sched: AutoSync, account: str) {
+    if account == "" { return }
+    let idx = pace_index(mut sched, account)
+    sched.paces[idx].allow_reset = true
+}
+
+pub fn autosync_clear_reset(mut sched: AutoSync, account: str) {
+    if account == "" { return }
+    let idx = pace_index(mut sched, account)
+    sched.paces[idx].allow_reset = false
+}
+
+pub fn autosync_next_sync_ms(sched: AutoSync, account: str) -> u64 {
+    sync_due_at(sched, account)
 }
 
 /// Record whether `account` currently has a live IMAP IDLE watcher. Dropping from active to
@@ -260,7 +281,8 @@ pub fn autosync_sign_in_from_secret(stored: StoredSecret, remote: post.Remote) -
         else if stored.port != 0 { stored.port }
         else if remote.imap.port <= 65535 { remote.imap.port.to_u16() }
         else { return .None }
-    if port == 0 || provider.wire_host(host) is .None { return .None }
+    if port == 0 || provider.mail_host(host) is .None { return .None }
+    if provider.wire_loopback(host) is .Some(_) && !provider.wire_pin_valid(stored.pin) { return .None }
     let username = if stored.user != "" { stored.user.clone() }
         else if is_gmail { remote.address.clone() }
         else { remote.imap.user.clone() }
@@ -287,7 +309,8 @@ pub fn autosync_sign_in_from_secret(stored: StoredSecret, remote: post.Remote) -
     let smtp_secret = if smtp_oauth { stored.secret.clone() }
         else if stored.smtp_secret != "" { stored.smtp_secret.clone() }
         else { "" }
-    let smtp_ready = smtp_host != "" && provider.wire_host(smtp_host) is .Some(_) && smtp_port != 0 &&
+    let smtp_pinned = provider.wire_loopback(smtp_host) is .None || provider.wire_pin_valid(stored.pin)
+    let smtp_ready = smtp_host != "" && provider.mail_host(smtp_host) is .Some(_) && smtp_port != 0 && smtp_pinned &&
         ((smtp_secret != "" && login_part(smtp_secret, 32768)) || (smtp_oauth && stored.refresh != ""))
     let can_send = stored.send && (is_gmail || smtp_ready)
     let expires_ms: u64 = if oauth && stored.secret == "" && stored.refresh != "" { 1 } else { stored.expires_ms }
@@ -306,6 +329,7 @@ pub fn autosync_sign_in_from_secret(stored: StoredSecret, remote: post.Remote) -
         port,
         smtp_host,
         smtp_port,
+        pin: stored.pin.clone(),
         send: can_send,
         write: stored.write,
         folder: "INBOX",
@@ -351,6 +375,23 @@ pub fn autosync_load_sessions(mut db: sqlite.Db, mut logins: Vec<SignIn>, profil
         let already = post.has_row(mut db, "SELECT 1 FROM inbox_trouble WHERE account=?1 AND kind='Keychain'", [.Text(acct.clone())])?
         if !already {
             post.sync_outcome(mut db, acct, "Keychain", now)?
+        }
+    }
+    // Surface enabled loopback accounts whose saved credential lacks a valid certificate pin
+    // as a certificate error so the user can re-sign in without silent pinning.
+    let remotes = post.accounts_remote(mut db) catch { _ => [] }
+    for r in remotes {
+        if !r.enabled || !(r.kind is .Imap) || provider.wire_loopback(r.imap.host) is .None { continue }
+        if blocked.contains(r.account) { continue }
+        let active = false
+        for l in logins { if l.account == r.account { active = true; break } }
+        if active { continue }
+        let meta = kc_meta_get(mut db, r.account) catch { _ => Option<EndpointMeta>.None }
+        if meta is .Some(m) && m.signed_out { continue }
+        if kc_load_silent(profile_dir, r.account) is .Ok { value: sec } && !provider.wire_pin_valid(sec.pin) {
+            if !post.has_row(mut db, "SELECT 1 FROM inbox_trouble WHERE account=?1 AND kind='Certificate'", [.Text(r.account.clone())])? {
+                post.sync_outcome(mut db, r.account, "Certificate", now)?
+            }
         }
     }
     blocked
@@ -415,7 +456,7 @@ priv fn autosync_refresh(mut db: sqlite.Db, mut login: SignIn, profile_dir: str,
     state
 }
 
-priv fn account_blocked_trouble(mut db: sqlite.Db, account: str) -> bool
+pub fn account_blocked_trouble(mut db: sqlite.Db, account: str) -> bool
     needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
     post.has_row(mut db, "SELECT 1 FROM inbox_trouble WHERE account=?1 AND kind IN ('SignIn','Certificate','Storage','Keychain')",
         [.Text(account.clone())])?
@@ -424,30 +465,21 @@ priv fn account_blocked_trouble(mut db: sqlite.Db, account: str) -> bool
 priv fn has_due_outbox(mut db: sqlite.Db, account: str, now_ms: u64) -> bool
     needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
     // Matches `dl_DUE` in libs/post/delivery.blood; excludes `submitting`, `uncertain`,
-    // `unconfirmed`, and diagnostic `send_runs` rows so ambiguous sends never auto-replay.
+    // `unconfirmed`, and `send_checks` rows so delivery tests wait for explicit release.
     post.has_row(mut db, "SELECT 1 FROM outbox WHERE account=?1
         AND ((state='held' AND (due_ms<=?2 OR (waiting='' AND due_ms>?2+10000)))
              OR (state='scheduled' AND due_ms<=?2))
-        AND NOT EXISTS (SELECT 1 FROM send_runs WHERE op=outbox.id)
+        AND NOT EXISTS (SELECT 1 FROM send_checks WHERE op=outbox.id)
         LIMIT 1", [.Text(account.clone()), .UInt(now_ms)])?
 }
 
-/// Count ripe queued intents older than the 10s Undo grace period. Returns 0 when held for a
-/// mass destructive trash burst (`> 50` queued `trash` intents in a single op) so the user can
-/// review and apply them explicitly in MailboxChanges.
-priv fn is_mass_trash_held(mut db: sqlite.Db, account: str) -> bool
-    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
-    post.has_row(mut db, "SELECT 1 FROM intents
-        WHERE account=?1 AND state='queued' AND verb='trash'
-        GROUP BY op HAVING count(*) > ?2 LIMIT 1",
-        [.Text(account.clone()), .UInt(AUTOSYNC_CHANGE_BATCH)])?
-}
-
+/// Count ripe queued intents older than the 10s Undo grace period (mass-trash ops with >50
+/// queued trash/move-to-trash intents are excluded per-op inside `intents_ripe_summary` so
+/// unrelated intents continue syncing while the burst waits for explicit review).
 priv fn ripe_intent_count(mut db: sqlite.Db, account: str, now_ms: u64) -> u64
     needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
     if now_ms < AUTOSYNC_UNDO_GRACE_MS { return 0 }
     let cutoff = now_ms - AUTOSYNC_UNDO_GRACE_MS
-    if is_mass_trash_held(mut db, account)? { return 0 }
     let (count, _) = post.intents_ripe_summary(mut db, account, cutoff, AUTOSYNC_CHANGE_BATCH)?
     count
 }
@@ -556,7 +588,7 @@ priv fn autosync_flush_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched
                 if ripe > 0 { apply_google(mut db, mut link, login, mut res)? }
                 if drafts_due && res.unresolved == 0 { flush_google_drafts(mut db, mut link, login, mut res, .All)? }
             } else {
-                let server = provider.MailServer { host: login.host.clone(), port: login.port }
+                let server = login_server(login)
                 let auth = login_auth(login.username, login.secret, login.oauth)
                 let link = provider.imap_open(server, auth, autosync_wire_limits(), provider.ImapLimits {})?
                 defer provider.ImapLink.close(move link)
@@ -628,7 +660,7 @@ pub fn autosync_pick_pull(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched:
             login.page_limit = 1
             login.item_limit = AUTOSYNC_PULL_ITEMS
             login.background = true
-            login.head_only = has_cp
+            login.head_only = has_cp && !sched.paces[pre_idx].allow_reset
             login.skip_meta = login.kind == "gmail" && has_cp && last_meta != 0 &&
                 now_ms < last_meta + AUTOSYNC_META_INTERVAL_MS
             return .Some(move login)
@@ -660,6 +692,7 @@ priv fn autosync_pull_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched:
         _ => false
     }
     if ok {
+        autosync_clear_reset(mut sched, account)
         pull_record_ok(mut sched, account, kind, skip_meta, !complete, now_ms)
     } else {
         pull_record_err(mut sched, account, now_ms)
@@ -671,7 +704,14 @@ priv fn autosync_pull_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched:
 /// with `base_due` (from `next_mail`). Clamped away from `now` so callers never busy-spin.
 pub fn autosync_next_wake(mut db: sqlite.Db, logins: Vec<SignIn>, sched: AutoSync, base_due: u64) -> u64
     needs { sqlite.SqliteSys, std.sys.Clock } fails { sqlite.SqliteError } {
-    if !sched.enabled || logins.len() == 0 { return base_due }
+    if !sched.enabled || logins.len() == 0 {
+        if logins.len() == 0 || sched.pending_wake == 0 { return base_due }
+        let p = post.path_state(db)
+        if p.offline() || p.limited() { return base_due }
+        let at0 = min_nonzero(base_due, sched.pending_wake)
+        let now0 = wall_ms()
+        return if at0 != 0 && at0 <= now0 { now0 + AUTOSYNC_MIN_RETRY_MS } else { at0 }
+    }
     let now = wall_ms()
     let path = post.path_state(db)
     if path.offline() { return base_due }
@@ -686,7 +726,7 @@ pub fn autosync_next_wake(mut db: sqlite.Db, logins: Vec<SignIn>, sched: AutoSyn
         if login.send && rights.queue {
             let out_due = post.find_int(mut db, "SELECT min(CASE WHEN state='held' AND waiting='' AND due_ms>?2+10000 THEN ?2 ELSE due_ms END)
                 FROM outbox WHERE account=?1 AND state IN ('held','scheduled')
-                AND NOT EXISTS (SELECT 1 FROM send_runs WHERE op=outbox.id)",
+                AND NOT EXISTS (SELECT 1 FROM send_checks WHERE op=outbox.id)",
                 [.Text(account.clone()), .UInt(now)])?
             if out_due is .Some(ms) {
                 let due_u = if ms < 0 { 0u64 } else { ms.to_u64() }
@@ -694,7 +734,7 @@ pub fn autosync_next_wake(mut db: sqlite.Db, logins: Vec<SignIn>, sched: AutoSyn
                 at = min_nonzero(at, target)
             }
         }
-        if login.write && rights.write && !is_mass_trash_held(mut db, account)? {
+        if login.write && rights.write {
             let (_, oldest) = post.intents_ripe_summary(mut db, account, 0, 1)?
             if oldest is .Some(ms) && ms > 0 {
                 let ripe_at = ms + AUTOSYNC_UNDO_GRACE_MS
@@ -771,9 +811,9 @@ pub fn autosync_tick_interactive(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut
     if f_try { attempted = true }
     if f_chg { changed = true }
     if !limited && active is .None {
-        let (p_try, p_chg) = active_pull_begin(mut db, mut logins, mut sched, profile_dir, now_ms, mut active, mut parked, rx)?
-        if p_try { attempted = true }
-        if p_chg { changed = true }
+        let pb = active_pull_begin(mut db, mut logins, mut sched, profile_dir, now_ms, mut active, mut parked, rx)?
+        if pb.attempted { attempted = true }
+        if pb.changed { changed = true }
     }
     let next_ms = autosync_next_wake(mut db, logins, sched, 0)?
     AutoTurn { changed, attempted, next_ms }

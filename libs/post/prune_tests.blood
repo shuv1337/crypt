@@ -229,6 +229,11 @@ test "transient empty thread retains user metadata across IMAP move and prunes a
         }, PRUNE_OLD + 300)?
         assert prune(mut db, PRUNE_OLD + 86_400_000)?.threads == 0
         assert has_row(mut db, "SELECT 1 FROM mail_tasks WHERE account = 'im' AND thread = ?1", [.Text(tid.clone())])?
+        // While offline (streams have not completed a sync after emptied_ms), metadata is preserved even past retention.
+        assert prune(mut db, PRUNE_TEST_NOW)?.threads == 0
+        assert has_row(mut db, "SELECT 1 FROM mail_tasks WHERE account = 'im' AND thread = ?1", [.Text(tid.clone())])?
+        // Once every stream finishes syncing after emptied_ms, pruning reaps the empty thread.
+        exec(mut db, "UPDATE streams SET synced_ms = ?1 WHERE account = 'im'", [.UInt(PRUNE_OLD + 86_400_001)])?
         assert prune(mut db, PRUNE_TEST_NOW)?.threads == 1
         assert !has_row(mut db, "SELECT 1 FROM mail_tasks WHERE account = 'im' AND thread = ?1", [.Text(tid.clone())])?
         assert !has_row(mut db, "SELECT 1 FROM thread_empty WHERE account = 'im' AND thread = ?1", [.Text(tid.clone())])?
@@ -266,9 +271,23 @@ test "transient empty thread retains user metadata across IMAP move and prunes a
             items: [.Removed { key: "rst-1" }],
             end: .Open,
         }, PRUNE_OLD + 700)?
-        exec(mut db, "UPDATE streams SET resetting = 1 WHERE account = 'im' AND place = 'INBOX'", [])?
+        exec(mut db, "UPDATE streams SET resetting = 1, synced_ms = ?1 WHERE account = 'im' AND place = 'INBOX'", [.UInt(PRUNE_TEST_NOW + 1)])?
+        exec(mut db, "UPDATE streams SET synced_ms = ?1 WHERE account = 'im' AND place = 'Work'", [.UInt(PRUNE_TEST_NOW + 1)])?
         assert prune(mut db, PRUNE_TEST_NOW)?.threads == 0
         exec(mut db, "UPDATE streams SET resetting = 0 WHERE account = 'im' AND place = 'INBOX'", [])?
         assert prune(mut db, PRUNE_TEST_NOW)?.threads == 1
+
+        // Accepted RSVP outbox rows are never pruned (they store the sole live RSVP answer).
+        exec(mut db, "INSERT INTO outbox (id, account, draft, frozen, sender, state, due_ms, mid, reply, created_ms, attempt, waiting, filing, settled_ms)
+            VALUES (9001, 'im', 'rsvp-deadbeef-1', '{}', 'u@example.invalid', 'accepted', ?1, 'rsvp-mid@example.invalid', 0, ?1, 1, '', 'confirmed', ?1)",
+            [.UInt(PRUNE_OLD)])?
+        for k in 0..140 {
+            let oid: i64 = 9100 + k.to_i64()
+            exec(mut db, "INSERT INTO outbox (id, account, draft, frozen, sender, state, due_ms, mid, reply, created_ms, attempt, waiting, filing, settled_ms)
+                VALUES (?1, 'im', ?2, '{}', 'u@example.invalid', 'accepted', ?3, ?4, 0, ?3, 1, '', 'confirmed', ?3)",
+                [.Int(oid), .Text("d-${oid}"), .UInt(PRUNE_OLD + k + 1), .Text("m-${oid}@example.invalid")])?
+        }
+        assert prune(mut db, PRUNE_TEST_NOW)?.outbox == 12
+        assert has_row(mut db, "SELECT 1 FROM outbox WHERE id = 9001 AND draft = 'rsvp-deadbeef-1'", [])?
     }
 }

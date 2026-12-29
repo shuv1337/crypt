@@ -199,7 +199,7 @@ priv fn query_imap(mut db: sqlite.Db, login: SignIn, terms: post.q_ParsedSearch,
         query.before_ms = .Some(ms)
     }
     let _ = provider.imap_search_text(query)?
-    let server = provider.MailServer { host: login.host.clone(), port: login.port }
+    let server = login_server(login)
     let auth = login_auth(login.username, login.secret, login.oauth)
     let link = provider.imap_open(server, auth, search_limits(), provider.ImapLimits {})?
     defer provider.ImapLink.close(move link)

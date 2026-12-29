@@ -1,7 +1,8 @@
 Workspace {
-    members: ["pkg/abi", "pkg/tls", "pkg/tls/io", "pkg/diff", "pkg/verify", "pkg/schedule", "pkg/http",
+    members: ["pkg/abi", "pkg/color", "pkg/gpu", "pkg/html", "pkg/motion",
+              "pkg/tls", "pkg/tls/io", "pkg/diff", "pkg/verify", "pkg/schedule", "pkg/http",
               "pkg/ui/authority", "pkg/ui/doc", "pkg/ui/handoff", "pkg/ui/render_plan", "pkg/ui/tokens",
               "pkg/ui", "pkg/image", "libs/sqlite", "libs/depot", "libs/relay", "libs/post",
-              "libs/letter", "libs/paper", "libs/page", "libs/page_probe", "libs/motion_probe", "libs/scribe", "libs/provider", "client"]
+              "libs/letter", "libs/paper", "libs/page", "libs/page_probe", "libs/scribe", "libs/provider", "client"]
     default: ["client"]
 }

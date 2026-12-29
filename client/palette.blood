@@ -484,6 +484,7 @@ fn pal_clamp(mut p: Palette) {
 }
 
 /// The menu, a sheet layer directly under the root stack: a press outside it closes it.
+/// Declares the active modal's `View.key` bindings inside `sheet` so they sit above `top_modal`.
 pub fn draw_palette(s: Shell, mut v: ui.View<Act>) {
     let k = s.look()
     let width = std.num.min<f32>(PALETTE_W, ui.nonneg_f32(s.vw - 48.0))
@@ -500,11 +501,12 @@ pub fn draw_palette(s: Shell, mut v: ui.View<Act>) {
     let sheet = v.open_col("sheet", ui.Box { w: .Fill, h: .Hug, gap: 0.0 })
     let surface = sheet_style(k)
     if s.palette.mode == PaletteMode.Commands && !s.draft.open && !s.reader.open {
-        paper.v_style(mut v, ui.Style { transition: .Curve(ui.motion.Spring { duration: 0.19, bounce: 0.0 }), ..surface })
+        paper.v_style(mut v, ui.Style { transition: .Curve(motion.Spring { duration: 0.19, bounce: 0.0 }), ..surface })
         v.shared("mail-commands")
     } else { paper.v_style(mut v, surface) }
     v.describe_dialog()
     v.describe(0, if s.palette.mode == PaletteMode.Unattached { unattached_hint(s) } else if s.palette.mode == PaletteMode.Space { spaces_title(s) } else if snip_card(s) { "Snippet" } else if le_owns(s.palette.mode) { label_editor_hint(s) } else if sia_owns(s.palette.mode) { sia_title(s) } else if og_owns(s.palette.mode) { outbox_hint(s) } else if s.palette.mode == PaletteMode.Drafts { "Drafts" } else if pal_labels(s) { "Labels" } else if find_mode(s.palette.mode) { find_hint(s.palette.mode) } else if s.palette.mode == PaletteMode.Screening { screening_title(s) } else if s.palette.mode == PaletteMode.Suggest { suggest_title(s) } else if s.palette.mode == PaletteMode.Rules { "Rules" } else if later_mode(s) { "Reminders" } else if s.palette.mode == PaletteMode.Agenda { "Agenda" } else if s.palette.mode == PaletteMode.Quiet { quiet_title(s) } else if s.palette.mode == PaletteMode.Follow { follow_title(s) } else if la_owns(s.palette.mode) { la_title(s.palette.mode) } else if keymap_mode(s.palette.mode) { keymap_menu_title() } else if link_pick_mode(s.palette.mode) { link_pick_title(s.palette.mode) } else if s.palette.mode == PaletteMode.GoToDate { date_jump_hint() } else if s.palette.mode == PaletteMode.SearchTips { search_tips_title() } else if s.palette.mode == PaletteMode.FollowDraft { "Remind me if no reply" } else if s.palette.mode == PaletteMode.ExtraConfirm { extra_confirm_title(s) } else if s.palette.mode == PaletteMode.ExtraLabels { "Labels" } else { "Command menu" })
+    draw_modal_keys(s, .Palette, mut v)
     pal_head(s, k, mut v)
     rule(mut v, "under", k.hair)
     pal_rows(s, k, pal_room(s, top), mut v)
@@ -559,12 +561,33 @@ fn pal_head(s: Shell, k: Look, mut v: ui.View<Act>) {
     if s.palette.mode == PaletteMode.ExtraConfirm { hint = extra_confirm_hint(s) }
     if s.palette.mode == PaletteMode.ExtraLabels { hint = "Go to label…" }
     if s.palette.mode == PaletteMode.SearchTips { hint = search_tips_hint() }
-    v.text_field("q", hint, s.palette.query, ui.FieldSpec { w: .Fill, h: .Fixed(40.0), font: .Some(font(PT_PALETTE, ui.FACE_REGULAR)) }, on_palette_edit)
-    paper.v_style(mut v, ui.Style {
-        bg: .Some(ui.Color.clear())
-        color: .Some(if s.palette.query.value.len() == 0 { k.faint } else { k.text })
-        pad: insets(2.0, 6.0, 0.0, 6.0)
-    })
+    if keymap_recording(s) {
+        // Non-editable, non-focusable prompt so clicking the header cannot let a text field claim
+        // plain letters, Backspace/Delete, or macOS arrows ahead of keymap_capture.
+        let prompt = v.open_row("prompt", ui.Box { w: .Fill, h: .Fixed(40.0), gap: 0.0, align: .Center })
+        paper.v_pad(mut v, insets(2.0, 6.0, 0.0, 6.0))
+        v.text_box("t", hint, .Fill, .Hug, v.style(ui.Style { font: font(PT_PALETTE, ui.FACE_REGULAR) }))
+        ink(mut v, k.faint)
+        v.end(move prompt)
+    } else {
+        v.text_field("q", hint, s.palette.query, ui.FieldSpec { w: .Fill, h: .Fixed(40.0), font: .Some(font(PT_PALETTE, ui.FACE_REGULAR)) }, on_palette_edit)
+        if !snip_card(s) {
+            v.on_key(.Down, bare(), .PaletteDown)
+            v.on_key(.Up, bare(), .PaletteUp)
+            if s.palette.mode == PaletteMode.Drafts && rk_has_local_draft(s) {
+                // Resolve at reduce time because displayed bindings are not re-committed between
+                // queued events in one poll (covers local->local, local->remote, and remote->local);
+                // keep gated on a listed local draft so ⌘⌫ still clears the query when none match.
+                v.on_key(.Backspace, chord(), .ReaderKey { act: RkAct.DraftDeleteFocused })
+                v.on_key(.Delete, chord(), .ReaderKey { act: RkAct.DraftDeleteFocused })
+            }
+        }
+        paper.v_style(mut v, ui.Style {
+            bg: .Some(ui.Color.clear())
+            color: .Some(if s.palette.query.value.len() == 0 { k.faint } else { k.text })
+            pad: insets(2.0, 6.0, 0.0, 6.0)
+        })
+    }
     keycap(mut v, "esc", "Esc", k)
     v.end(move head)
 }

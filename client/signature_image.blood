@@ -125,7 +125,7 @@ fn signature_image_row(s: Shell, mut v: ui.View<Act>) {
 /// phrase in a quote or restored draft must never attach a local file.
 fn signature_attached(s: Shell) -> bool {
     let block = s.draft.signature
-    if block == "" || !s.draft.body.doc.text.ends_with(block) { return false }
+    if block == "" || !s.draft.body.doc.text().ends_with(block) { return false }
     for row in s.prefs.signatures {
         if row.address.eq_ignore_ascii_case(s.draft.from) {
             return row.image != "" && signature_block(s.prefs, s.draft.from) == block
@@ -137,7 +137,7 @@ fn signature_attached(s: Shell) -> bool {
 /// Keep the signature image when UndoSend immediately reopens the same held draft,
 /// provided the sender's saved footer still matches the end of the body.
 fn signature_restore(mut s: Shell, footer: str) {
-    if footer == "" || !s.draft.body.doc.text.ends_with(footer) { return }
+    if footer == "" || !s.draft.body.doc.text().ends_with(footer) { return }
     if signature_block(s.prefs, s.draft.from) == footer && signature_image(s.prefs, s.draft.from) != "" {
         s.draft.signature = footer.clone()
     }

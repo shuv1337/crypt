@@ -272,7 +272,7 @@ priv fn mcp_stream_scan(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>
         for i in 0..length(events) {
             let ev = wire_at(events, i)
             if !(ev is .Object { .. }) { continue }
-            if !agent_scope_allows(policy, wire_string(field(ev, "account"))) { continue }
+            if !agent_scope_allows_account(policy, wire_string(field(ev, "account"))) { continue }
             if s.conversation != "" && wire_string(field(ev, "conversation_id")) != s.conversation { continue }
             if s.not_before > 0 && wire_signed(ev, "at_ms") < s.not_before {
                 truncated = true
@@ -374,7 +374,7 @@ pub fn mcp_stream_open(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
         }
         max_age = .Some(age)
     }
-    if account.len() > 0 && !agent_scope_allows(policy, account) { return .Err((-32024, "Account is outside client \"${policy.id}\" scope.")) }
+    if account.len() > 0 && !agent_scope_allows_account(policy, account) { return .Err((-32024, "Account is outside client \"${policy.id}\" scope.")) }
     let replacing = mcp_stream_index(streams, id_json) is .Some(_)
     if !replacing && streams.len() >= MCP_STREAMS_MAX { return .Err((-32603, "Too many event streams are open.")) }
     let head = match mcp_events_head(tx, rx) { .Ok(h) => h, .Err(e) => return .Err(mcp_events_rpc_err(e)) }
@@ -447,7 +447,7 @@ pub fn mcp_streams_poll(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>
                 s.not_before = 0
                 s.beat = now_ms
                 lines.push(mcp_stream_active(s.id_json, head, true))
-            } else if s.account.len() > 0 && !agent_scope_allows(policy, s.account) {
+            } else if s.account.len() > 0 && !agent_scope_allows_account(policy, s.account) {
                 s.cursor = head
                 s.due = .None
                 s.not_before = 0

@@ -66,8 +66,8 @@ fn sc_hold(mut db: sqlite.Db, account: str, recipient: str, parent: Option<str>,
 /// Stale when the confirmed first message is no longer in the receiving account's Inbox.
 /// The sending account's own rights are the ordinary ones: `ob_send_draft` refuses an account
 /// that may not queue mail (ReadOnly) and a From that is not verified, and the refused command
-/// leaves no draft behind. What is queued is an ordinary held send: the ten second undo
-/// window, then the person's own flush; UndoSend and DiscardHeldSend take it back. Nothing is
+/// leaves no draft behind. What is queued waits for an explicit per-item release from the Outbox (or `RunSendCheck`),
+/// skipped by automatic delivery and unpicked flushes; UndoSend and DiscardHeldSend take it back. Nothing is
 /// sent, scheduled or tried again here.
 pub fn send_check_begin(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     let op = sc_start(mut db, args, now_ms)?

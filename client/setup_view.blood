@@ -137,6 +137,7 @@ pub fn draw_setup(s: Shell, mut v: ui.View<Act>) {
     paper.v_style(mut v, sheet_style(k))
     v.describe_dialog()
     v.describe(0, setup_title(s))
+    draw_modal_keys(s, .Setup, mut v)
     if tall {
         let body = v.open_scroll("all", ui.Box { w: .Fill, h: .Fill, gap: 0.0 })
         paper.v_pad(mut v, ui.Insets.all(SETUP_PAD))

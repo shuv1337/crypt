@@ -321,6 +321,9 @@ priv fn ctl_dispatch_task(tx: std.sync.Sink<Work>, events: std.sync.Channel<Mail
 
 priv fn ctl_run_session(b: Backend, read_only: bool, move task: CtlTask) -> u8
     needs { NativeKeychain, provider.NativeMail, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if !pool_has_worker_headroom() {
+        return ctl_err("not enough OS threads available for the mailbox worker (Linux cgroup pids.max / RLIMIT_NPROC must be at least 8)")
+    }
     let commands = std.sync.Channel.new<Work>(2)
     let events = std.sync.Channel.new<MailEvent>(32)
     let tx = commands.sink()
@@ -358,6 +361,7 @@ priv fn ctl_run_session(b: Backend, read_only: bool, move task: CtlTask) -> u8
 /// Lends one open mailbox to a client: `.Err` when it could not be opened, else why the client gave it back.
 priv fn ctl_mcp_turn(b: Backend, read_only: bool, cfg: McpConfig, mut w: McpWire, lend_ms: Option<u64>) -> Result<McpEnd, str>
     needs { NativeKeychain, provider.NativeMail, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if !pool_has_worker_headroom() { return .Err("Threads") }
     let commands = std.sync.Channel.new<Work>(2)
     let events = std.sync.Channel.new<MailEvent>(32)
     let tx = commands.sink()
@@ -395,6 +399,9 @@ const CTL_OPEN_PAUSE_NS: u64 = 250_000_000
 /// the mailbox is opened for the questions at hand and given back, for Crypt can't start while it is held.
 pub fn ctl_mcp(profile: str, cfg: McpConfig) -> u8
     needs { NativeKeychain, provider.NativeMail, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    if !pool_has_worker_headroom() {
+        return ctl_err("not enough OS threads available for the mailbox worker (Linux cgroup pids.max must be at least 8)")
+    }
     let db_path = "${profile}/mail.sqlite3"
     let w = McpWire {}
     loop {
@@ -427,7 +434,8 @@ pub fn ctl_mcp(profile: str, cfg: McpConfig) -> u8
                 .Ok(.Closed) => return 0
                 .Ok(.Broken) => return 1
                 .Ok(_) => { served = true; break }
-                .Err(_) => {
+                .Err(why) => {
+                    if why == "Threads" { break }
                     // Without a question at hand, `mcp_listen` is where to wait for Crypt.
                     if w.lines.len() == 0 { served = true; break }
                     if !mcp_beat(mut w) { return 1 }
@@ -665,9 +673,12 @@ priv fn ctl_hooks(profile: str, args: Vec<str>) -> u8
         }
         if !hooks_valid_id(id) { return ctl_err("invalid hook id (use 1..64 ASCII letters, digits, '-' or '_')") }
         if account == "" { account = provider.clone() }
+        if account.len() > 128 { return ctl_err("hook --account must be at most 128 bytes") }
+        if account.contains(":") { return ctl_err("hook --account cannot contain ':'") }
         if name == "" { name = hooks_default_name(provider) }
         if !ctl_ensure_dir(profile) { return ctl_err("could not access profile directory ${profile}") }
         let cfg = match hooks_load_checked(profile) { .Ok(c) => c, .Err(msg) => return ctl_err(msg) }
+        if cfg.hooks.len() >= HOOKS_MAX_COUNT { return ctl_err("too many hooks (maximum ${HOOKS_MAX_COUNT})") }
         for existing in cfg.hooks {
             if existing.id == id { return ctl_err("hook \"${id}\" already exists") }
         }
@@ -689,11 +700,6 @@ priv fn ctl_hooks(profile: str, args: Vec<str>) -> u8
             let k = match ctl_read_secret_arg(api_key_arg, "--api-key") { .Ok(v) => v, .Err(e) => return ctl_err(e) }
             api_key = k
         }
-        if secret.len() > 0 || api_key.len() > 0 {
-            if !hooks_secret_save(profile, id, secret, api_key) {
-                return ctl_err("could not save hook secret in keychain")
-            }
-        }
         let entry = HookConfig {
             id: id.clone(),
             provider: provider.clone(),
@@ -707,7 +713,30 @@ priv fn ctl_hooks(profile: str, args: Vec<str>) -> u8
             created_ms: wall_ms(),
         }
         cfg.hooks.push(entry.clone())
-        if !hooks_save(profile, cfg) { return ctl_err("could not write ${profile}/${HOOKS_FILE}") }
+        let encoded = match hooks_encode_checked(cfg) {
+            .Ok(t) => t
+            .Err(msg) => return ctl_err("cannot save ${HOOKS_FILE}: ${msg}")
+        }
+        if secret.len() > 0 || api_key.len() > 0 {
+            match hooks_secret_state(profile, id) {
+                .Missing => ()
+                .Ok { .. } => return ctl_err("keychain already holds credentials for hook \"${id}\" (possibly from another profile); choose a different id or omit --secret/--api-key")
+                .Locked => return ctl_err("keychain is locked; unlock it before saving hook credentials")
+                .Denied => return ctl_err("keychain access denied; refusing to overwrite hook credentials")
+                .Error { .. } => return ctl_err("could not read keychain for hook \"${id}\"; refusing to overwrite")
+            }
+            if !hooks_secret_save(profile, id, secret, api_key) {
+                return ctl_err("could not save hook secret in keychain")
+            }
+        }
+        if !fs_write_atomic_0600(hooks_path(profile), encoded) {
+            if secret.len() > 0 || api_key.len() > 0 {
+                if !hooks_secret_delete(profile, id) {
+                    std.sys.Stdio.eprintln("warning: could not remove saved keychain entry for hook ${id} after write failure")
+                }
+            }
+            return ctl_err("could not write ${profile}/${HOOKS_FILE}")
+        }
         let url = hooks_url_for(base_url, entry)
         if as_json {
             let out = post.Out.new()
@@ -775,15 +804,38 @@ priv fn ctl_hooks(profile: str, args: Vec<str>) -> u8
             if cfg.hooks[k].id == id { idx = k; break }
         }
         if idx == cfg.hooks.len() { return ctl_err("unknown hook \"${id}\"") }
-        let (cur_sec, cur_key) = hooks_secret_load(profile, id) ?? ("", "")
-        let final_sec = if set_sec { new_sec } else { cur_sec }
-        let final_key = if set_key { new_key } else { cur_key }
+        let had_existing = false
+        let (cur_sec, cur_key) = match hooks_secret_state(profile, id) {
+            .Ok { value } => { had_existing = true; (value.secret.clone(), value.smtp_secret.clone()) }
+            .Missing => {
+                if (!set_sec && cfg.hooks[idx].has_secret) || (!set_key && cfg.hooks[idx].has_api_key) {
+                    return ctl_err("existing hook credential is missing from keychain; pass both --secret and --api-key to replace")
+                }
+                ("", "")
+            }
+            .Locked => return ctl_err("keychain is locked; unlock it before updating hook credentials")
+            .Denied => return ctl_err("keychain access denied; refusing to overwrite hook credentials")
+            .Error { .. } => return ctl_err("could not read existing hook credentials; refusing to overwrite")
+        }
+        let final_sec = if set_sec { new_sec } else { cur_sec.clone() }
+        let final_key = if set_key { new_key } else { cur_key.clone() }
+        cfg.hooks[idx].has_secret = final_sec.len() > 0
+        cfg.hooks[idx].has_api_key = final_key.len() > 0
+        let encoded = match hooks_encode_checked(cfg) {
+            .Ok(t) => t
+            .Err(msg) => return ctl_err("cannot save ${HOOKS_FILE}: ${msg}")
+        }
         if !hooks_secret_save(profile, id, final_sec, final_key) {
             return ctl_err("could not save hook secret in keychain")
         }
-        cfg.hooks[idx].has_secret = final_sec.len() > 0
-        cfg.hooks[idx].has_api_key = final_key.len() > 0
-        if !hooks_save(profile, cfg) { return ctl_err("could not write ${profile}/${HOOKS_FILE}") }
+        if !fs_write_atomic_0600(hooks_path(profile), encoded) {
+            let rolled = if had_existing { hooks_secret_save(profile, id, cur_sec, cur_key) }
+                else { hooks_secret_delete(profile, id) }
+            if !rolled {
+                std.sys.Stdio.eprintln("warning: could not restore previous keychain credentials for hook ${id} after write failure")
+            }
+            return ctl_err("could not write ${profile}/${HOOKS_FILE}")
+        }
         ctl_println("updated credentials for hook ${id}")
         return 0
     }
@@ -802,8 +854,10 @@ priv fn ctl_hooks(profile: str, args: Vec<str>) -> u8
         }
         if !removed { return ctl_err("unknown hook \"${id}\"") }
         cfg.hooks = kept
-        let _ = hooks_secret_delete(profile, id)
         if !hooks_save(profile, cfg) { return ctl_err("could not write ${profile}/${HOOKS_FILE}") }
+        if !hooks_secret_delete(profile, id) {
+            std.sys.Stdio.eprintln("warning: removed hook ${id} from ${HOOKS_FILE}, but could not delete its keychain entry")
+        }
         ctl_println("removed hook ${id}")
         return 0
     }
@@ -972,6 +1026,20 @@ priv fn ctl_contacts(profile: str, args: Vec<str>) -> u8
         for i in 1..rest.len() {
             if rest[i] == "--source" && i + 1 < rest.len() { source = rest[i + 1].clone() }
         }
+        let (_, raw_leaf) = fs_split_parent_leaf(file)
+        let leaf = std.text.lower(raw_leaf)
+        let has_ads = std.os.windows() && leaf.contains(":")
+        if std.os.windows() {
+            let end = leaf.len()
+            while end > 0 && (leaf.byte(end - 1) == '.' || leaf.byte(end - 1) == ' ') { end -= 1 }
+            leaf = leaf[0..end].clone()
+        }
+        if leaf.len() == 0 || has_ads || leaf.starts_with("mail.sqlite3") || leaf.starts_with("demo.sqlite3")
+            || leaf.starts_with("inbox.sqlite") || leaf == "service.json" || leaf == "servers.json"
+            || leaf == "agents.json" || leaf == "webhooks.json" || leaf == "contacts.json"
+            || leaf == "unsaved-draft.json" || leaf == "view_state.json" {
+            return ctl_err("refusing to write contacts to reserved Crypt profile file ${file}")
+        }
         if !ctl_ensure_dir(profile) { return ctl_err("could not access profile directory ${profile}") }
         let db_path = "${profile}/mail.sqlite3"
         let cmd = if source.len() > 0 { "{\"ExportVcard\":{\"source\":${std.json.encode(source)}}}" } else { "{\"ExportVcard\":{}}" }
@@ -983,7 +1051,14 @@ priv fn ctl_contacts(profile: str, args: Vec<str>) -> u8
             } catch { _ => return ctl_err("could not read contacts database") }
             word(field(json_value(raw), "ok"), "Vcard")
         } else { "" }
-        if !fs_write_atomic_0600(file, vcard) { return ctl_err("could not write ${file}") }
+        match fs_write_new_0600(file, vcard) {
+            .Ok(()) => ()
+            .Err(why) => if why == "exists" {
+                return ctl_err("refusing to overwrite existing file ${file}")
+            } else {
+                return ctl_err("could not write ${file}")
+            }
+        }
         ctl_println("exported contacts to ${file}")
         return 0
     }
@@ -1194,6 +1269,16 @@ priv fn ctl_demo_init(profile: str, args: Vec<str>) -> u8 needs { sqlite.SqliteS
     }
     if !ctl_ensure_dir(profile) { return ctl_err("could not create profile directory ${profile}") }
     let db_path = "${profile}/mail.sqlite3"
+    let lock = try { std.sys.Fs.open("${db_path}.lock", .ReadWriteCreateNoFollow)? } catch {
+        std.sys.IoError { .. } => return ctl_err("could not open profile lock")
+    }
+    defer std.sys.Fs.close_quiet(move lock)
+    let locked = try { std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?; true } catch { std.sys.IoError { .. } => false }
+    if !locked { return ctl_err("this profile is already open") }
+    for guard_path in [db_path.clone(), "${db_path}-wal", "${db_path}-shm", "${db_path}-journal", "${profile}/inbox.sqlite"] {
+        let exists = try { let _ = std.sys.Fs.lstat(guard_path)?; true } catch { std.sys.IoError { kind, .. } => !(kind is .NotFound) }
+        if exists { return ctl_err("refusing to initialize demo store because ${guard_path} already exists") }
+    }
     let stamp = at_ms ?? wall_ms()
     let ok = try {
         let db = sqlite.Db.open(db_path, .ReadWrite { create: true })?
@@ -1202,7 +1287,10 @@ priv fn ctl_demo_init(profile: str, args: Vec<str>) -> u8 needs { sqlite.SqliteS
         post.demo(mut db, stamp)?
         true
     } catch { sqlite.SqliteError { .. } => false }
-    if !ok { return ctl_err("could not initialize demo store at ${db_path}") }
+    if !ok {
+        cm_remove_db_files(db_path)
+        return ctl_err("could not initialize demo store at ${db_path}")
+    }
     ctl_println("initialized at=${stamp}")
     0
 }

@@ -25,7 +25,7 @@ test "signature image settings and exact composer suffix" {
     s.draft.from = "alias@example.invalid"
     assert signature_send(s) == ""
     signature_match(mut s)
-    assert s.draft.body.doc.text == "Hi <b>there</b>"
+    assert s.draft.body.doc.text() == "Hi <b>there</b>"
     s.draft.from = "mira@example.invalid"
     signature_match(mut s)
     assert cmp_status(s) == "Signature image on send"
@@ -40,7 +40,7 @@ test "signature image settings and exact composer suffix" {
 
 test "signature image is related to HTML only and preserves text, quotes, files and Bcc semantics" {
     let s = sig_test_shell()
-    let authored = s.draft.body.doc.text
+    let authored = s.draft.body.doc.to_str()
     let p = post.Parcel {
         id: 1, attempt: 1, account: "personal", mid: "test@example.invalid", date_ms: 1700000000000,
         name: "Mira", address: s.draft.from.clone(), to: ["to@example.invalid"], bcc: ["hidden@example.invalid"],
@@ -81,7 +81,7 @@ test "signature image is frozen on Send Later, with the same sender and revision
         let id = word(draft, "id")
         assert id != ""
         let s = sig_test_shell()
-        let body = std.json.encode(s.draft.body.doc.text)
+        let body = std.json.encode(s.draft.body.doc.text())
         let save = post.run(mut db, "{\"SaveDraft\":{\"id\":\"${id}\",\"revision\":1,\"fields\":{\"to\":[\"to@example.invalid\"],\"cc\":[],\"bcc\":[],\"subject\":\"Test\",\"body\":${body}}}}", now)?
         assert save.contains("\"Draft\"")
         s.draft.id = id.clone()
@@ -97,7 +97,7 @@ test "signature image is frozen on Send Later, with the same sender and revision
         s.prefs.signatures.clear()
         db.exec("INSERT INTO remotes(account,provider,registered_ms,updated_ms) VALUES('personal','imap',1,1)")?
         let p = post.dl_claim(mut db, op, now + 61000)?
-        assert p.signature_image == SIG_TEST_PNG && p.text == s.draft.body.doc.text
+        assert p.signature_image == SIG_TEST_PNG && p.text == s.draft.body.doc.text()
         let mail = parcel_mail(p)
         assert mail.html.contains("cid:signature-")
         let .Some(source) = letter.encode(mail) else { assert false; return }
@@ -123,7 +123,7 @@ test "signature image renders in Crypt paper reader without being hidden or fold
     let png24 = "iVBORw0KGgoAAAANSUhEUgAAABgAAAAYCAYAAADgdz34AAAAJUlEQVR4nGMQibrzn5aYYdSCUQtGLRi1YNSCUQtGLRi1YGhYAACPOiSMFPyBfQAAAABJRU5ErkJggg=="
     let s = sig_test_shell()
     s.prefs.signatures[0].image = png24.clone()
-    let authored = s.draft.body.doc.text
+    let authored = s.draft.body.doc.to_str()
     let p = post.Parcel {
         id: 2, attempt: 1, account: "personal", mid: "paper@example.invalid", date_ms: 1700000000000,
         name: "Mira", address: s.draft.from.clone(), to: ["to@example.invalid"],
@@ -182,7 +182,7 @@ test "signature image survives UndoSend and encodes JPEG with signature.jpg" {
     let sub = json_value("{\"id\":42,\"account\":\"personal\",\"waiting\":{\"reason\":\"held\"},\"due_ms\":1700000010000}")
     assert wire_submission(mut s, sub)
     assert s.net.held_send == 42 && s.net.held_signature == s.draft.signature
-    let body_json = std.json.encode(s.draft.body.doc.text)
+    let body_json = std.json.encode(s.draft.body.doc.text())
     let draft_json = json_value("{\"id\":\"d-undo\",\"account\":\"personal\",\"from\":\"mira@example.invalid\",\"revision\":2,\"mode\":\"New\",\"quote\":\"\",\"thread\":\"\",\"server\":\"Local\",\"attachments\":[],\"fields\":{\"to\":[\"to@example.invalid\"],\"cc\":[],\"bcc\":[],\"subject\":\"Hi\",\"body\":${body_json}}}")
     // Directly invoke wire_ok for UndoSend with Draft tag + object.
     let wrapped = json_value("{\"Draft\":{\"id\":\"d-undo\",\"account\":\"personal\",\"from\":\"mira@example.invalid\",\"revision\":2,\"mode\":\"New\",\"quote\":\"\",\"thread\":\"\",\"server\":\"Local\",\"attachments\":[],\"fields\":{\"to\":[\"to@example.invalid\"],\"cc\":[],\"bcc\":[],\"subject\":\"Hi\",\"body\":${body_json}}}}")
@@ -390,6 +390,8 @@ test "pump dispatches Work.CheckIncoming when idle and due without setting waiti
 priv layer GmailSameMessage: provider.MailWire {
     fn open(host: str, port: u16, timeout_ms: u64) -> u64 fails { provider.WireFault } { 1 }
     fn open_smtp_starttls(host: str, port: u16, timeout_ms: u64) -> u64 fails { provider.WireFault } { fail .Invalid }
+    fn open_loopback(server: provider.MailServer, start: provider.WireStart, timeout_ms: u64) -> u64 fails { provider.WireFault } { fail .Invalid }
+    fn loopback_pin(server: provider.MailServer, start: provider.WireStart, timeout_ms: u64) -> str fails { provider.WireFault } { fail .Invalid }
     fn write(conn: u64, bytes: [u8], timeout_ms: u64) fails { provider.WireFault } {}
     fn read(conn: u64, max: u64, timeout_ms: u64) -> Vec<u8> fails { provider.WireFault } {
         let body = "{\"id\":\"m1\",\"threadId\":\"t1\",\"labelIds\":[\"INBOX\"],\"internalDate\":\"1700000000000\"}"

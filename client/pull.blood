@@ -10,7 +10,7 @@ pub const PULL_LISTING_MS: u64 = 900_000
 pub const PULL_LISTING_MIN_MS: u64 = 120_000
 
 pub fn autosync_wire_limits() -> provider.WireLimits {
-    provider.WireLimits { connect_ms: 15_000, write_ms: 20_000, idle_ms: 30_000, total_ms: 45_000 }
+    provider.WireLimits { connect_ms: 15_000, write_ms: 20_000, idle_ms: 30_000, total_ms: 45_000, stream_ms: 600_000 }
 }
 
 /// Reorder IMAP changes so `.Present` entries are fetched newest-first (highest UID first),

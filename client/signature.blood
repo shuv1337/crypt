@@ -131,9 +131,9 @@ fn signature_match(mut s: Shell) {
     if !s.draft.fresh || !s.draft.open || s.draft.body.marked.len() > 0 { return }
     let block = signature_block(s.prefs, s.draft.from)
     if block == s.draft.signature { return }
-    let n = s.draft.body.doc.text.len()
+    let n = s.draft.body.doc.len()
     let before = s.draft.signature.len()
-    if before != 0 && !s.draft.body.doc.text.ends_with(s.draft.signature) { return }
+    if before != 0 && !s.draft.body.doc.text().ends_with(s.draft.signature) { return }
     let at = n - before
     if n == 0 {
         scribe.set_text(mut s.draft.body, block)
@@ -179,6 +179,7 @@ fn signature_draw(s: Shell, mut v: ui.View<Act>) {
     paper.v_pad(mut v, ui.Insets.all(20.0))
     v.describe_dialog()
     v.describe(0, "Edit signature")
+    draw_modal_keys(s, .Signature, mut v)
     line(mut v, "title", "Signature", .Fill, 24.0, font(17.0, ui.FACE_SEMIBOLD), k.text)
     line(mut v, "address", s.signature.address, .Fill, 18.0, font(PT_META, ui.FACE_REGULAR), k.muted)
     v.spacer("gap", .Fill, .Fixed(8.0))

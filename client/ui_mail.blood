@@ -113,8 +113,8 @@ fn ui_mail_band(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics) {
     v.end(move band)
 }
 
-fn mail_tab_width(name: str) -> f32 {
-    std.num.min<f32>(MAIL_TAB_MAX, std.num.max<f32>(64.0, pane_guess_w(name, PT_CONTROL) + 28.0))
+fn mail_tab_width(mut v: ui.View<Act>, name: str) -> f32 {
+    std.num.min<f32>(MAIL_TAB_MAX, std.num.max<f32>(64.0, text_w(mut v, name, font_mid(PT_CONTROL, ui.FACE_REGULAR)) + 28.0))
 }
 
 /// 36 px strip directly beneath `BAND`, aligned with the tray: left-aligned flat underline
@@ -126,30 +126,46 @@ fn ui_mail_tabs(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics) {
     let tabs = tabs_list(s)
     let n = tabs.len()
     let track_w: f32 = 0.0
-    for t in tabs { track_w = track_w + mail_tab_width(t.name) }
+    for t in tabs { track_w = track_w + mail_tab_width(mut v, t.name) }
 
-    let unread = ui_unread_summary(s, tabs, inner_w < 540.0)
-    let show_unread = inner_w >= 320.0
+    let compact_unread = inner_w < 540.0
     let (_, ml_issue) = ui_band_issue(s)
-    let unread_cap: f32 = if ml_issue != "" { 280.0 } else { 180.0 }
-    let unread_w: f32 = if show_unread { std.num.min<f32>(unread_cap, pane_guess_w(unread, PT_META) + 16.0) } else { 0.0 }
-    let tabs_room = ui.nonneg_f32(inner_w - unread_w)
+    let unread_need = ui_unread_status_min_w(mut v, s, tabs, compact_unread)
+    let left_want: f32 = if n > 0 {
+        std.num.min<f32>(120.0, std.num.max<f32>(BAND_PICKER_MIN, band_picker_width(mut v, s, tabs)))
+    } else { 120.0 }
+    let left_floor: f32 = if n > 0 { BAND_PICKER_MIN } else { 56.0 }
+    let room_with_tabs = ui.nonneg_f32(inner_w - track_w - 12.0)
+    let room_with_want = ui.nonneg_f32(inner_w - left_want - 12.0)
+    let room_with_floor = ui.nonneg_f32(inner_w - left_floor - 12.0)
+    let unread_room = if n > 0 && room_with_tabs >= unread_need { room_with_tabs }
+        else if room_with_want >= unread_need { room_with_want }
+        else if ml_issue != "" { room_with_floor }
+        else { room_with_want }
+    // Below 320 pt, hide optional unread text, but still keep an active issue action if it fits.
+    let unread_w: f32 = if inner_w >= 320.0 {
+        ui_unread_status_fit_w(mut v, s, tabs, compact_unread, unread_room)
+    } else if ml_issue != "" && unread_room >= unread_need {
+        unread_need
+    } else { 0.0 }
+    let show_unread = unread_w > 0.0
+    let tabs_room = ui.nonneg_f32(inner_w - (if show_unread { unread_w + 12.0 } else { 0.0 }))
 
     let bar = v.open_row("tabbar", ui.Box { w: .Fill, h: .Fixed(MAIL_TABS_H), gap: 0.0, align: .Center })
     paper.v_pad(mut v, insets(m.tray.x + inset, 0.0, GUTTER + inset, 0.0))
 
     if n == 0 {
+        let title_f = font(PT_CONTROL, ui.FACE_MEDIUM)
         let raw_title = if s.list.title != "" { s.list.title.clone() } else { "Inbox" }
         let title = date_jump_place(s, raw_title, true, tabs_room)
-        let w = std.num.min<f32>(tabs_room, pane_guess_w(title, PT_CONTROL) + 12.0)
-        let fitted = middle_fit(title, pane_guess_w(title, PT_CONTROL), w)
-        line(mut v, "place", fitted, .Fixed(w), PANE_WORDS_LH, font(PT_CONTROL, ui.FACE_MEDIUM), k.text)
+        let w = std.num.min<f32>(tabs_room, text_w(mut v, title, title_f) + 4.0)
+        line(mut v, "place", title, .Fixed(w), PANE_WORDS_LH, title_f, k.text)
     } else if track_w <= tabs_room {
         let strip = v.open_row("tabs", ui.Box { w: .Fixed(track_w), h: .Fill, gap: 0.0, align: .Center })
         for i in 0..n {
             let t = tabs[i]
             let current = t.on
-            let w = mail_tab_width(t.name)
+            let w = mail_tab_width(mut v, t.name)
             let cell = v.open_col_ix(i, ui.Box { w: .Fixed(w), h: .Fill, gap: 0.0 })
             let box = v.open_stack("tab", ui.Box { w: .Fill, h: .Fill })
             if current {
@@ -164,8 +180,8 @@ fn ui_mail_tabs(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics) {
                 ui.Color.clear(), ui.Color.clear(), s.hover, 0.0, Act.TabPick { index: i })
             let words = v.open_row("words", ui.Box { w: .Fill, h: .Fill, gap: 0.0, align: .Center })
             v.decorative()
-            let name = middle_fit(t.name, pane_guess_w(t.name, PT_CONTROL), ui.nonneg_f32(w - 24.0))
-            line(mut v, "name", name, .Fill, PANE_WORDS_LH, font_mid(PT_CONTROL, ui.FACE_REGULAR),
+            paper.v_pad(mut v, insets(10.0, 0.0, 10.0, 0.0))
+            line(mut v, "name", t.name, .Fill, PANE_WORDS_LH, font_mid(PT_CONTROL, ui.FACE_REGULAR),
                 if current || id == s.hover { k.text } else { k.muted })
             v.end(move words)
             v.end(move box)
@@ -179,7 +195,7 @@ fn ui_mail_tabs(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics) {
     v.spacer("gap", .Fill, .Fixed(1.0))
 
     if show_unread {
-        ui_draw_unread_status(mut v, s, k, tabs, inner_w < 540.0, unread_w)
+        ui_draw_unread_status(mut v, s, k, tabs, compact_unread, unread_w)
     }
     v.end(move bar)
 }

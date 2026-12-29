@@ -201,7 +201,7 @@ pub fn new(text: str) -> Editor {
 }
 
 /// The committed text. Marked (IME) text is not part of it.
-pub fn text(e: Editor) -> str { e.doc.text.clone() }
+pub fn text(e: Editor) -> str { e.doc.to_str() }
 
 /// A new document: `text`, the caret at its end, no history, no composition, scrolled to the top.
 /// The layout is hostless until the next `layout` or `input`.
@@ -225,10 +225,10 @@ pub fn set_text(mut e: Editor, text: str) {
     fallback_layout(mut e)
 }
 
-pub fn is_empty(e: Editor) -> bool { e.doc.text.len() == 0 }
+pub fn is_empty(e: Editor) -> bool { e.doc.len() == 0 }
 
 /// The selected committed text, `""` for a caret.
-pub fn selected(e: Editor) -> str { e.doc.text[sel_lo(e.sel)..sel_hi(e.sel)].clone() }
+pub fn selected(e: Editor) -> str { e.doc.text()[sel_lo(e.sel)..sel_hi(e.sel)].clone() }
 
 /// Shown while the text is empty, and the field's name for a screen reader.
 pub fn set_placeholder(mut e: Editor, placeholder: str) {
@@ -311,7 +311,7 @@ pub fn marked_range(e: Editor) -> (u64, u64) {
 
 /// `pos` clamped into the document and moved down to a grapheme boundary.
 pub fn snap(e: Editor, pos: u64) -> u64 {
-    let bytes: [u8] = e.doc.text
+    let bytes: [u8] = e.doc.text()
     ui.edit_snap(bytes, 0, bytes.len, pos)
 }
 
@@ -319,7 +319,7 @@ pub fn snap(e: Editor, pos: u64) -> u64 {
 /// a splice, which can join the clusters on either side of it. It looks at the clusters around
 /// `pos` alone (`ui.doc.boundary` walks the document from its start on every keystroke).
 pub fn snap_after(e: Editor, pos: u64) -> u64 {
-    let bytes: [u8] = e.doc.text
+    let bytes: [u8] = e.doc.text()
     let down = ui.edit_snap(bytes, 0, bytes.len, pos)
     if down >= pos || down >= bytes.len { down } else { ui.next_utf8_cluster(bytes, down, bytes.len) }
 }
@@ -349,15 +349,15 @@ pub fn place(mut e: Editor, anchor: u64, caret: u64) {
 /// (`laid(e)` is false) until `relayout` or `fallback_layout` runs.
 pub fn reshow(mut e: Editor) {
     if e.marked.len() == 0 {
-        e.shown = e.doc.text.clone()
+        e.shown = e.doc.to_str()
     } else {
-        let n = e.doc.text.len()
+        let n = e.doc.len()
         let lo = sel_lo(e.sel)
         let hi = sel_hi(e.sel)
         let out = std.text.with_capacity(n - (hi - lo) + e.marked.len())
-        out.push(e.doc.text[0..lo])
+        out.push(e.doc.text()[0..lo])
         out.push(e.marked)
-        out.push(e.doc.text[hi..n])
+        out.push(e.doc.text()[hi..n])
         e.shown = out
     }
     e.view_rev += 1
@@ -399,19 +399,19 @@ pub fn unmark(mut e: Editor) -> bool {
 /// The layout cache is stale after a true return: follow with `relayout`.
 pub fn replace(mut e: Editor, range: ui.doc.Selection, text: str, kind: EditKind, now_ns: u64) -> bool {
     let had_mark = unmark(mut e)
-    let n = e.doc.text.len()
+    let n = e.doc.len()
     let lo = sel_lo(range)
     let hi = sel_hi(range)
     if hi > n { return false }
     let grown = n - (hi - lo) + text.len()
     // A document that came in over the limit can still be cut down.
     if grown > MAX_BYTES && grown > n { return false }
-    if hi > lo && e.doc.text[lo..hi] == text {
+    if hi > lo && e.doc.text()[lo..hi] == text {
         place(mut e, hi, hi)
         return false
     }
     let before = e.sel
-    let rev = e.doc.rev
+    let rev = e.doc.rev()
     let applied = e.doc.apply(rev, ui.doc.Edit.Replace { selection: range, text: text.clone() })
     let .Some(delta) = applied else { return false }
     let caret = snap_after(e, delta.at + delta.inserted_len)
@@ -457,7 +457,7 @@ pub fn undo(mut e: Editor) -> bool {
     e.undo.truncate(count - 1)
     let done: u64 = 0
     for _i in 0..step.splices {
-        let rev = e.doc.rev
+        let rev = e.doc.rev()
         if e.doc.apply(rev, ui.doc.Edit.Undo) is .None { break }
         done += 1
     }
@@ -480,7 +480,7 @@ pub fn redo(mut e: Editor) -> bool {
     e.redo.truncate(count - 1)
     let done: u64 = 0
     for _i in 0..step.splices {
-        let rev = e.doc.rev
+        let rev = e.doc.rev()
         if e.doc.apply(rev, ui.doc.Edit.Redo) is .None { break }
         done += 1
     }

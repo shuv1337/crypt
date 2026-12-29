@@ -45,6 +45,7 @@ fn kma_pair(key: ui.KeyIn, mods: ui.Mods) -> u64 {
         .Right => 12
         .Up => 13
         .Down => 14
+        .Insert => 15
         .F { n } => 128 + n.to_u64()
         .Char { ch } => 256 + ch.to_u64()
         .Hotkey { id } => 4294967296 + id.to_u64()

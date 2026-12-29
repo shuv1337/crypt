@@ -18,7 +18,7 @@ fn gmaildr_path(mut url: str, id: str) fails { ProviderError } {
     url.push(id)
 }
 
-fn gmaildr_write(mut req: http.FetchRequest, message: [u8], thread: str) fails { ProviderError } {
+fn gmaildr_write(mut req: GmailRequest, message: [u8], thread: str) fails { ProviderError } {
     if message.len() == 0 { fail .Protocol }
     if message.len() > GMAIL_DRAFT_MAX { fail .Limit }
     if thread != "" && !gmail_entry_id(thread) { fail .Protocol }
@@ -28,16 +28,16 @@ fn gmaildr_write(mut req: http.FetchRequest, message: [u8], thread: str) fails {
     let obj: std.json.ObjectBuilder = std.json.object()
     obj.push("message", inner.finish())
     req.headers.push("Content-Type: application/json\r\n")
-    req.body = http.FetchBody.Text { value: std.json.encode(obj.finish()) }
+    req.body = GmailBody.Text { value: std.json.encode(obj.finish()) }
 }
 
 /// The HTTP request of one draft call, without any authorization header. Fails `.Protocol` for
 /// a call that is not a draft call or that carries an ID, a page token or a base URL that
 /// cannot be sent, and `.Limit` for a message larger than `GMAIL_DRAFT_MAX`.
-pub fn gmail_draft_request(api: str, call: GmailCall) -> http.FetchRequest fails { ProviderError } {
+pub fn gmail_draft_request(api: str, call: GmailCall) -> GmailRequest fails { ProviderError } {
     if !api.starts_with("https://") || !api.ends_with("/") { fail .Protocol }
-    let req: http.FetchRequest = http.FetchRequest {
-        url: api.clone(), headers: "Accept: application/json\r\n", max_bytes: 65536, max_redirects: 0
+    let req: GmailRequest = GmailRequest {
+        url: api.clone(), headers: "Accept: application/json\r\n", max_bytes: 65536
     }
     req.url.push("drafts")
     match call {
@@ -93,9 +93,9 @@ fn gmaildr_copy(obj: std.json.Value, prefix: str) -> GmailDraftCopy fails { Prov
 
 /// One page of drafts.list. Fails rather than leave a draft out: a listing with a row that
 /// cannot be read would pass for "that message is in no draft".
-pub fn gmail_draft_listing(reply: http.FetchReply) -> GmailDraftListing fails { ProviderError } {
+pub fn gmail_draft_listing(reply: http.Reply) -> GmailDraftListing fails { ProviderError } {
     gmail_check(GmailCall.DraftList { page: "" }, reply)?
-    if std.json.skip_ws(reply.body, 0) == reply.body.len() { return GmailDraftListing {} }
+    if std.json.skip_ws(reply.body, 0) == reply.body.len() { fail .Provider(ProviderFailure.shape("drafts.list (the answer): empty")) }
     let obj: std.json.Value = json_parse(reply.body, "drafts.list")?
     if !(obj is .Object { .. }) { fail .Provider(ProviderFailure.shape("drafts.list (the answer): invalid")) }
     let drafts: Vec<GmailDraftCopy> = []
@@ -117,7 +117,7 @@ pub fn gmail_draft_listing(reply: http.FetchReply) -> GmailDraftListing fails { 
 /// `copy.message`, `Changed` when it holds another message.
 /// A changed draft must name the new message in *this* particular draft.
 /// That identity bounds a later, explicit decision to keep the local version.
-pub fn gmail_draft_current(id: str, reply: http.FetchReply) -> Option<GmailDraftCopy> fails { ProviderError } {
+pub fn gmail_draft_current(id: str, reply: http.Reply) -> Option<GmailDraftCopy> fails { ProviderError } {
     if reply.status == 404 { return .None }
     gmail_check(GmailCall.DraftGet { id: id.clone() }, reply)?
     let obj = json_parse(reply.body, "drafts.get")?
@@ -126,7 +126,7 @@ pub fn gmail_draft_current(id: str, reply: http.FetchReply) -> Option<GmailDraft
     .Some(copy)
 }
 
-pub fn gmail_draft_state(copy: GmailDraftCopy, reply: http.FetchReply) -> DraftState fails { ProviderError } {
+pub fn gmail_draft_state(copy: GmailDraftCopy, reply: http.Reply) -> DraftState fails { ProviderError } {
     let .Some(now) = gmail_draft_current(copy.draft, reply)? else { return .Gone }
     if now.message == copy.message { .Same } else { .Changed }
 }
@@ -134,7 +134,7 @@ pub fn gmail_draft_state(copy: GmailDraftCopy, reply: http.FetchReply) -> DraftS
 /// The answer to drafts.create or drafts.update (`call`): the draft as Gmail holds it now,
 /// `Gone` when the draft to update does not exist (404), `Uncertain` when Gmail may have
 /// written it without an answer that names it.
-pub fn gmail_draft_saved(call: GmailCall, reply: http.FetchReply) -> GmailDraftSaved fails { ProviderError } {
+pub fn gmail_draft_saved(call: GmailCall, reply: http.Reply) -> GmailDraftSaved fails { ProviderError } {
     if !(call is .DraftCreate { .. } | .DraftUpdate { .. }) { fail .Protocol }
     if reply.status >= 500 || reply.status == 408 { return .Uncertain }
     if reply.status == 404 && call is .DraftUpdate { .. } { return .Gone }
@@ -155,7 +155,7 @@ pub fn gmail_draft_saved(call: GmailCall, reply: http.FetchReply) -> GmailDraftS
 
 /// The answer to drafts.delete: `Removed`, `Gone` when the draft did not exist (404),
 /// `Uncertain` when Gmail may have deleted it without saying so.
-pub fn gmail_draft_removed(reply: http.FetchReply) -> DraftRemoval fails { ProviderError } {
+pub fn gmail_draft_removed(reply: http.Reply) -> DraftRemoval fails { ProviderError } {
     if reply.status >= 200 && reply.status < 300 { return .Removed }
     if reply.status == 404 { return .Gone }
     if reply.status >= 500 || reply.status == 408 { return .Uncertain }

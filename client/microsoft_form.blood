@@ -193,7 +193,7 @@ fn microsoft_sentence(s: Shell) -> str {
         return "Finish signing in with Microsoft in your browser. This request expires in five minutes."
     }
     if s.setup.step is .Connecting {
-        return "Checking the address with Microsoft’s mail server and fetching your inbox."
+        return "Checking the address with Microsoft’s mail server…"
     }
     "Sign in with Microsoft to read, send, and organize your mail."
 }

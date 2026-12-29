@@ -1,0 +1,450 @@
+namespace crypt
+
+struct KeySpy {
+    s: Shell = Shell {}
+    sent: Vec<Act> = []
+}
+
+impl ui.App<Act> for KeySpy {
+    fn draw(a: KeySpy, mut v: ui.View<Act>) { ui_draw(a.s, mut v) }
+    fn on(mut a: KeySpy, msg: Act, mut cmds: ui.Cmds<Act>) {
+        a.sent.push(msg.clone())
+        if move reduce(mut a.s, msg) is .One { effect } { cmds.push(move effect) }
+    }
+}
+
+fn kt_open(spy: KeySpy, mut sh: ui.Window) -> ui.Scene<Act> {
+    let w = ui.Scene.open<Act>(NODE_CAP, spy.s.vw, spy.s.vh)
+    w.prefer(.Instant)
+    let _ = w.step(spy, mut sh, ui.OutlineText {})
+    w
+}
+
+fn kt_step(mut w: ui.Scene<Act>, spy: KeySpy, mut sh: ui.Window) {
+    w.invalidate()
+    let _ = w.step(spy, mut sh, ui.OutlineText {})
+}
+
+fn kt_key(mut w: ui.Scene<Act>, mut spy: KeySpy, key: ui.KeyIn, mods: ui.Mods) {
+    w.input(mut spy, .Key { key, mods })
+}
+
+fn kt_focus(mut w: ui.Scene<Act>, mut spy: KeySpy, mut sh: ui.Window, id: ui.Id) {
+    w.input(mut spy, .Focus { id })
+    let _ = w.step(spy, mut sh, ui.OutlineText {})
+}
+
+fn kt_drafts_spy(first_local: bool, second_local: bool) -> KeySpy {
+    let spy = KeySpy {}
+    spy.s.palette.drafts = [
+        DraftRow { id: "d1", account: "a1", subject: "First draft", local: first_local, revision: 1 }
+        DraftRow { id: "d2", account: "a1", subject: "Second draft", local: second_local, revision: 2 }
+    ]
+    spy.s.palette.open = true
+    spy.s.palette.mode = PaletteMode.Drafts
+    spy.s.palette.loading = false
+    spy.s.palette.cursor = 0
+    spy.s.palette.draft_focus = if first_local { 0 } else { 2 }
+    palette_refresh(mut spy.s)
+    spy
+}
+
+test "palette keys dispatch above top_modal when focused and unfocused" {
+    let sh = ui.Window.headless(.Dark)
+    let spy = KeySpy {}
+    red_palette(mut spy.s, .Commands)
+    assert spy.s.palette.open && spy.s.palette.items.len() >= 2
+    let w = kt_open(spy, mut sh)
+    assert w.routing.displayed.top_modal is .Some(_)
+
+    // Unfocused: Down, Up, Tab, Shift+Tab, Cmd+K.
+    kt_key(mut w, mut spy, .Down, bare())
+    assert spy.s.palette.cursor == 1
+    kt_key(mut w, mut spy, .Up, bare())
+    assert spy.s.palette.cursor == 0
+    kt_key(mut w, mut spy, .Tab, bare())
+    assert spy.s.palette.cursor == 1
+    kt_key(mut w, mut spy, .Tab, shifted())
+    assert spy.s.palette.cursor == 0
+    kt_key(mut w, mut spy, .Char { ch: 'k' }, chord())
+    assert !spy.s.palette.open
+
+    // Focused query field: Down, Up, Tab, Shift+Tab, Enter, Escape.
+    red_palette(mut spy.s, .Commands)
+    kt_step(mut w, spy, mut sh)
+    kt_focus(mut w, mut spy, mut sh, fid_palette())
+    assert w.eph.focus == fid_palette()
+    kt_key(mut w, mut spy, .Down, bare())
+    assert spy.s.palette.cursor == 1
+    kt_key(mut w, mut spy, .Up, bare())
+    assert spy.s.palette.cursor == 0
+    kt_key(mut w, mut spy, .Tab, bare())
+    assert spy.s.palette.cursor == 1
+    kt_key(mut w, mut spy, .Tab, shifted())
+    assert spy.s.palette.cursor == 0
+    spy.sent.clear()
+    kt_key(mut w, mut spy, .Enter, bare())
+    assert spy.sent.len() >= 1 && spy.sent[0] is .PaletteRun
+
+    red_palette(mut spy.s, .Commands)
+    kt_step(mut w, spy, mut sh)
+    kt_focus(mut w, mut spy, mut sh, fid_palette())
+    kt_key(mut w, mut spy, .Escape, bare())
+    assert !spy.s.palette.open
+}
+
+test "shortcut recorder receives plain letter, Backspace, Delete, and Escape above top_modal" {
+    let sh = ui.Window.headless(.Dark)
+    let spy = KeySpy {}
+    kma_record(mut spy.s, "star")
+    let w = kt_open(spy, mut sh)
+    assert w.routing.displayed.top_modal is .Some(_)
+
+    spy.sent.clear()
+    kt_key(mut w, mut spy, .Char { ch: 'q' }, bare())
+    assert spy.sent.len() == 1
+    assert match spy.sent[0] {
+        .Keymap { act: .Bind { key } } => key.code == 'q' && !key.cmd && !key.shift
+        _ => false
+    }
+
+    kma_record(mut spy.s, "star")
+    kt_step(mut w, spy, mut sh)
+    spy.sent.clear()
+    kt_key(mut w, mut spy, .Backspace, bare())
+    assert spy.sent.len() == 1
+    assert match spy.sent[0] {
+        .Keymap { act: .Bind { key } } => key.code == KEYMAP_BACKSPACE
+        _ => false
+    }
+
+    kma_record(mut spy.s, "star")
+    kt_step(mut w, spy, mut sh)
+    spy.sent.clear()
+    kt_key(mut w, mut spy, .Delete, bare())
+    assert spy.sent.len() == 1
+    assert match spy.sent[0] {
+        .Keymap { act: .Bind { key } } => key.code == KEYMAP_DELETE
+        _ => false
+    }
+
+    kma_record(mut spy.s, "star")
+    kt_step(mut w, spy, mut sh)
+    spy.sent.clear()
+    kt_key(mut w, mut spy, .Escape, bare())
+    assert spy.sent.len() == 1 && spy.sent[0] is .Keymap { act: .Cancel }
+    assert !keymap_recording(spy.s)
+}
+
+test "drafts palette queued Down then Cmd+Backspace deletes the newly focused draft" {
+    // Focused query field, two local drafts: Down then Cmd+Backspace with no step between.
+    let sh1 = ui.Window.headless(.Dark)
+    let spy1 = kt_drafts_spy(true, true)
+    let w1 = kt_open(spy1, mut sh1)
+    kt_focus(mut w1, mut spy1, mut sh1, fid_palette())
+    assert w1.eph.focus == fid_palette()
+    kt_key(mut w1, mut spy1, .Down, bare())
+    kt_key(mut w1, mut spy1, .Backspace, chord())
+    assert spy1.s.palette.drafts.len() == 1 && spy1.s.palette.drafts[0].id == "d1"
+
+    // Focused query field, Cmd+Delete.
+    let sh2 = ui.Window.headless(.Dark)
+    let spy2 = kt_drafts_spy(true, true)
+    let w2 = kt_open(spy2, mut sh2)
+    kt_focus(mut w2, mut spy2, mut sh2, fid_palette())
+    kt_key(mut w2, mut spy2, .Down, bare())
+    kt_key(mut w2, mut spy2, .Delete, chord())
+    assert spy2.s.palette.drafts.len() == 1 && spy2.s.palette.drafts[0].id == "d1"
+
+    // Unfocused query field, two local drafts.
+    let sh3 = ui.Window.headless(.Dark)
+    let spy3 = kt_drafts_spy(true, true)
+    let w3 = kt_open(spy3, mut sh3)
+    assert w3.eph.focus.is_none()
+    kt_key(mut w3, mut spy3, .Down, bare())
+    kt_key(mut w3, mut spy3, .Backspace, chord())
+    assert spy3.s.palette.drafts.len() == 1 && spy3.s.palette.drafts[0].id == "d1"
+
+    // Moving from a local draft onto a non-local draft in one poll does not delete the first.
+    let sh4 = ui.Window.headless(.Dark)
+    let spy4 = kt_drafts_spy(true, false)
+    let w4 = kt_open(spy4, mut sh4)
+    kt_focus(mut w4, mut spy4, mut sh4, fid_palette())
+    assert w4.eph.focus == fid_palette()
+    spy4.sent.clear()
+    kt_key(mut w4, mut spy4, .Down, bare())
+    kt_key(mut w4, mut spy4, .Backspace, chord())
+    assert spy4.s.palette.cursor == 1
+    assert spy4.s.palette.items[1].act is .DraftOpen { index: 1 }
+    assert spy4.sent.len() == 2 && spy4.sent[0] is .PaletteDown
+    assert spy4.sent[1] is .ReaderKey { act: .DraftDeleteFocused }
+    assert spy4.s.palette.drafts.len() == 2
+    assert spy4.s.palette.drafts[0].id == "d1" && spy4.s.palette.drafts[1].id == "d2"
+
+    // Moving from a non-local draft onto a local draft in one poll deletes the local draft
+    // (both focused via View.on_key and unfocused via modal View.key).
+    let sh5 = ui.Window.headless(.Dark)
+    let spy5 = kt_drafts_spy(false, true)
+    let w5 = kt_open(spy5, mut sh5)
+    kt_focus(mut w5, mut spy5, mut sh5, fid_palette())
+    kt_key(mut w5, mut spy5, .Down, bare())
+    kt_key(mut w5, mut spy5, .Backspace, chord())
+    assert spy5.s.palette.drafts.len() == 1 && spy5.s.palette.drafts[0].id == "d1"
+
+    let sh6 = ui.Window.headless(.Dark)
+    let spy6 = kt_drafts_spy(false, true)
+    let w6 = kt_open(spy6, mut sh6)
+    kt_key(mut w6, mut spy6, .Down, bare())
+    kt_key(mut w6, mut spy6, .Backspace, chord())
+    assert spy6.s.palette.drafts.len() == 1 && spy6.s.palette.drafts[0].id == "d1"
+
+    // Staying on a non-local draft leaves Cmd+Backspace to the focused query field.
+    let sh7 = ui.Window.headless(.Dark)
+    let spy7 = kt_drafts_spy(false, false)
+    spy7.s.palette.query.set("First")
+    palette_refresh(mut spy7.s)
+    let w7 = kt_open(spy7, mut sh7)
+    kt_focus(mut w7, mut spy7, mut sh7, fid_palette())
+    assert w7.eph.focus == fid_palette()
+    kt_key(mut w7, mut spy7, .End, bare())
+    spy7.sent.clear()
+    kt_key(mut w7, mut spy7, .Backspace, chord())
+    assert spy7.sent.len() == 1 && spy7.sent[0] is .PaletteEdit { .. }
+    assert spy7.s.palette.query.value == ""
+    assert spy7.s.palette.drafts.len() == 2
+    assert spy7.s.palette.drafts[0].id == "d1" && spy7.s.palette.drafts[1].id == "d2"
+
+    // Filtered Drafts where "Delete draft" ranks above A (local), B (remote), C (local):
+    // queued Down from A to B removes the leading "Delete draft" row, so cursor must follow
+    // B by DraftOpen index (not row position 2 -> C) and Cmd+Backspace must not delete C.
+    for focused in [true, false] {
+        let shf = ui.Window.headless(.Dark)
+        let spyf = KeySpy {}
+        spyf.s.palette.drafts = [
+            DraftRow { id: "a", account: "a1", subject: "A draft", local: true, revision: 1 }
+            DraftRow { id: "b", account: "a1", subject: "B draft", local: false, revision: 1 }
+            DraftRow { id: "c", account: "a1", subject: "C draft", local: true, revision: 1 }
+        ]
+        spyf.s.palette.open = true
+        spyf.s.palette.mode = PaletteMode.Drafts
+        spyf.s.palette.loading = false
+        spyf.s.palette.draft_focus = 0
+        spyf.s.palette.query.set("d")
+        palette_refresh(mut spyf.s)
+        assert spyf.s.palette.items.len() == 4
+        assert spyf.s.palette.items[0].act is .ReaderKey { act: .DraftDelete { index: 0 } }
+        assert spyf.s.palette.items[1].act is .DraftOpen { index: 0 }
+        assert spyf.s.palette.items[2].act is .DraftOpen { index: 1 }
+        assert spyf.s.palette.items[3].act is .DraftOpen { index: 2 }
+        spyf.s.palette.cursor = 1
+        let wf = kt_open(spyf, mut shf)
+        if focused {
+            kt_focus(mut wf, mut spyf, mut shf, fid_palette())
+            assert wf.eph.focus == fid_palette()
+        } else {
+            assert wf.eph.focus.is_none()
+        }
+        spyf.sent.clear()
+        kt_key(mut wf, mut spyf, .Down, bare())
+        kt_key(mut wf, mut spyf, .Backspace, chord())
+        assert spyf.sent.len() == 2 && spyf.sent[0] is .PaletteDown
+        assert spyf.sent[1] is .ReaderKey { act: .DraftDeleteFocused }
+        assert spyf.s.palette.cursor == 1
+        assert spyf.s.palette.items[1].act is .DraftOpen { index: 1 }
+        assert spyf.s.palette.draft_focus == 3
+        assert spyf.s.palette.drafts.len() == 3
+        assert spyf.s.palette.drafts[0].id == "a" && spyf.s.palette.drafts[1].id == "b" && spyf.s.palette.drafts[2].id == "c"
+    }
+}
+
+test "every blocking modal sets top_modal and dispatches Escape (and prefs dispatches Cmd+K)" {
+    let sh = ui.Window.headless(.Dark)
+    let spy = KeySpy {}
+    // Base view with floating notice does not set top_modal.
+    spy.s.say("Saved", .Quiet, "", .Nothing, 2000)
+    let w = kt_open(spy, mut sh)
+    assert w.routing.displayed.top_modal is .None
+
+    // Shortcuts guide.
+    spy.s.keys_open = true
+    kt_step(mut w, spy, mut sh)
+    assert w.routing.displayed.top_modal is .Some(_)
+    kt_key(mut w, mut spy, .Escape, bare())
+    assert !spy.s.keys_open
+
+    // Signature editor.
+    spy.s.signature.address = "a@example.com"
+    kt_step(mut w, spy, mut sh)
+    assert w.routing.displayed.top_modal is .Some(_)
+    kt_key(mut w, mut spy, .Escape, bare())
+    assert spy.s.signature.address == ""
+
+    // Contact card.
+    spy.s.contact_card.open = true
+    kt_step(mut w, spy, mut sh)
+    assert w.routing.displayed.top_modal is .Some(_)
+    kt_key(mut w, mut spy, .Escape, bare())
+    assert !spy.s.contact_card.open
+
+    // Link card.
+    spy.s.link = LinkCard { open: true, href: "https://example.com", host: "example.com" }
+    kt_step(mut w, spy, mut sh)
+    assert w.routing.displayed.top_modal is .Some(_)
+    kt_key(mut w, mut spy, .Escape, bare())
+    assert !spy.s.link.open
+
+    // Account setup.
+    spy.s.setup.open = true
+    kt_step(mut w, spy, mut sh)
+    assert w.routing.displayed.top_modal is .Some(_)
+    kt_key(mut w, mut spy, .Escape, bare())
+    assert !spy.s.setup.open
+
+    // Settings (Escape and Cmd+K).
+    spy.s.prefs_open = true
+    kt_step(mut w, spy, mut sh)
+    assert w.routing.displayed.top_modal is .Some(_)
+    kt_key(mut w, mut spy, .Char { ch: 'k' }, chord())
+    assert spy.s.palette.open && spy.s.prefs_open
+    // Close stacked palette first, then prefs.
+    kt_step(mut w, spy, mut sh)
+    kt_key(mut w, mut spy, .Escape, bare())
+    assert !spy.s.palette.open && spy.s.prefs_open
+    kt_step(mut w, spy, mut sh)
+    kt_key(mut w, mut spy, .Escape, bare())
+    assert !spy.s.prefs_open
+
+    // Message headers sheet (with a message -> modal; with 0 messages -> root fallback).
+    spy.s.reader.open = true
+    spy.s.reader.headers_open = true
+    spy.s.reader.messages = [Message { id: "m1", from_address: "a@example.com" }]
+    kt_step(mut w, spy, mut sh)
+    assert w.routing.displayed.top_modal is .Some(_)
+    kt_key(mut w, mut spy, .Escape, bare())
+    assert !spy.s.reader.headers_open
+
+    spy.s.reader.headers_open = true
+    spy.s.reader.messages.clear()
+    kt_step(mut w, spy, mut sh)
+    assert w.routing.displayed.top_modal is .None
+    kt_key(mut w, mut spy, .Escape, bare())
+    assert !spy.s.reader.headers_open
+    spy.s.reader.open = false
+
+    // Folders drawer.
+    spy.s.folders_open = true
+    kt_step(mut w, spy, mut sh)
+    assert w.routing.displayed.top_modal is .Some(_)
+    kt_key(mut w, mut spy, .Escape, bare())
+    assert !spy.s.folders_open
+}
+
+test "stacked modals only fire the topmost modal binding" {
+    let sh = ui.Window.headless(.Dark)
+    let spy = KeySpy {}
+    // palette + keys_open -> only keys_open closes.
+    red_palette(mut spy.s, .Commands)
+    spy.s.keys_open = true
+    let w = kt_open(spy, mut sh)
+    assert w.routing.displayed.top_modal is .Some(_)
+    spy.sent.clear()
+    kt_key(mut w, mut spy, .Escape, bare())
+    assert spy.sent.len() == 1 && spy.sent[0] is .Shortcuts
+    assert !spy.s.keys_open && spy.s.palette.open
+
+    // prefs_open + signature -> only signature closes.
+    spy.s.palette.open = false
+    spy.s.prefs_open = true
+    spy.s.signature.address = "a@example.com"
+    kt_step(mut w, spy, mut sh)
+    spy.sent.clear()
+    kt_key(mut w, mut spy, .Escape, bare())
+    assert spy.sent.len() == 1 && spy.sent[0] is .SignatureDone { keep: false }
+    assert spy.s.signature.address == "" && spy.s.prefs_open
+
+    // draft.open + folders_open (Compose -> Cmd+K -> "Go to folders"):
+    // Folders owns the keys; Cmd+Return must not send and Escape closes only the drawer.
+    spy.s.prefs_open = false
+    spy.s.draft.open = true
+    spy.s.folders_open = true
+    kt_step(mut w, spy, mut sh)
+    assert w.routing.displayed.top_modal is .Some(_)
+    spy.sent.clear()
+    kt_key(mut w, mut spy, .Enter, chord())
+    assert spy.sent.len() == 0
+    kt_key(mut w, mut spy, .Escape, bare())
+    assert spy.sent.len() == 1 && spy.sent[0] is .ToggleFolders
+    assert !spy.s.folders_open && spy.s.draft.open
+    spy.s.draft.open = false
+
+    // signature + palette -> palette is drawn on top, so Escape closes palette (not signature)
+    // and Cmd+S does not save/close signature.
+    spy.s.signature.address = "a@example.com"
+    red_palette(mut spy.s, .Commands)
+    kt_step(mut w, spy, mut sh)
+    spy.sent.clear()
+    kt_key(mut w, mut spy, .Char { ch: 's' }, chord())
+    assert spy.sent.len() == 0
+    kt_key(mut w, mut spy, .Escape, bare())
+    assert spy.sent.len() == 1 && spy.sent[0] is .PaletteClose
+    assert !spy.s.palette.open && spy.s.signature.address == "a@example.com"
+    spy.s.signature.address = ""
+
+    // contact_card + setup -> setup is drawn on top.
+    spy.s.contact_card.open = true
+    spy.s.setup.open = true
+    kt_step(mut w, spy, mut sh)
+    spy.sent.clear()
+    kt_key(mut w, mut spy, .Escape, bare())
+    assert spy.sent.len() == 1 && spy.sent[0] is .SetupClose
+    assert !spy.s.setup.open && spy.s.contact_card.open
+
+    // contact_card + prefs -> prefs is drawn on top.
+    spy.s.prefs_open = true
+    kt_step(mut w, spy, mut sh)
+    spy.sent.clear()
+    kt_key(mut w, mut spy, .Escape, bare())
+    assert spy.sent.len() == 1 && spy.sent[0] is .PrefsClose
+    assert !spy.s.prefs_open && spy.s.contact_card.open
+    spy.s.contact_card.open = false
+
+    // link + setup -> setup is drawn on top; Cmd+C must not copy the hidden link.
+    spy.s.link = LinkCard { open: true, href: "https://example.com", host: "example.com" }
+    spy.s.setup.open = true
+    kt_step(mut w, spy, mut sh)
+    spy.sent.clear()
+    kt_key(mut w, mut spy, .Char { ch: 'c' }, chord())
+    assert spy.sent.len() == 0
+    kt_key(mut w, mut spy, .Escape, bare())
+    assert spy.sent.len() == 1 && spy.sent[0] is .SetupClose
+    assert !spy.s.setup.open && spy.s.link.open
+
+    // link + prefs -> prefs is drawn on top; Cmd+C must not copy the hidden link.
+    spy.s.prefs_open = true
+    kt_step(mut w, spy, mut sh)
+    spy.sent.clear()
+    kt_key(mut w, mut spy, .Char { ch: 'c' }, chord())
+    assert spy.sent.len() == 0
+    kt_key(mut w, mut spy, .Escape, bare())
+    assert spy.sent.len() == 1 && spy.sent[0] is .PrefsClose
+    assert !spy.s.prefs_open && spy.s.link.open
+}
+
+test "all three layouts dispatch palette and prefs Escape above top_modal" {
+    for layout in UI_SKINS {
+        let sh = ui.Window.headless(.Dark)
+        let spy = KeySpy {}
+        spy.s.prefs.layout = layout
+        red_palette(mut spy.s, .Commands)
+        let w = kt_open(spy, mut sh)
+        assert w.routing.displayed.top_modal is .Some(_)
+        kt_key(mut w, mut spy, .Escape, bare())
+        assert !spy.s.palette.open
+
+        spy.s.prefs_open = true
+        kt_step(mut w, spy, mut sh)
+        assert w.routing.displayed.top_modal is .Some(_)
+        kt_key(mut w, mut spy, .Escape, bare())
+        assert !spy.s.prefs_open
+    }
+}

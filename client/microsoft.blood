@@ -190,17 +190,14 @@ fn microsoft_connect(mut db: sqlite.Db, mut logins: Vec<SignIn>, move entry: Mic
         smtp_oauth: can_send,
         send: can_send, write: true
     }
-    // The pull signs in the same way before it registers this login. The existing session
-    // remains usable on a refusal or failed pull.
+    // ms_imap_verify already authenticated above; register the account in SQLite without re-authing.
     try {
-        let _ = transfer_mail(mut db, login, true)?
+        register_verified_sign_in(mut db, login)?
     } catch {
-        provider.ProviderError.Authorization => return microsoft_error("MsIdentity")
-        provider.ProviderError.Tls => return microsoft_error("Tls")
         sqlite.SqliteError { .. } => return microsoft_error("Storage")
         post.Fault { .. } => return microsoft_error("Stale")
-        _ => return microsoft_error("Offline")
     }
+    let saved = true
     if profile_dir != "" {
         let stored = StoredSecret {
             kind: "microsoft", account: account.clone(), secret: login.secret.clone(),
@@ -213,10 +210,13 @@ fn microsoft_connect(mut db: sqlite.Db, mut logins: Vec<SignIn>, move entry: Mic
             client_id: entry.app.clone(), send: can_send, write: true,
         }
         if kc_save(profile_dir, stored.clone()) {
-            let _ = kc_meta_put(mut db, stored, address, tenant, wall_ms()) catch { _ => () }
+            saved = try { kc_meta_put(mut db, stored, address, tenant, wall_ms())?; true } catch { _ => false }
+        } else {
+            saved = false
         }
     }
     if slot == logins.len() { logins.push(move login) } else { logins[slot] = move login }
     let sending = if can_send { account.clone() } else { "" }
-    "{\"ok\":\"Configured\",\"microsoft\":true,\"reading\":${std.json.encode(account)},\"sending\":${std.json.encode(sending)}}"
+    let sf = if saved { "" } else { ",\"saved\":false" }
+    "{\"ok\":\"Configured\",\"microsoft\":true,\"reading\":${std.json.encode(account)},\"sending\":${std.json.encode(sending)}${sf}}"
 }

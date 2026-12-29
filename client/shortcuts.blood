@@ -179,6 +179,7 @@ fn draw_shortcuts(s: Shell, k: Look, mut v: ui.View<Act>) {
     paper.v_style(mut v, sheet_style(k))
     v.describe_dialog()
     v.describe(0, "Keyboard shortcuts")
+    draw_modal_keys(s, .Shortcuts, mut v)
     let title = v.open_row("title", ui.Box { w: .Fill, h: .Fixed(58.0), gap: 0.0, align: .Center })
     paper.v_pad(mut v, insets(24.0, 0.0, 24.0, 0.0))
     label(mut v, "heading", "Keyboard shortcuts", font(17.0, ui.FACE_SEMIBOLD), k.text)

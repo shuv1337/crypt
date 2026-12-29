@@ -34,6 +34,7 @@ pub struct ImapSession {
     stage: ImapState = .Greeting
     caps: Vec<str> = []
     quick: bool = false
+    identified: bool = false
     upgrade: bool = false
     selected: ImapMailbox = ImapMailbox {}
     serial: u64 = 0
@@ -50,6 +51,12 @@ pub struct ImapSession {
 /// greeting, until STARTTLS has completed (`starttls`, then `tls_established`).
 pub fn ImapSession.new(limits: ImapLimits, secure: bool) -> ImapSession {
     ImapSession { limits, decoder: ImapDecoder.new(limits), secure }
+}
+
+/// A session on a transport the server's STARTTLS has just been answered on and TLS verified:
+/// no second greeting comes, and nothing said before TLS is kept.
+pub fn ImapSession.after_starttls(limits: ImapLimits) -> ImapSession {
+    ImapSession { limits, decoder: ImapDecoder.new(limits), secure: true, stage: .NotAuthenticated }
 }
 
 pub fn ImapSession.state(s: ImapSession) -> ImapState {
@@ -75,6 +82,10 @@ pub fn ImapSession.has_capability(s: ImapSession, name: str) -> bool {
 
 pub fn ImapSession.qresync(s: ImapSession) -> bool {
     s.quick
+}
+
+pub fn ImapSession.identified(s: ImapSession) -> bool {
+    s.identified
 }
 
 pub fn ImapSession.mailbox(s: ImapSession) -> Option<ImapMailbox> {
@@ -110,6 +121,7 @@ pub fn ImapSession.tls_established(mut s: ImapSession) fails { ProviderError } {
     s.decoder = ImapDecoder.new(s.limits)
     s.caps.clear()
     s.quick = false
+    s.identified = false
     s.upgrade = false
     s.secure = true
     s.stage = .NotAuthenticated
@@ -232,6 +244,13 @@ pub fn ImapSession.login(mut s: ImapSession, user: str, secret: str) fails { Pro
     s.out.push_bytes(b"\r\n")
     s.taken = false
     s.pending = .Some(cmd)
+}
+
+/// Send RFC 2971 `ID` with a validated client parameter list.
+pub fn ImapSession.id(mut s: ImapSession, client: ImapClientId) fails { ProviderError } {
+    imapc_signed_in(s)?
+    if !s.secure { fail .Tls }
+    imapc_command(mut s, .Id, "ID ${client.params}")
 }
 
 pub fn ImapSession.enable(mut s: ImapSession, qresync: bool) fails { ProviderError } {
@@ -522,6 +541,7 @@ fn imapc_finish(mut s: ImapSession, move cmd: ImapcPending) {
                 if !(done.code is .Capability(_)) { s.caps.clear() }
             }
         },
+        .Id => s.identified = true,
         .StartTls => s.upgrade = done.status == .Ok,
         .Logout => s.stage = .Closed,
         _ => (),
@@ -588,6 +608,7 @@ fn imapc_reply(mut s: ImapSession, move response: ImapResponse) fails { Provider
             if imap_has_flag(caps, "QRESYNC") { s.quick = true }
             return
         },
+        .Id => return,
         .Exists(n) => {
             if !imapc_active(s, .Select) {
                 if s.stage == .Selected { s.selected.exists = n }

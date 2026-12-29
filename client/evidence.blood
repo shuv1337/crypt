@@ -41,7 +41,7 @@ priv fn evidence_google(login: SignIn, plan: post.EvidencePlan, by: u64) -> Vec<
 /// there. The mailbox must still be in the UIDVALIDITY those UIDs belong to.
 priv fn evidence_imap(login: SignIn, plan: post.EvidencePlan, by: u64) -> Vec<post.EvidenceSeen>
     needs { provider.MailWire, std.sys.Clock } fails { post.Fault, provider.ProviderError } {
-    let server = provider.MailServer { host: login.host.clone(), port: login.port }
+    let server = login_server(login)
     let auth = login_auth(login.username, login.secret, login.oauth)
     let link = provider.imap_open(server, auth, evidence_limits(), provider.ImapLimits {})?
     defer provider.ImapLink.close(move link)
@@ -90,7 +90,7 @@ fn probe_evidence(mut db: sqlite.Db, login: SignIn, args: std.json.Value) -> str
     let gmail = plan.kind == post.RemoteKind.Gmail
     if gmail != (login.kind == "gmail") || !plan.address.eq_ignore_ascii_case(login.address) { fail post.invalid() }
     if !gmail && (!plan.imap.host.eq_ignore_ascii_case(login.host) || plan.imap.port != login.port.to_u32() ||
-            plan.imap.user != login.username || !(plan.imap.security is .Tls)) { fail post.invalid() }
+            plan.imap.user != login.username || plan.imap.security != imap_security(login.host, login.port)) { fail post.invalid() }
     let by = provider.wire_deadline(std.sys.Clock.now(), 30000)
     let seen = try {
         if gmail { evidence_google(login, plan, by)? } else { evidence_imap(login, plan, by)? }

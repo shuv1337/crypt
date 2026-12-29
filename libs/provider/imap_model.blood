@@ -118,6 +118,8 @@ pub enum ImapResponse {
     Status { status: ImapStatus, code: ImapCode, text: str }
     Capability { caps: Vec<str> }
     Enabled { caps: Vec<str> }
+    /// RFC 2971 "* ID NIL" or "* ID (...)".
+    Id
     Exists { count: u32 }
     Recent { count: u32 }
     Expunge { seq: u32 }
@@ -183,6 +185,8 @@ pub enum ImapCommandKind {
     Capability
     StartTls
     Authenticate
+    /// RFC 2971 ID.
+    Id
     Enable
     List
     Select
@@ -198,6 +202,70 @@ pub enum ImapCommandKind {
     /// RFC 2177 IDLE.
     Idle
     Logout
+}
+
+/// RFC 2971 Section 3.1 bounds on `ID` parameter lists.
+pub const IMAP_ID_MAX_FIELD: u64 = 30
+pub const IMAP_ID_MAX_VALUE: u64 = 1024
+pub const IMAP_ID_MAX_PAIRS: u64 = 30
+
+/// Client version reported in RFC 2971 `ID` (keep in sync with `VERSION`).
+pub const IMAP_CLIENT_VERSION: str = "0.3.3"
+
+/// One RFC 2971 `ID` field-value pair to validate via `ImapClientId.from_pairs`.
+@derive(Eq, Show)
+pub struct ImapIdPair {
+    field: str
+    value: str
+}
+
+/// A validated, wire-ready RFC 2971 `ID` parameter list (`("name" "Crypt" ...)`).
+/// Every field and value is encoded as an RFC 3501 quoted string and checked against RFC 2971
+/// Section 3.1 bounds (non-empty, at most 30-byte field, 1024-byte value, and 30 pairs).
+@derive(Eq, Show)
+pub struct ImapClientId {
+    priv params: str
+}
+
+/// Validate and encode `pairs` as an RFC 2971 `id_params_list` of quoted strings.
+pub fn ImapClientId.from_pairs(pairs: Vec<ImapIdPair>) -> ImapClientId fails { ProviderError } {
+    if pairs.len() == 0 { fail .Protocol }
+    if pairs.len() > IMAP_ID_MAX_PAIRS { fail .Limit }
+    let out: str = "("
+    for i in 0..pairs.len() {
+        if pairs[i].field.len() == 0 || pairs[i].value.len() == 0 { fail .Protocol }
+        if pairs[i].field.len() > IMAP_ID_MAX_FIELD || pairs[i].value.len() > IMAP_ID_MAX_VALUE { fail .Limit }
+        for j in 0..i {
+            if pairs[j].field.eq_ignore_ascii_case(pairs[i].field) { fail .Protocol }
+        }
+        let .Some(qf) = imap_quoted(pairs[i].field) else { fail .Protocol }
+        let .Some(qv) = imap_quoted(pairs[i].value) else { fail .Protocol }
+        if i > 0 { out.push(" ") }
+        out.push(qf)
+        out.push(" ")
+        out.push(qv)
+    }
+    out.push(")")
+    ImapClientId { params: out }
+}
+
+/// Minimal client identification carrying only `name`, `version` and `vendor`.
+pub fn ImapClientId.new(name: str, version: str, vendor: str) -> ImapClientId fails { ProviderError } {
+    ImapClientId.from_pairs([
+        ImapIdPair { field: "name", value: name.clone() },
+        ImapIdPair { field: "version", value: version.clone() },
+        ImapIdPair { field: "vendor", value: vendor.clone() },
+    ])?
+}
+
+/// Crypt's default privacy-minimal RFC 2971 client identity.
+pub fn ImapClientId.crypt() -> ImapClientId fails { ProviderError } {
+    ImapClientId.new("Crypt", IMAP_CLIENT_VERSION, "Anomaly")?
+}
+
+/// The validated RFC 2971 `id_params_list` text (for example `("name" "Crypt" ...)`).
+pub fn ImapClientId.text(id: ImapClientId) -> str {
+    id.params.clone()
 }
 
 /// Outcome of one RFC 2177 IDLE wait slice (`ImapLink.idle_poll`).
@@ -312,10 +380,11 @@ pub fn imap_seen(fetch: ImapFetch) -> Option<ImapSeen> {
 }
 
 /// Whether `flag` may be stored for good in this mailbox: selected read-write, UIDs that
-/// persist, and the flag (or "\\*") among its PERMANENTFLAGS.
+/// persist, and the flag among its PERMANENTFLAGS (or "\\*" for non-system custom keywords).
 pub fn imap_can_store(mailbox: ImapMailbox, flag: str) -> bool {
+    let is_system = flag.starts_with("\\")
     !mailbox.read_only && !mailbox.uid_not_sticky
-        && (imap_has_flag(mailbox.permanent_flags, flag) || imap_has_flag(mailbox.permanent_flags, "\\*"))
+        && (imap_has_flag(mailbox.permanent_flags, flag) || (!is_system && imap_has_flag(mailbox.permanent_flags, "\\*")))
 }
 
 /// Durable IMAP progress for one mailbox, kept by the caller as the text "validity:high:modseq".

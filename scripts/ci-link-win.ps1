@@ -126,7 +126,7 @@ try {
     [IO.File]::WriteAllText($rsp, (($rspLines -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
 
     $winLibs = @(
-        'kernel32.lib', 'synchronization.lib', 'bcrypt.lib', 'ws2_32.lib', 'secur32.lib',
+        'kernel32.lib', 'synchronization.lib', 'bcrypt.lib', 'ws2_32.lib', 'secur32.lib', 'crypt32.lib',
         'comdlg32.lib', 'shell32.lib', 'user32.lib', 'gdi32.lib', 'ole32.lib', 'oleaut32.lib',
         'advapi32.lib', 'd3d12.lib', 'dxgi.lib', 'dwrite.lib', 'dcomp.lib', 'dwmapi.lib',
         'imm32.lib', 'dxguid.lib',

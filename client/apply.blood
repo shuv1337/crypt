@@ -30,7 +30,29 @@ fn mutation(op: post.Intent, imap: bool) -> Option<provider.Mutation> {
 
 fn finish_change(mut db: sqlite.Db, op: post.Intent, outcome: post.IntentOutcome, moved: post.Moved, mut result: Transfer) -> bool
     needs { sqlite.SqliteSys, std.sys.Clock } fails { sqlite.SqliteError, post.Fault } {
-    let _ = post.intents_settle(mut db, op.id, op.attempt, outcome, moved, wall_ms())?
+    let now = wall_ms()
+    let tries: u64 = 0
+    loop {
+        let step: SettleRetry = try {
+            let _ = post.intents_settle(mut db, op.id, op.attempt, outcome, moved, now)?
+            .Done
+        } catch {
+            sqlite.SqliteError { kind, extended, offset, message } => {
+                let e = sqlite.SqliteError { kind, extended, offset, message: message.clone() }
+                if !bridge_is_busy(kind) { fail e }
+                .SqlBusy { err: e }
+            }
+            post.Fault { kind: .Busy, .. } => .FaultBusy { err: post.Fault { kind: .Busy } }
+            _ => ?
+        }
+        match move step {
+            .Done => break
+            .SqlBusy { err } => if tries >= SETTLE_BUSY_RETRIES { fail err }
+            .FaultBusy { err } => if tries >= SETTLE_BUSY_RETRIES { fail err }
+        }
+        tries += 1
+        settle_busy_pause(tries)
+    }
     if outcome is .Changed | .Unchanged {
         result.applied += 1
         return result.change_limit == 0 || result.applied < result.change_limit

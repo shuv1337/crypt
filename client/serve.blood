@@ -43,8 +43,9 @@ priv fn service_command(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: A
 /// Recording the intent first matters: a crash after committing the command
 /// but before recording its reply must return Stale rather than run it again.
 fn service_result(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoSync, mut compat: ApiCompat,
-                       profile_dir: str, demo: bool, mut run: ServiceCheck, mut probe: provider.GmailLink, ask: depot.Ask) -> depot.Reply
+                       profile_dir: str, demo: bool, mut run: ServiceCheck, mut probe: provider.GmailLink, ask: depot.Ask, mut replayed: bool) -> depot.Reply
     needs { NativeKeychain, provider.MailWire, std.sys.Clock, sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    replayed = false
     if ask.resume != 0 { return check_resume(mut db, logins, mut run, mut probe, ask)? }
     if ask.command == "" { return depot.Reply { result: "" } }
     if ask.key == "" { return service_command(mut db, mut logins, mut sched, mut compat, profile_dir, demo, mut run, ask, "")? }
@@ -56,14 +57,24 @@ fn service_result(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoSyn
     post.exec(mut db, "INSERT OR IGNORE INTO service_requests(intent, at_ms) VALUES(?1, ?2)",
         [.Text(key.clone()), .UInt(now)])?
     if post.get_int(mut db, "SELECT changes()", [])? == 0 {
+        replayed = true
         let prior = post.find_text(mut db, "SELECT answer FROM service_requests WHERE intent = ?1", [.Text(key)])?
         return depot.Reply { result: prior ?? "{\"err\":\"Stale\"}" }
     }
-    let reply = service_command(mut db, mut logins, mut sched, mut compat, profile_dir, demo, mut run, ask, key)?
-    // A large response needn't be duplicated in the profile. Retain its
-    // marker so a reconnecting client knows to read the current state.
-    // A pending diagnostic completes its receipt after the last step.
-    if reply.result != "" && reply.result.len() <= 1_048_576 {
+    let reply = try {
+        service_command(mut db, mut logins, mut sched, mut compat, profile_dir, demo, mut run, ask, key.clone())?
+    } catch {
+        err => {
+            if bridge_is_busy(err.kind) {
+                let _ = try post.exec(mut db, "DELETE FROM service_requests WHERE intent = ?1", [.Text(key)])
+            }
+            fail err
+        }
+    }
+    // Do not poison an idempotency key with a transient Busy refusal.
+    if reply.result == "{\"err\":\"Busy\"}" {
+        let _ = try post.exec(mut db, "DELETE FROM service_requests WHERE intent = ?1", [.Text(key)])
+    } else if reply.result != "" && reply.result.len() <= 1_048_576 {
         try {
             post.exec(mut db, "UPDATE service_requests SET answer = ?2 WHERE intent = ?1",
                 [.Text(key), .Text(reply.result.clone())])?
@@ -148,8 +159,9 @@ priv fn server_owner(path: str, demo: bool, auto_online: bool, offline: bool, in
             let turn = autosync_tick(mut db, mut logins, mut sched, profile_dir, wall_ms())?
             tick_changed = turn.changed
         }
-        let reply = service_result(mut db, mut logins, mut sched, mut compat, profile_dir, demo, mut run, mut probe, command)?
-        if !demo { kc_on_command_done(mut db, profile_dir, command.command, reply.result) }
+        let replayed = false
+        let reply = service_result(mut db, mut logins, mut sched, mut compat, profile_dir, demo, mut run, mut probe, command, mut replayed)?
+        if !demo && !replayed { kc_on_command_done(mut db, profile_dir, command.command, reply.result) }
         let _ = idle_drain(idle_ev, mut sched, wall_ms())
         let end_path = post.path_state(db)
         idle_reconcile(mut idle_state, idle_ctl, logins, sched.enabled && !demo && !offline && !end_path.offline() && !end_path.limited())
@@ -345,6 +357,8 @@ priv fn bind_mail(profile_dir: str, grant: str, port: u16, hooks_port: u16, want
         } else {
             std.sys.Stdio.eprintln("Crypt web UI (demo): ${url}/ (access key: ${grant})")
         }
+    } else if profile_dir.len() == 0 {
+        std.sys.Stdio.eprintln("Crypt demo service: ${url} (access key: ${grant})")
     }
     if hooks_url.len() > 0 {
         std.sys.Stdio.eprintln("Crypt hooks listener: ${hooks_url} (hooks-only; /api/* is not exposed here)")
@@ -400,6 +414,10 @@ pub fn run_server(path: str, demo: bool, logins: Vec<SignIn>, auto_online: bool,
                   web_dir: str, no_web: bool, allow_hosts: Vec<str>,
                   hooks: bool, hooks_port: u16, tunnel: bool, tunnel_profile: str) -> u8
     needs { NativeKeychain, provider.NativeMail, MailWake, std.sys.Env, std.sys.Fs, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.sys.Signals } {
+    if !pool_has_worker_headroom() {
+        std.sys.Stdio.eprintln("Not enough OS threads available to start the service worker (Linux cgroup pids.max must be at least 8).")
+        return 1
+    }
     let resolved_web = resolve_web_dir(web_dir, no_web)
     if !no_web && web_dir.len() > 0 && resolved_web.len() == 0 {
         std.sys.Stdio.eprintln("Web UI directory is missing index.html: ${web_dir}")
@@ -417,6 +435,10 @@ pub fn run_server(path: str, demo: bool, logins: Vec<SignIn>, auto_online: bool,
             return 2
         }
         ot_bin = found
+    }
+    if demo && (hooks || hooks_port != 0) {
+        std.sys.Stdio.eprintln("--hooks and --hooks-port cannot be used with --demo.")
+        return 2
     }
     let eff_hooks_port = hooks_port
     if tunnel && eff_hooks_port == 0 && profile_dir.len() > 0 {
@@ -440,7 +462,8 @@ pub fn run_server(path: str, demo: bool, logins: Vec<SignIn>, auto_online: bool,
         let .Some(fresh) = svc_new_secret() else { return 2 }
         fresh
     }
-    if profile_dir.len() > 0 { svc_remove_left(profile_dir) }
+    let reg_dir = if demo { "" } else { profile_dir.clone() }
+    if reg_dir.len() > 0 { svc_remove_left(reg_dir) }
     let commands = std.sync.Channel.new<depot.Ask>(1)
     let answers = std.sync.Channel.new<depot.Reply>(1)
     let idle_ctl_ch = std.sync.Channel.new<IdleCtl>(16)
@@ -456,16 +479,11 @@ pub fn run_server(path: str, demo: bool, logins: Vec<SignIn>, auto_online: bool,
     let idle_mail_tx = idle_mail_ch.sink()
     let nudge_tx = nudge_ch.sink()
     let run_idle = !demo && !offline
-    let hooks_dir = if hooks || want_hooks_listener { profile_dir.clone() } else { "" }
+    let hooks_dir = if (hooks || want_hooks_listener) && reg_dir.len() > 0 { reg_dir.clone() } else { "" }
     let code: u8 = scope(max_concurrency = 4) {
         let store = fork {
             provide { provider.NativeMailWire } {
                 try { server_owner(path, demo, auto_online, offline, logins, hooks_dir, commands, tx, idle_ctl_tx, idle_ev_ch)? } catch { sqlite.SqliteError { .. } => () }
-            }
-        }
-        let idler = fork {
-            if run_idle {
-                idle_supervisor(idle_ctl_ch, idle_ev_tx, idle_mail_tx, nudge_tx, 0u64)
             }
         }
         let sig_task = fork {
@@ -488,8 +506,13 @@ pub fn run_server(path: str, demo: bool, logins: Vec<SignIn>, auto_online: bool,
                 .None => ()
             }
         }
+        let idler = fork {
+            if run_idle {
+                idle_supervisor(idle_ctl_ch, idle_ev_tx, idle_mail_tx, nudge_tx, 0u64)
+            }
+        }
         let status = try {
-            bind_mail(profile_dir, grant, port, eff_hooks_port, want_hooks_listener, ot_bin, tunnel_profile, mut web, nudge_ch, requests, answers)?
+            bind_mail(reg_dir, grant, port, eff_hooks_port, want_hooks_listener, ot_bin, tunnel_profile, mut web, nudge_ch, requests, answers)?
         } catch { std.sys.IoError { .. } => 1u8 }
         idle_ctl_tx.close()
         idle_ev_ch.close()

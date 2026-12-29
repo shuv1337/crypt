@@ -17,7 +17,7 @@ fn check_step(mut db: sqlite.Db, login: SignIn) -> str
         total = all
         unread = fresh
     } else {
-        let server = provider.MailServer { host: login.host.clone(), port: login.port }
+        let server = login_server(login)
         let auth = login_auth(login.username, login.secret, login.oauth)
         let link = provider.imap_open(server, auth, provider.WireLimits {}, provider.ImapLimits {})?
         defer provider.ImapLink.close(move link)
@@ -84,7 +84,7 @@ fn check_smtp(mut db: sqlite.Db, login: SignIn, args: std.json.Value) -> str
     let user = post.opt_text(args, "user")? ?? login.username.clone()
     if !(post.field(args, "password") is .Null) || !host.eq_ignore_ascii_case(login.smtp_host) ||
         post.want_uint(args, "port")? != login.smtp_port.to_u64() ||
-        post.want_text(args, "tls")? != (if login.smtp_port == provider.MS_SMTP_PORT { "StartTls" } else { "Implicit" }) || user != login.smtp_username {
+        post.want_text(args, "tls")? != (if provider.smtp_starttls(login.smtp_host, login.smtp_port) { "StartTls" } else { "Implicit" }) || user != login.smtp_username {
         fail post.invalid()
     }
     if post.want_bool(args, "append")? { fail post.bad_request("providerActionUnsupported") }
@@ -96,11 +96,11 @@ fn check_smtp(mut db: sqlite.Db, login: SignIn, args: std.json.Value) -> str
         if !matched { fail post.invalid() }
     }
     register_login(mut db, login, false)?
-    let server = provider.MailServer { host: login.smtp_host.clone(), port: login.smtp_port }
+    let server = login_smtp_server(login)
     let auth = login_auth(login.smtp_username, login.smtp_secret, login.smtp_oauth)
     if microsoft_smtp_endpoint(login.smtp_host, login.smtp_port) && login.smtp_oauth {
         provider.ms_smtp_verify(login.smtp_username, login.smtp_secret, provider.WireLimits { total_ms: 30000 })?
-    } else if login.smtp_port == provider.MS_SMTP_PORT {
+    } else if provider.smtp_starttls(login.smtp_host, login.smtp_port) {
         provider.smtp_check_starttls(server, auth, provider.WireLimits { total_ms: 30000 })?
     } else {
         provider.smtp_check(server, auth, provider.WireLimits { total_ms: 30000 })?

@@ -135,7 +135,8 @@ fn fgv_head(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics, i: u64, r: Row, 
     let fill = fgv_fill(s, k, i)
     let subject = if r.subject.len() == 0 { "(No subject)" } else { r.subject }
     let unread_w: f32 = if g.unread > 0 { pane_guess_w(fgv_unread_words(g), PT_META) + PANE_GAP } else { 0.0 }
-    let room = m.list.w - TEXT_X - END_X - who_w - TIME_W - 2.0 * PANE_GAP - unread_w
+    let time_w = time_col_w(mut v)
+    let room = m.list.w - TEXT_X - END_X - who_w - time_w - 2.0 * PANE_GAP - unread_w
     let roomy = r.preview.len() > 0 && pane_guess_w(subject, PT_ROW) + PANE_GAP + PANE_PREVIEW <= room
     let box = v.open_stack("row", ui.Box { w: .Fill, h: .Fixed(h) })
     paper.v_pad(mut v, insets(ROW_INSET, 0.0, ROW_INSET, 0.0))
@@ -161,7 +162,7 @@ fn fgv_head(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics, i: u64, r: Row, 
         }
     }
     fgv_unread(mut v, k, g)
-    line(mut v, "when", r.when, .Fixed(TIME_W), PANE_META_LH, font_end(PT_META, ui.FACE_REGULAR), k.muted)
+    line(mut v, "when", r.when, .Fixed(time_w), PANE_META_LH, font_end(PT_META, ui.FACE_REGULAR), k.muted)
     v.end(move c)
     v.end(move box)
 }
@@ -208,7 +209,8 @@ fn fgv_head_two(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics, i: u64, r: R
 fn fgv_member(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics, i: u64, r: Row, h: f32) {
     let fill = triage_fill(s, k, i, r)
     let subject = if r.subject.len() == 0 { "(No subject)" } else { r.subject }
-    let room = m.list.w - TEXT_X - FGV_INDENT - END_X - TIME_W - PANE_GAP - pane_marks_w(r)
+    let time_w = time_col_w(mut v)
+    let room = m.list.w - TEXT_X - FGV_INDENT - END_X - time_w - PANE_GAP - pane_marks_w(r)
     let roomy = r.preview.len() > 0 && pane_guess_w(subject, PT_ROW) + PANE_GAP + PANE_PREVIEW <= room
     let box = v.open_stack("row", ui.Box { w: .Fill, h: .Fixed(h) })
     paper.v_pad(mut v, insets(ROW_INSET, 0.0, ROW_INSET, 0.0))
@@ -235,7 +237,7 @@ fn fgv_member(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics, i: u64, r: Row
         line(mut v, "subject", subject, .Fill, PANE_ROW_LH, f, k.body)
     }
     pane_marks(mut v, k, r)
-    line(mut v, "when", r.when, .Fixed(TIME_W), PANE_META_LH, font_end(PT_META, ui.FACE_REGULAR), k.muted)
+    line(mut v, "when", r.when, .Fixed(time_w), PANE_META_LH, font_end(PT_META, ui.FACE_REGULAR), k.muted)
     v.end(move c)
     triage_check(mut v, s, k, i, r, h)
     v.end(move box)

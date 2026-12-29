@@ -29,9 +29,9 @@ fn register_login(mut db: sqlite.Db, login: SignIn, pull: bool)
         account: id.clone(), kind: if imap { .Imap } else { .Gmail }, address: login.address.clone()
     }
     if imap {
-        remote.imap = post.Endpoint { host: login.host.clone(), port: login.port.to_u32(), user: login.username.clone() }
+        remote.imap = post.Endpoint { host: login.host.clone(), port: login.port.to_u32(), security: imap_security(login.host, login.port), user: login.username.clone() }
         if login.send {
-            let smtp_sec = if login.smtp_port == provider.MS_SMTP_PORT { post.Security.StartTls } else { post.Security.Tls }
+            let smtp_sec = smtp_security(login.smtp_host, login.smtp_port)
             remote.smtp = post.Endpoint { host: login.smtp_host.clone(), port: login.smtp_port.to_u32(), security: smtp_sec, user: login.smtp_username.clone() }
         }
     }
@@ -40,8 +40,8 @@ fn register_login(mut db: sqlite.Db, login: SignIn, pull: bool)
         // A flush cannot create an account or silently reroute queued mail.
         if imap {
             if !old.imap.host.eq_ignore_ascii_case(login.host) || old.imap.port != login.port.to_u32() ||
-                old.imap.user != login.username || !(old.imap.security is .Tls) { fail post.invalid() }
-            let want_sec = if login.smtp_port == provider.MS_SMTP_PORT { post.Security.StartTls } else { post.Security.Tls }
+                old.imap.user != login.username || old.imap.security != imap_security(login.host, login.port) { fail post.invalid() }
+            let want_sec = smtp_security(login.smtp_host, login.smtp_port)
             if login.send && (!pull || old.smtp.host != "") &&
                 (!old.smtp.host.eq_ignore_ascii_case(login.smtp_host) || old.smtp.port != login.smtp_port.to_u32() ||
                  old.smtp.user != login.smtp_username || old.smtp.security != want_sec) { fail post.invalid() }
@@ -172,7 +172,7 @@ priv fn exchange_mail(mut db: sqlite.Db, login: SignIn, pull: bool, pick: Option
         }
     } else {
         if pull || login.write {
-            let server = provider.MailServer { host: login.host.clone(), port: login.port }
+            let server = login_server(login)
             let auth = login_auth(login.username, login.secret, login.oauth)
             let link = provider.imap_open(server, auth, limits, provider.ImapLimits {})?
             defer provider.ImapLink.close(move link)
@@ -189,6 +189,39 @@ priv fn exchange_mail(mut db: sqlite.Db, login: SignIn, pull: bool, pick: Option
     }
     if pull { post.transfer_options(mut db, login.account, login.send, login.write)? }
     result
+}
+
+/// Verifies sign-in credentials with the provider and registers the account + capabilities in
+/// SQLite without running an unbounded initial mailbox backfill. Callers save credentials to the
+/// keychain immediately after this succeeds, and background autosync performs the pull in slices.
+fn verify_sign_in(mut db: sqlite.Db, login: SignIn)
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
+    fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
+    let limits = provider.WireLimits { total_ms: 45_000 }
+    if login.kind == "gmail" {
+        let link = provider.gmail_open(provider.GMAIL_API, limits)?
+        defer provider.GmailLink.close(move link)
+        let profile = link.profile(login.secret)?
+        if !profile.address.eq_ignore_ascii_case(login.address) { fail provider.ProviderError.Authorization }
+        prepare_pull(mut db, login)?
+        if login.send && !login.skip_meta { google_senders(mut db, mut link, login)? }
+    } else {
+        let server = login_server(login)
+        let auth = login_auth(login.username, login.secret, login.oauth)
+        provider.imap_verify(server, auth, limits, provider.ImapLimits {})?
+        prepare_pull(mut db, login)?
+    }
+    post.transfer_options(mut db, login.account, login.send, login.write)?
+    post.sync_outcome(mut db, login.account, "", wall_ms())?
+}
+
+/// Registers an already-authenticated account's mailbox metadata and capabilities without a backfill.
+fn register_verified_sign_in(mut db: sqlite.Db, login: SignIn)
+    needs { sqlite.SqliteSys, std.sys.Clock }
+    fails { sqlite.SqliteError, post.Fault } {
+    prepare_pull(mut db, login)?
+    post.transfer_options(mut db, login.account, login.send, login.write)?
+    post.sync_outcome(mut db, login.account, "", wall_ms())?
 }
 
 /// Only an explicit action in the local online window reaches this path.

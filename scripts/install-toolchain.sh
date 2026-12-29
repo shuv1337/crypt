@@ -1,37 +1,37 @@
 #!/usr/bin/env bash
-# Download, SHA-256-verify, and unpack the pinned public Blood 0.0.21 toolchain
-# (compiler + std-store + matching pkg/* from anomalyco/blood v0.0.21) into
-# .toolchain/blood-0.0.21/ and stage pkg/ in the repository root.
+# Download, SHA-256-verify, and unpack the pinned public Blood 0.0.26 toolchain
+# (compiler + std-store + matching pkg/* from anomalyco/blood v0.0.26) into
+# .toolchain/blood-0.0.26/ and stage pkg/ in the repository root.
 #
 # Usage:
 #   bash scripts/install-toolchain.sh [--force] [--tarball FILE] [--src-tarball FILE]
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="0.0.21"
-COMMIT="6a1e4800"
+VERSION="0.0.26"
+COMMIT="5e39bf1d"
 TAG="v${VERSION}"
 BLOOD_REPO="${BLOOD_REPOSITORY:-anomalyco/blood}"
-STAMP_VERSION="${VERSION}-${COMMIT}+r2"
+STAMP_VERSION="${VERSION}-${COMMIT}+r1"
 
-# Note: anomalyco/blood v0.0.21 publishes platform compiler archives without a separate pkg
-# release asset, so pkg/ is fetched from the v0.0.21 tag archive and pinned by SHA-256.
+# Note: anomalyco/blood v0.0.26 publishes platform compiler archives without a separate pkg
+# release asset, so pkg/ is fetched from the v0.0.26 tag archive and pinned by SHA-256.
 # Switch to the dedicated release asset once upstream publishes one.
 SRC_NAME="v${VERSION}.tar.gz"
-SRC_SHA256="2cacf1e623235352eae8961b144e359e2839106c75a905e5bcf6b4227dfcd4ee"
+SRC_SHA256="9f8c3d6cc20dab58c10172449c97c37328db9f6a08522da2ee43ab48b96d862b"
 
 case "$(uname -s):$(uname -m)" in
   Darwin:arm64)
     TAR_NAME="blood-${VERSION}-macos-arm64.tar.gz"
-    BIN_SHA256="6e9ab48ee402bbec2d22ac5fcf414ab01d2fe5faec5a52c6204df1d299245f5a"
+    BIN_SHA256="d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028"
     ;;
   Linux:x86_64)
     TAR_NAME="blood-${VERSION}-linux-x86_64.tar.gz"
-    BIN_SHA256="d04da5052614a835d88a8b8f8e6a49d1a0351bdb8d20b0428f71d397247ab53c"
+    BIN_SHA256="48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6"
     ;;
   Linux:aarch64|Linux:arm64)
     TAR_NAME="blood-${VERSION}-linux-arm64.tar.gz"
-    BIN_SHA256="6b64e1616218c160e4d42788cf559bff881f454b457e60e7df96f60ffa298870"
+    BIN_SHA256="5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870"
     ;;
   *)
     printf 'Unsupported platform for Blood %s: %s/%s\n' "$VERSION" "$(uname -s)" "$(uname -m)" >&2
@@ -45,15 +45,31 @@ PKG_STAMP="$ROOT/pkg/.stamp"
 WANT_STAMP="${STAMP_VERSION}:${BIN_SHA256}:${SRC_SHA256}"
 
 CLEANUPS=()
+SWAP_BAK=""
+SWAP_DST=""
 cleanup() {
   local p
+  if [[ -n "$SWAP_BAK" && ( -e "$SWAP_BAK" || -L "$SWAP_BAK" ) ]]; then
+    if [[ -n "$SWAP_DST" && ! -e "$SWAP_DST" && ! -L "$SWAP_DST" ]]; then
+      if ! mv "$SWAP_BAK" "$SWAP_DST"; then
+        printf 'ERROR: interrupted swap could not restore %s; backup kept at %s\n' "$SWAP_DST" "$SWAP_BAK" >&2
+      fi
+    else
+      chmod -R u+w "$SWAP_BAK" 2>/dev/null || true
+      rm -rf "$SWAP_BAK"
+    fi
+    SWAP_BAK=""
+    SWAP_DST=""
+  fi
   for p in ${CLEANUPS[@]+"${CLEANUPS[@]}"}; do
-    [[ -n "$p" && -e "$p" ]] || continue
+    [[ -n "$p" && ( -e "$p" || -L "$p" ) ]] || continue
     chmod -R u+w "$p" 2>/dev/null || true
     rm -rf "$p"
   done
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 sha_check() {
   local want="$1" file="$2"
@@ -69,16 +85,26 @@ swap_dir() {
   local src="$1" dst="$2" parent bak=""
   parent="$(dirname "$dst")"
   mkdir -p "$parent"
-  if [[ -e "$dst" ]]; then
+  if [[ -e "$dst" || -L "$dst" ]]; then
     bak="$(mktemp -d "$parent/.swap-old.XXXXXX")"
     rmdir "$bak"
+    SWAP_DST="$dst"
+    SWAP_BAK="$bak"
     mv "$dst" "$bak"
-    CLEANUPS+=("$bak")
   fi
   if ! mv "$src" "$dst"; then
-    if [[ -n "$bak" && -e "$bak" ]]; then mv "$bak" "$dst" || true; fi
+    if [[ -n "$bak" && ( -e "$bak" || -L "$bak" ) ]]; then
+      if ! mv "$bak" "$dst"; then
+        printf 'ERROR: swap failed and rollback could not restore %s; backup kept at %s\n' "$dst" "$bak" >&2
+      fi
+    fi
+    SWAP_BAK=""
+    SWAP_DST=""
     exit 1
   fi
+  SWAP_BAK=""
+  SWAP_DST=""
+  if [[ -n "$bak" && ( -e "$bak" || -L "$bak" ) ]]; then CLEANUPS+=("$bak"); fi
 }
 
 FORCE=0
@@ -101,9 +127,17 @@ fetch_file() {
     -o "$out" "$url"
 }
 
+REQ_PKGS=(abi color gpu html motion tls tls/io diff verify schedule http ui/authority ui/doc ui/handoff ui/render_plan ui/tokens ui image)
+has_req_pkgs() {
+  local base="$1" p
+  for p in "${REQ_PKGS[@]}"; do
+    [[ -f "$base/$p/package.blood" ]] || return 1
+  done
+  [[ -f "$base/http/h1/fetch.blood" ]]
+}
+
 if [[ "$FORCE" -ne 0 || ! -x "$DEST/bin/blood" || ! -d "$DEST/bin/std-store" \
-      || ! -d "$DEST/pkg/ui" || ! -d "$DEST/pkg/http" \
-      || ! -f "$STAMP" || "$(cat "$STAMP")" != "$WANT_STAMP" ]]; then
+      || ! -f "$STAMP" || "$(cat "$STAMP")" != "$WANT_STAMP" ]] || ! has_req_pkgs "$DEST/pkg"; then
   TMP_BASE="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
   mkdir -p "$TMP_BASE" "$ROOT/.toolchain"
   TMP_DL="$(mktemp -d "$TMP_BASE/crypt-tc.XXXXXX")"
@@ -133,6 +167,10 @@ if [[ "$FORCE" -ne 0 || ! -x "$DEST/bin/blood" || ! -d "$DEST/bin/std-store" \
 
   tar -xzf "$SRC_PATH" -C "$STAGE" --strip-components=1 -- \
     "blood-${VERSION}/pkg/abi" \
+    "blood-${VERSION}/pkg/color" \
+    "blood-${VERSION}/pkg/gpu" \
+    "blood-${VERSION}/pkg/html" \
+    "blood-${VERSION}/pkg/motion" \
     "blood-${VERSION}/pkg/tls" \
     "blood-${VERSION}/pkg/diff" \
     "blood-${VERSION}/pkg/verify" \
@@ -141,7 +179,7 @@ if [[ "$FORCE" -ne 0 || ! -x "$DEST/bin/blood" || ! -d "$DEST/bin/std-store" \
     "blood-${VERSION}/pkg/ui" \
     "blood-${VERSION}/pkg/image"
 
-  # Expose minimal buffer/head helpers on http.Reader (plain/body/head are priv in v0.0.21) for libs/provider.
+  # Expose minimal buffer/head helpers on http.Reader (plain/body/head are priv in v0.0.26) for libs/provider.
   FETCH_BLOOD="$STAGE/pkg/http/h1/fetch.blood"
   ANCHOR='pub fn http.Reader.consumed(r: http.Reader) -> u64 {'
   grep -Fq "$ANCHOR" "$FETCH_BLOOD" || { echo "Unexpected pkg/http/h1/fetch.blood layout" >&2; exit 1; }
@@ -162,6 +200,7 @@ if [[ "$FORCE" -ne 0 || ! -x "$DEST/bin/blood" || ! -d "$DEST/bin/std-store" \
   ' "$FETCH_BLOOD" > "$FETCH_BLOOD.tmp"
   mv "$FETCH_BLOOD.tmp" "$FETCH_BLOOD"
   grep -Fq 'pub fn http.Reader.head_cloned(' "$FETCH_BLOOD" || { echo "Failed to patch pkg/http/h1/fetch.blood" >&2; exit 1; }
+  has_req_pkgs "$STAGE/pkg" || { echo "Extracted source archive missing required pkg/* manifests" >&2; exit 1; }
 
   printf '%s\n' "$WANT_STAMP" > "$STAGE/pkg/.stamp"
   printf '%s\n' "$WANT_STAMP" > "$STAGE/.stamp"
@@ -170,9 +209,8 @@ if [[ "$FORCE" -ne 0 || ! -x "$DEST/bin/blood" || ! -d "$DEST/bin/std-store" \
 fi
 
 mkdir -p "$ROOT/.blood"
-if [[ "$FORCE" -ne 0 || ! -d "$ROOT/pkg/ui" || ! -d "$ROOT/pkg/http" \
-      || ! -f "$PKG_STAMP" || "$(cat "$PKG_STAMP")" != "$WANT_STAMP" ]]; then
-  [[ -d "$DEST/pkg/ui" && -d "$DEST/pkg/http" ]] || { echo "Toolchain missing pkg/ui or pkg/http" >&2; exit 1; }
+if [[ "$FORCE" -ne 0 || ! -f "$PKG_STAMP" || "$(cat "$PKG_STAMP")" != "$WANT_STAMP" ]] || ! has_req_pkgs "$ROOT/pkg"; then
+  has_req_pkgs "$DEST/pkg" || { echo "Toolchain missing required pkg/* manifests" >&2; exit 1; }
   PKG_STAGE="$(mktemp -d "$ROOT/.blood/pkg-stage.XXXXXX")"
   CLEANUPS+=("$PKG_STAGE")
   cp -R "$DEST/pkg" "$PKG_STAGE/pkg"

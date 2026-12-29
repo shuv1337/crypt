@@ -1,0 +1,369 @@
+namespace crypt
+
+struct TmApp {
+    s: Shell = Shell {}
+}
+
+impl ui.App<Act> for TmApp {
+    fn draw(a: TmApp, mut v: ui.View<Act>) { ui_draw(a.s, mut v) }
+    fn on(mut a: TmApp, msg: Act, mut cmds: ui.Cmds<Act>) {
+        if move reduce(mut a.s, msg) is .One { effect } { cmds.push(move effect) }
+    }
+}
+
+fn tm_node_text(w: ui.Scene<Act>, i: u64) -> str {
+    let at = w.slab.v.decl.text_at[i].to_u64()
+    let len = w.slab.v.decl.text_len[i].to_u64()
+    if len == 0 { return "" }
+    let bytes = w.slab.v.decl.bytes.view_of()
+    std.bytes.to_str(bytes[at..(at + len)]) ?? ""
+}
+
+fn tm_has_text(w: ui.Scene<Act>, want: str) -> bool {
+    let n = w.slab.v.decl.id.len()
+    for i in 0..n {
+        if w.slab.v.decl.kind[i] is ui.engine.Kind.Text && tm_node_text(w, i) == want {
+            return true
+        }
+    }
+    false
+}
+
+fn tm_find_text_rect(w: ui.Scene<Act>, want: str) -> Option<ui.Rect> {
+    let n = w.slab.v.decl.id.len()
+    for i in 0..n {
+        if w.slab.v.decl.kind[i] is ui.engine.Kind.Text && tm_node_text(w, i) == want {
+            return .Some(w.slab.laid.target[i])
+        }
+    }
+    .None
+}
+
+fn tm_any_text_contains(w: ui.Scene<Act>, needle: str) -> bool {
+    let n = w.slab.v.decl.id.len()
+    for i in 0..n {
+        if w.slab.v.decl.kind[i] is ui.engine.Kind.Text && tm_node_text(w, i).contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+fn tm_render(app: TmApp) -> ui.Scene<Act> {
+    let sh = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<Act>(NODE_CAP, app.s.vw, app.s.vh)
+    w.prefer(.Instant)
+    let _ = w.step(app, mut sh, ui.OutlineText {})
+    w
+}
+
+test "middle_fit preserves suffix on slight overflow, omits >=3 scalars, and stays UTF-8 safe" {
+    // 18 scalars: keep=17 would drop only 2 chars; clamps to 16 (drops 3) so .xlsx stays intact.
+    assert middle_fit("HOMEWORK_MEMO.xlsx", 152.28, 146.64) == "HOMEWORK_M….xlsx"
+    // Fits, zero, negative, or NaN room returns the input unchanged.
+    assert middle_fit("report.pdf", 80.0, 80.0) == "report.pdf"
+    assert middle_fit("report.pdf", 80.0, 0.0) == "report.pdf"
+    assert middle_fit("report.pdf", 80.0, -5.0) == "report.pdf"
+    assert middle_fit("report.pdf", 80.0, 0.0 / 0.0) == "report.pdf"
+
+    // Unsubscribe card shows the full address whenever wide > room, not only via string equality.
+    let addr = "VVVVVVVVVVVVVVVVVVVVVVV@example.com"
+    let req = ListRequest { key: Key {}, message: "m", offer: ListOffer { to: addr.clone() } }
+    let plan = list_plan(req, 461.72, 476.0)
+    assert plan.host != addr && plan.host.contains("…") && plan.host.ends_with(".com")
+    assert plan.lines.len() > 0
+    let tiny = list_plan(ListRequest { key: Key {}, message: "m", offer: ListOffer { to: "a@b.c" } }, 10.0, 20.0)
+    assert tiny.lines.len() > 0
+
+    // Dropping >= 3 scalars still shortens filenames and preserves start + extension.
+    let cut = middle_fit("prices-december-final.xlsx", 260.0, 160.0)
+    assert cut.contains("…")
+    assert cut.starts_with("prices-")
+    assert cut.ends_with(".xlsx")
+    assert std.bytes.is_valid_utf8(cut)
+
+    // Multi-byte UTF-8 and combining acute accent (e + U+0301) must never split a cluster.
+    let accented = "cafe\u{0301}-re\u{0301}sume\u{0301}-2026-final.pdf"
+    let acut = middle_fit(accented, 300.0, 150.0)
+    assert std.bytes.is_valid_utf8(acut)
+    assert !acut.contains("…\u{0301}")
+    assert acut.ends_with(".pdf")
+
+    let cjk = "見積書_2026年度_最終版_確認用.pdf"
+    let ccut = middle_fit(cjk, 220.0, 110.0)
+    assert std.bytes.is_valid_utf8(ccut)
+    assert ccut.contains("…")
+}
+
+test "pane_guess_w treats narrow Unicode punctuation and Latin accents as narrow, CJK/emoji as wide" {
+    let pt: f32 = 13.0
+    // Curly apostrophe should be close to straight apostrophe, not a full 1.0 em.
+    let curly = pane_guess_w("Couldn’t", pt)
+    let straight = pane_guess_w("Couldn't", pt)
+    assert (curly - straight).abs() < 1.0
+    assert pane_guess_w("’", pt) < 0.4 * pt
+    assert pane_guess_w("‘", pt) < 0.4 * pt
+    assert pane_guess_w("·", pt) < 0.4 * pt
+    assert pane_guess_w("“", pt) < 0.55 * pt
+    assert pane_guess_w("”", pt) < 0.55 * pt
+    assert pane_guess_w("–", pt) < 0.6 * pt
+    assert pane_guess_w("…", pt) <= 0.65 * pt
+    // Accented Latin-1 stays well under 1.0 em; combining mark adds nothing.
+    assert pane_guess_w("é", pt) < 0.7 * pt
+    assert pane_guess_w("É", pt) < 0.8 * pt
+    assert (pane_guess_w("e\u{0301}", pt) - pane_guess_w("e", pt)).abs() < 0.01
+    // CJK and emoji keep 1.0 em.
+    assert (pane_guess_w("漢", pt) - pt).abs() < 0.01
+    assert (pane_guess_w("😀", pt) - pt).abs() < 0.01
+}
+
+test "date column fits 2024 dates with full year at default and scaled text sizes" {
+    // 2026-12-28 12:00 UTC
+    let c = Clock { now_ms: 1798459200000, offset_s: 0, hour12: false }
+    let d1 = fmt_list_date(1704110400000, c) // 2024-01-01 12:00 UTC
+    let d2 = fmt_list_date(1706443200000, c) // 2024-01-28 12:00 UTC
+    let d3 = fmt_list_date(1716897600000, c) // 2024-05-28 12:00 UTC
+    let d4 = fmt_list_date(1727524800000, c) // 2024-09-28 12:00 UTC
+    assert d1 == "1 Jan 2024"
+    assert d2 == "28 Jan 2024"
+    assert d3 == "28 May 2024"
+    assert d4 == "28 Sep 2024"
+
+    let scene = ui.Scene.open<Act>(64, 800.0, 600.0)
+    let scales: [f32; 3] = [1.0, 1.1, 1.25]
+    let dates: [str; 4] = [d1.clone(), d2.clone(), d3.clone(), d4.clone()]
+    for sc in scales {
+        let pt = PT_META * sc
+        let col = time_col_w_at(mut scene.slab.v, pt)
+        assert col >= TIME_W * sc
+        let f = font_end(pt, ui.FACE_REGULAR)
+        for d in dates {
+            assert col >= text_w(mut scene.slab.v, d, f)
+        }
+    }
+
+    // Rendered full-width one-line list aligns all four dates in one single-line column.
+    let app = TmApp {}
+    app.s.vw = 1260.0
+    app.s.vh = 816.0
+    app.s.prefs.layout = .Zen
+    app.s.prefs.split = false
+    app.s.dir.loaded = true
+    app.s.list.scope = "@live"
+    app.s.list.title = "All mail"
+    app.s.rows = [
+        Row { key: Key { account: "a", id: "1" }, who: "Lina", subject: "One", when: d4, date_ms: 1727524800000 }
+        Row { key: Key { account: "a", id: "2" }, who: "Tessa", subject: "Two", when: d3, date_ms: 1716897600000 }
+        Row { key: Key { account: "a", id: "3" }, who: "Soren", subject: "Three", when: d2, date_ms: 1706443200000 }
+        Row { key: Key { account: "a", id: "4" }, who: "Cora", subject: "Four", when: d1, date_ms: 1704110400000 }
+    ]
+    let _ = feed_resize(mut app.s, metrics(app.s).list.h, row_height(app.s))
+    feed_rebuild(mut app.s, false)
+    let w = tm_render(app)
+    let .Some(r1) = tm_find_text_rect(w, "1 Jan 2024") else { assert false; return }
+    let .Some(r2) = tm_find_text_rect(w, "28 Jan 2024") else { assert false; return }
+    let .Some(r3) = tm_find_text_rect(w, "28 May 2024") else { assert false; return }
+    let .Some(r4) = tm_find_text_rect(w, "28 Sep 2024") else { assert false; return }
+    assert r1.w >= TIME_W && r2.w == r1.w && r3.w == r1.w && r4.w == r1.w
+    assert (r1.x - r2.x).abs() < 0.01 && (r1.x - r3.x).abs() < 0.01 && (r1.x - r4.x).abs() < 0.01
+    // Single-line height keeps native backends out of the wrapped multiline path (> 2.2 * pt).
+    assert r1.h <= PT_META * 2.0 && r2.h <= PT_META * 2.0 && r3.h <= PT_META * 2.0 && r4.h <= PT_META * 2.0
+}
+
+test "toolbar unread status avoids middle ellipsis and steps down cleanly when narrow" {
+    let scene = ui.Scene.open<Act>(64, 800.0, 600.0)
+    let f = font(PT_META, ui.FACE_REGULAR)
+    let full_w = text_w(mut scene.slab.v, "Nothing unread", f)
+    let short_w = text_w(mut scene.slab.v, "All read", f)
+    let (a, _) = ui_fit_unread_label(mut scene.slab.v, 0, false, full_w, f)
+    let (b, _) = ui_fit_unread_label(mut scene.slab.v, 0, false, full_w - 1.0, f)
+    let (c, _) = ui_fit_unread_label(mut scene.slab.v, 0, false, short_w - 1.0, f)
+    assert a == "Nothing unread"
+    assert b == "All read"
+    assert c == ""
+    let nine_w = text_w(mut scene.slab.v, "9 unread", f)
+    let (d, _) = ui_fit_unread_label(mut scene.slab.v, 9, false, nine_w, f)
+    let (e, _) = ui_fit_unread_label(mut scene.slab.v, 9, false, nine_w - 1.0, f)
+    assert d == "9 unread"
+    assert e == ""
+
+    // Classic 1260pt window with 0 unread + "Couldn’t check mail": full label, no "…".
+    let app = TmApp {}
+    app.s.vw = 1260.0
+    app.s.vh = 816.0
+    app.s.prefs.layout = .Classic
+    app.s.dir.loaded = true
+    app.s.dir.accounts = [Account { id: "a", name: "Personal", trouble: "Other" }]
+    app.s.list.scope = "@inboxes"
+    app.s.list.title = "All inboxes"
+    app.s.list.unread = 0
+    app.s.list.tab = "important"
+    app.s.list.tabs = [
+        Tab { id: "important", name: "Important", unread: 0 }
+        Tab { id: "other", name: "Other", unread: 0 }
+    ]
+    let wide = tm_render(app)
+    assert tm_has_text(wide, "Nothing unread")
+    assert tm_has_text(wide, "Couldn’t check mail")
+    assert !tm_any_text_contains(wide, "…read")
+
+    // Medium-narrow Classic window (900pt): steps down to "All read" alongside the issue.
+    app.s.vw = 900.0
+    let mid = tm_render(app)
+    assert tm_has_text(mid, "All read")
+    assert tm_has_text(mid, "Couldn’t check mail")
+    assert !tm_has_text(mid, "Nothing unread")
+    assert !tm_any_text_contains(mid, "…read")
+
+    // Narrow Classic window (720pt): hides unread label rather than truncating it.
+    app.s.vw = 720.0
+    let narrow = tm_render(app)
+    assert !tm_has_text(narrow, "Nothing unread")
+    assert !tm_has_text(narrow, "All read")
+    assert !tm_any_text_contains(narrow, "…read")
+    assert !tm_any_text_contains(narrow, "Noth…")
+
+    // Narrow Classic window (720pt) with compose enabled and short active tab ("Other"):
+    // reserves the actual 88pt picker minimum so "Couldn’t check mail" stays visible.
+    app.s.dir.accounts = [Account { id: "a", name: "Personal", trouble: "Other", can_draft: true }]
+    app.s.list.tab = "other"
+    let narrow_draft = tm_render(app)
+    assert tm_has_text(narrow_draft, "Couldn’t check mail")
+    assert tm_has_text(narrow_draft, "Other")
+    assert !tm_has_text(narrow_draft, "Nothing unread")
+    assert !tm_has_text(narrow_draft, "All read")
+}
+
+test "compact Zen and narrow Wide bars keep issue actions and avoid truncating unread counts" {
+    let scene = ui.Scene.open<Act>(64, 800.0, 600.0)
+    let cf = font(PT_CONTROL, ui.FACE_REGULAR)
+
+    // Compact Zen (420pt, 3 tabs, short active tab): "Keychain locked" gets full measured width.
+    let zen = TmApp {}
+    zen.s.vw = 420.0
+    zen.s.vh = 600.0
+    zen.s.prefs.layout = .Zen
+    zen.s.dir.loaded = true
+    zen.s.dir.accounts = [Account { id: "a", name: "Personal", trouble: "Keychain" }]
+    zen.s.list.scope = "@inboxes"
+    zen.s.list.title = "All inboxes"
+    zen.s.list.tab = "other"
+    zen.s.list.tabs = [
+        Tab { id: "important", name: "Important", unread: 0 }
+        Tab { id: "feed", name: "Feed", unread: 0 }
+        Tab { id: "other", name: "Other", unread: 0 }
+    ]
+    let zw = tm_render(zen)
+    let .Some(kr) = tm_find_text_rect(zw, "Keychain locked") else { assert false; return }
+    assert kr.w >= text_w(mut scene.slab.v, "Keychain locked", cf)
+
+    // Compact Zen (420pt, no issue, large unread count): fits cleanly without the old 109pt cap.
+    zen.s.dir.accounts = [Account { id: "a", name: "Personal" }]
+    zen.s.list.tabs[2].unread = 123456
+    let zu = tm_render(zen)
+    let .Some(ur) = tm_find_text_rect(zu, "123,456 unread") else { assert false; return }
+    assert ur.w >= text_w(mut scene.slab.v, "123,456 unread", cf)
+
+    // Very narrow Zen (240pt, no issue, large unread count): falls back to compact Folders key.
+    zen.s.vw = 240.0
+    let zt = tm_render(zen)
+    assert !tm_has_text(zt, "123,456 unread")
+    let folders_id = root_id().child("frame").child("band").child("start").child("folders").child("go")
+    let found_folders = false
+    for i in 0..zt.slab.v.decl.id.len() {
+        if zt.slab.v.decl.id[i] == folders_id { found_folders = true; break }
+    }
+    assert found_folders
+
+    // Wide layout at 320pt (inner_w = 280 < 320): suppresses optional unread text, keeps issue.
+    let mail = TmApp {}
+    mail.s.vw = 320.0
+    mail.s.vh = 600.0
+    mail.s.prefs.layout = .Mail
+    mail.s.dir.loaded = true
+    mail.s.dir.accounts = [Account { id: "a", name: "Personal", trouble: "Keychain" }]
+    mail.s.list.scope = "@inboxes"
+    mail.s.list.title = "All inboxes"
+    mail.s.list.tab = "other"
+    mail.s.list.tabs = [
+        Tab { id: "important", name: "Important", unread: 0 }
+        Tab { id: "other", name: "Other", unread: 0 }
+    ]
+    let mw = tm_render(mail)
+    assert tm_has_text(mw, "Keychain locked")
+    assert !tm_has_text(mw, "Nothing unread")
+    assert !tm_has_text(mw, "All read")
+
+    mail.s.dir.accounts = [Account { id: "a", name: "Personal" }]
+    let mw_ok = tm_render(mail)
+    assert !tm_has_text(mw_ok, "Nothing unread")
+    assert !tm_has_text(mw_ok, "All read")
+
+    // Wide layout at 320pt with Important active and "Couldn’t check mail": retries at
+    // BAND_PICKER_MIN (88pt) so the 155pt issue and 113pt picker both remain reachable.
+    mail.s.dir.accounts = [Account { id: "a", name: "Personal", trouble: "Other" }]
+    mail.s.list.tab = "important"
+    let mw_other = tm_render(mail)
+    assert tm_has_text(mw_other, "Couldn’t check mail")
+    assert tm_has_text(mw_other, "Important")
+
+    // Zen at 440pt with Important/Other and "Couldn’t check mail": stays compact so the
+    // centered tab track does not clip the 160pt issue.
+    zen.s.vw = 440.0
+    zen.s.dir.accounts = [Account { id: "a", name: "Personal", trouble: "Other" }]
+    zen.s.list.tab = "important"
+    zen.s.list.tabs = [
+        Tab { id: "important", name: "Important", unread: 0 }
+        Tab { id: "other", name: "Other", unread: 0 }
+    ]
+    let z440 = tm_render(zen)
+    let .Some(ir440) = tm_find_text_rect(z440, "Couldn’t check mail") else { assert false; return }
+    assert ir440.w >= text_w(mut scene.slab.v, "Couldn’t check mail", cf)
+
+    // Classic at 640pt with compose enabled, Important/Other, and "Couldn’t check mail":
+    // trims the title slightly so both the issue action and the tab picker stay reachable.
+    let cl = TmApp {}
+    cl.s.vw = 640.0
+    cl.s.vh = 600.0
+    cl.s.prefs.layout = .Classic
+    cl.s.dir.loaded = true
+    cl.s.dir.accounts = [Account { id: "a", name: "Personal", trouble: "Other", can_draft: true }]
+    cl.s.list.scope = "@inboxes"
+    cl.s.list.title = "All inboxes"
+    cl.s.list.tab = "important"
+    cl.s.list.tabs = [
+        Tab { id: "important", name: "Important", unread: 0 }
+        Tab { id: "other", name: "Other", unread: 0 }
+    ]
+    let cw640 = tm_render(cl)
+    assert tm_has_text(cw640, "Couldn’t check mail")
+    assert tm_has_text(cw640, "Important")
+
+    // Files tray at 320pt / 125% (256pt logical viewport, 240pt tray): hides the size column
+    // so the filename keeps positive room and fixed columns stay inside the row budget.
+    let sf = TmApp {}
+    sf.s.vw = 256.0
+    sf.s.vh = 600.0
+    sf.s.prefs.layout = .Zen
+    let sm = metrics(sf.s)
+    let tw = time_col_w(mut scene.slab.v)
+    let cols = sv_cols(sm, tw)
+    assert !cols.show_size
+    assert cols.name > 0.0
+    assert TEXT_X + END_X + cols.name + PANE_GAP + tw <= sm.tray.w + 0.01
+    // At 420pt / 100%, the size column remains shown.
+    sf.s.vw = 420.0
+    assert sv_cols(metrics(sf.s), tw).show_size
+
+    // Classic 568pt (usable 540pt): keeps Search icon-only rather than evicting the active issue.
+    cl.s.vw = 568.0
+    let cw568 = tm_render(cl)
+    assert tm_has_text(cw568, "Couldn’t check mail")
+    assert tm_has_text(cw568, "Important")
+
+    // Leading/trailing ZWJ emoji clusters stay intact and rebalance the opposite cut.
+    let zwj = middle_fit("👨‍👩‍👧‍👦-WWWWWWWW.pdf", 160.92, 75.2)
+    assert zwj.starts_with("👨‍👩‍👧‍👦…") && zwj.ends_with("df") && zwj.len() < "👨‍👩‍👧‍👦-WWWWWWWW.pdf".len()
+    assert middle_fit("👨🏽‍👩🏽‍👧🏽‍👦🏽abcd", 100.0, 90.0) == "👨🏽‍👩🏽‍👧🏽‍👦🏽…d"
+    assert middle_fit("abcdef👨‍👩‍👧‍👦", 100.0, 90.0) == "abc…👨‍👩‍👧‍👦"
+}

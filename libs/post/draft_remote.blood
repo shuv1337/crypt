@@ -215,7 +215,8 @@ pub fn init_draft_remote(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { s
         next_ms INTEGER,
         settled_ms INTEGER
     );
-    CREATE INDEX IF NOT EXISTS draft_remote_account ON draft_remote (account, claim);")?
+    CREATE INDEX IF NOT EXISTS draft_remote_account ON draft_remote (account, claim);
+    UPDATE draft_remote SET uncertain = 0 WHERE claim = '' AND uncertain = 1;")?
 }
 
 /// What a transport worker asks first, once, when it starts: every draft job a worker that is
@@ -312,7 +313,7 @@ pub fn draft_jobs_due(mut db: sqlite.Db, account: str, now_ms: u64) -> bool need
     for item in waiting {
         if !dj_ripe(item, now_ms) { continue }
         let row: dj_Row = dj_of_draft(mut db, item.draft)?
-        if row.claim.len() == 0 && dj_wait_over(row.next_ms, now_ms) { return true }
+        if row.claim.len() == 0 && !row.uncertain && dj_wait_over(row.next_ms, now_ms) { return true }
     }
     false
 }

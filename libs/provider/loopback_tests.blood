@@ -1,0 +1,87 @@
+/// A mail server on this computer (Proton Mail Bridge): which hosts are one, how each port comes
+/// to TLS, and that nothing else is ever dialed or trusted that way.
+namespace provider
+
+test "only this computer's own names are loopback, and pictures still refuse them" {
+    assert wire_loopback("127.0.0.1") == .Some("127.0.0.1")
+    assert wire_loopback("LocalHost") == .Some("127.0.0.1")
+    assert wire_loopback("::1") == .Some("::1")
+    assert mail_host("LOCALHOST") == .Some("localhost")
+    assert mail_host("IMAP.Example.com") == .Some("imap.example.com")
+    for other in ["127.0.0.2", "127.1", "0.0.0.0", "192.168.1.10", "10.0.0.1", "8.8.8.8", "2130706433", "0x7f.0.0.1",
+                  "127.0.0.1.", "::", "::ffff:127.0.0.1", "[::1]", "fe80::1", "localhost.", "bridge", "", " 127.0.0.1"] {
+        assert wire_loopback(other) is .None
+        assert mail_host(other) is .None
+    }
+    assert wire_loopback("localhost.example.com") is .None
+    for local in ["127.0.0.1", "::1", "localhost"] { assert wire_host(local) is .None }
+}
+
+test "STARTTLS is for this computer and the submission port" {
+    assert imap_starttls("127.0.0.1", 1143) && imap_starttls("localhost", 143) && imap_starttls("::1", 1143)
+    assert !imap_starttls("127.0.0.1", 993) && !imap_starttls("::1", 993)
+    assert !imap_starttls("imap.example.com", 143) && !imap_starttls("imap.example.com", 1143) && !imap_starttls("imap.example.com", 587)
+    assert smtp_starttls("127.0.0.1", 1025) && smtp_starttls("127.0.0.1", 587) && smtp_starttls("localhost", 1025) && smtp_starttls("::1", 1025)
+    assert smtp_starttls("smtp.example.com", 587)
+    assert !smtp_starttls("127.0.0.1", 465) && !smtp_starttls("::1", 465)
+    assert !smtp_starttls("smtp.example.com", 465) && !smtp_starttls("smtp.example.com", 1025)
+}
+
+test "wire_pin_valid accepts only 64 lowercase hex digits" {
+    assert wire_pin_valid("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff")
+    assert !wire_pin_valid("")
+    assert !wire_pin_valid("0011")
+    assert !wire_pin_valid("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff0")
+    assert !wire_pin_valid("00112233445566778899AABBCCDDEEFF00112233445566778899aabbccddeeff")
+    assert !wire_pin_valid("zz112233445566778899aabbccddeeff00112233445566778899aabbccddeeff")
+}
+
+test "ImapSession.after_starttls starts unauthenticated without pre-TLS capabilities" {
+    let s = ImapSession.after_starttls(ImapLimits {})
+    assert s.state() is .NotAuthenticated
+    assert s.capabilities().len() == 0
+}
+
+/// How a call that opens nothing ended.
+priv fn fault_word(f: WireFault) -> str {
+    match f { .Invalid => "invalid", .Tls => "tls", _ => "other" }
+}
+
+priv fn local_open(server: MailServer) -> str needs { MailWire } {
+    try { let _ = MailWire.open_loopback(server, .Imap, 1000)?; "opened" } catch { f => fault_word(f) }
+}
+
+priv fn local_pin(server: MailServer) -> str needs { MailWire } {
+    try { let _ = MailWire.loopback_pin(server, .Imap, 1000)?; "opened" } catch { f => fault_word(f) }
+}
+
+priv fn public_open(host: str, starttls: bool) -> str needs { MailWire } {
+    try {
+        let _ = if starttls { MailWire.open_smtp_starttls(host, 587, 1000)? } else { MailWire.open(host, 993, 1000)? }
+        "opened"
+    } catch { f => fault_word(f) }
+}
+
+test "the transport refuses a pin elsewhere and this computer without one" {
+    provide { NativeMail, NativeMailWire } {
+        let pin = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+        for host in ["192.168.1.10", "127.0.0.2", "imap.example.com"] {
+            let server = MailServer { host: host.clone(), port: 1143, pin: pin.clone() }
+            assert local_open(server) == "invalid" && local_pin(server) == "invalid"
+        }
+        for host in ["127.0.0.1", "::1", "localhost"] {
+            assert public_open(host, false) == "invalid" && public_open(host, true) == "invalid"
+            assert local_open(MailServer { host: host.clone(), port: 0, pin: pin.clone() }) == "invalid"
+            assert local_pin(MailServer { host: host.clone(), port: 0, pin: "" }) == "invalid"
+            for bad in ["", "0011",
+                        "00112233445566778899AABBCCDDEEFF00112233445566778899aabbccddeeff",
+                        "zz112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"] {
+                let s = MailServer { host: host.clone(), port: 1143, pin: bad.clone() }
+                assert local_open(s) == "tls"
+                let w_tls = try { let _ = wire_open(MailServer { host: host.clone(), port: 993, pin: bad.clone() }, WireLimits {})?; "opened" } catch { f => fault_word(f) }
+                let w_smtp = try { let _ = wire_open_smtp_starttls(MailServer { host: host.clone(), port: 1025, pin: bad.clone() }, WireLimits {})?; "opened" } catch { f => fault_word(f) }
+                assert w_tls == "tls" && w_smtp == "tls"
+            }
+        }
+    }
+}

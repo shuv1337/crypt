@@ -1,12 +1,36 @@
 #import <AppKit/AppKit.h>
 #import <UserNotifications/UserNotifications.h>
 #import <stdatomic.h>
+#import <stdbool.h>
 
 extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
 
-static _Atomic(uint64_t) answer = 1;
+// Wire codes shared with `bcn_consent` in client/beacon_host.blood.
+typedef NS_ENUM(uint64_t, BeaconAnswer) {
+    BeaconAnswerUnavailable = 0,
+    BeaconAnswerUnasked = 1,
+    BeaconAnswerAllowed = 2,
+    BeaconAnswerRefused = 3,
+};
+
+typedef NS_ENUM(uint8_t, BeaconAuthAction) {
+    BeaconAuthActionNone = 0,
+    BeaconAuthActionRequestProvisionalBadge,
+    BeaconAuthActionUpgradeAlertBadge,
+};
+
+typedef struct {
+    BeaconAnswer answer;
+    BeaconAuthAction action;
+} BeaconDecision;
+
+static _Atomic(uint64_t) answer = BeaconAnswerUnasked;
 static _Atomic(uint64_t) beaconHost;
 static _Atomic(uint64_t) beaconEvent;
+static _Atomic(uint64_t) badgeCount;
+static _Atomic(bool) badgeSet;
+static _Atomic(bool) badgeWanted;
+static _Atomic(bool) badgeAuthTried;
 static NSMutableArray<NSData *> *pressed;
 static NSString *bundleId;
 static NSString *const kBeaconCategoryMail = @"crypt.mail";
@@ -56,24 +80,106 @@ static void wakeHost(void) {
     if (host) blood_ui_post_event(host, event, 0, 0, 0);
 }
 
-static void storeAnswer(uint64_t value) {
+static void storeAnswer(BeaconAnswer value) {
     // An outstanding settings read must never undo a refusal of this build.
     uint64_t old = atomic_load(&answer);
-    while (old && old != value) {
-        if (atomic_compare_exchange_weak(&answer, &old, value)) {
+    while (old != BeaconAnswerUnavailable && old != (uint64_t)value) {
+        if (atomic_compare_exchange_weak(&answer, &old, (uint64_t)value)) {
             wakeHost();
             return;
         }
     }
 }
 
+static BeaconDecision beacon_eval_settings(UNAuthorizationStatus status,
+                                           UNNotificationSetting badge,
+                                           bool badge_upgrade_tried) {
+    switch (status) {
+        case UNAuthorizationStatusNotDetermined:
+            return (BeaconDecision){
+                .answer = BeaconAnswerUnasked,
+                .action = (!badge_upgrade_tried && badge != UNNotificationSettingEnabled)
+                    ? BeaconAuthActionRequestProvisionalBadge
+                    : BeaconAuthActionNone,
+            };
+        case UNAuthorizationStatusProvisional:
+            // Provisional badge authorization does not grant banner alerts; keep
+            // reporting Unasked so turning alerts on still asks the user.
+            return (BeaconDecision){
+                .answer = BeaconAnswerUnasked,
+                .action = BeaconAuthActionNone,
+            };
+        case UNAuthorizationStatusAuthorized:
+            // Upgrade installs that granted alerts without badges, but leave an
+            // explicit Disabled choice in System Settings untouched.
+            return (BeaconDecision){
+                .answer = BeaconAnswerAllowed,
+                .action = (!badge_upgrade_tried && badge == UNNotificationSettingNotSupported)
+                    ? BeaconAuthActionUpgradeAlertBadge
+                    : BeaconAuthActionNone,
+            };
+        case UNAuthorizationStatusDenied:
+            return (BeaconDecision){
+                .answer = BeaconAnswerRefused,
+                .action = BeaconAuthActionNone,
+            };
+        default:
+            // UNAuthorizationStatusEphemeral is unavailable on macOS; treat any
+            // unknown status as Unasked instead of enabling banners or latching
+            // the sticky Unavailable state.
+            return (BeaconDecision){
+                .answer = BeaconAnswerUnasked,
+                .action = BeaconAuthActionNone,
+            };
+    }
+}
+
+static void applyBadge(uint64_t count) {
+    if (!NSApp) return;
+    NSDockTile *tile = NSApp.dockTile;
+    tile.badgeLabel = count ? [NSString stringWithFormat:@"%llu", (unsigned long long)count] : nil;
+    [tile display];
+}
+
+static void replayBadge(void) {
+    if (!atomic_load(&badgeSet)) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (atomic_load(&badgeSet)) applyBadge(atomic_load(&badgeCount));
+    });
+}
+
+static void readSettings(void);
+
+static void requestBadgeAuth(UNAuthorizationOptions options) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [UNUserNotificationCenter.currentNotificationCenter requestAuthorizationWithOptions:options
+            completionHandler:^(BOOL granted, NSError *error) {
+                (void)granted;
+                (void)error;
+                replayBadge();
+                readSettings();
+            }];
+    });
+}
+
 static void readSettings(void) {
     [UNUserNotificationCenter.currentNotificationCenter getNotificationSettingsWithCompletionHandler:
         ^(UNNotificationSettings *settings) {
-            uint64_t value = 2;
-            if (settings.authorizationStatus == UNAuthorizationStatusNotDetermined) value = 1;
-            else if (settings.authorizationStatus == UNAuthorizationStatusDenied) value = 3;
-            storeAnswer(value);
+            BeaconDecision decision = beacon_eval_settings(
+                settings.authorizationStatus, settings.badgeSetting, atomic_load(&badgeAuthTried));
+            storeAnswer(decision.answer);
+            if (decision.action == BeaconAuthActionNone || !atomic_load(&badgeWanted)) return;
+            if (atomic_exchange(&badgeAuthTried, true)) return;
+            switch (decision.action) {
+                case BeaconAuthActionRequestProvisionalBadge:
+                    requestBadgeAuth(UNAuthorizationOptionProvisional | UNAuthorizationOptionBadge);
+                    break;
+                case BeaconAuthActionUpgradeAlertBadge:
+                    requestBadgeAuth(UNAuthorizationOptionAlert | UNAuthorizationOptionBadge);
+                    break;
+                case BeaconAuthActionNone:
+                    break;
+            }
         }];
 }
 
@@ -122,7 +228,7 @@ static CryptBeacon *beacon;
 
 uint64_t blood_crypt_beacon_state(uint64_t refresh) {
     @autoreleasepool {
-        if (!packaged()) return 0;
+        if (!packaged()) return BeaconAnswerUnavailable;
         if (refresh) readSettings();
         return atomic_load(&answer);
     }
@@ -158,14 +264,18 @@ uint64_t blood_crypt_beacon_start(uint64_t host, uint64_t event) {
 
 uint64_t blood_crypt_beacon_ask(void) {
     @autoreleasepool {
-        if (!packaged() || !atomic_load(&answer)) return 0;
-        [UNUserNotificationCenter.currentNotificationCenter requestAuthorizationWithOptions:UNAuthorizationOptionAlert
+        if (!packaged() || atomic_load(&answer) == BeaconAnswerUnavailable) return 0;
+        atomic_store(&badgeAuthTried, true);
+        UNAuthorizationOptions options = UNAuthorizationOptionAlert | UNAuthorizationOptionBadge;
+        [UNUserNotificationCenter.currentNotificationCenter requestAuthorizationWithOptions:options
             completionHandler:^(BOOL granted, NSError *error) {
                 (void)granted;
-                if ([error.domain isEqualToString:UNErrorDomain] && error.code == UNErrorCodeNotificationsNotAllowed)
-                    storeAnswer(0);
-                else
+                if ([error.domain isEqualToString:UNErrorDomain] && error.code == UNErrorCodeNotificationsNotAllowed) {
+                    storeAnswer(BeaconAnswerUnavailable);
+                } else {
+                    replayBadge();
                     readSettings();
+                }
             }];
         return 1;
     }
@@ -174,7 +284,16 @@ uint64_t blood_crypt_beacon_ask(void) {
 uint64_t blood_crypt_beacon_badge(uint64_t count) {
     @autoreleasepool {
         if (!packaged() || !NSApp) return 0;
-        NSApp.dockTile.badgeLabel = count ? [NSString stringWithFormat:@"%llu", (unsigned long long)count] : nil;
+        atomic_store(&badgeCount, count);
+        atomic_store(&badgeSet, true);
+        if (NSThread.isMainThread) {
+            applyBadge(count);
+        } else {
+            replayBadge();
+        }
+        if (count > 0 && !atomic_exchange(&badgeWanted, true)) {
+            readSettings();
+        }
         return 1;
     }
 }
@@ -189,7 +308,7 @@ uint64_t blood_crypt_beacon_post(const uint8_t *id, uint64_t id_len,
                                  const uint8_t *title, uint64_t title_len,
                                  const uint8_t *body, uint64_t body_len) {
     @autoreleasepool {
-        if (!packaged() || atomic_load(&answer) != 2 || !NSApp || NSApp.isActive) return 0;
+        if (!packaged() || atomic_load(&answer) != BeaconAnswerAllowed || !NSApp || NSApp.isActive) return 0;
         NSString *key = bannerText(id, id_len, 160);
         NSString *heading = bannerText(title, title_len, 512);
         NSString *message = bannerText(body, body_len, 2048);

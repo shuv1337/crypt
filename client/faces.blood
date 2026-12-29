@@ -93,7 +93,7 @@ pub fn face_color(seed: str, dark: bool) -> ui.Color {
     let key = face_key(seed)
     let h: u64 = 14695981039346656037u64
     for i in 0..key.len() {
-        h = (h ^ key.byte(i).to_u64()) * 1099511628211u64
+        h = std.u64.wrapping_mul(h ^ key.byte(i).to_u64(), 1099511628211u64)
     }
     let idx = h % 8
     if dark {
@@ -277,18 +277,19 @@ pub fn face_fetch_gravatar(email: str) -> Option<Vec<u8>>
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } {
     let url = face_gravatar_url(email)
     if url == "" { return .None }
-    let roots = try { tls.TrustStore.system()? } catch { _ => return .None }
-    let req = http.FetchRequest {
-        url,
-        headers: "Accept: image/png, image/jpeg, image/webp, image/gif\r\nUser-Agent: crypt/0.3.3\r\n",
-        max_bytes: FACE_IMG_MAX,
-        timeout_ms: 5000,
-        max_redirects: 0,
-        allow_http: false,
-        allow_private_ips: false,
-    }
+    let cfg = http.ClientFetchConfig { allow_http: false, allow_private_ips: false }
     let reply = try {
-        provide { http.DnsLookup } { let pool = http.Pool.new(1, 0); defer http.Pool.close(move pool); pool.send(req, roots)? }
+        let headers = http.ClientHeaders.new()
+        headers.set("Accept", "image/png, image/jpeg, image/webp, image/gif")?
+        headers.set("User-Agent", "crypt/0.3.3")?
+        let req = http.ClientRequest {
+            method: http.Method.Get,
+            url,
+            headers,
+            timeout: http.ClientTimeout { connect_ms: 5000, headers_ms: 5000, total_ms: 5000, idle_ms: 5000 },
+            max_response_bytes: FACE_IMG_MAX,
+        }
+        provide { http.DnsLookup, http.ClientFetch(cfg) } { http.Client.execute(req)? }
     } catch { _ => return .None }
     if reply.status != 200 || reply.body.len() == 0 || reply.body.len() > FACE_IMG_MAX { return .None }
     if letter.pic_probe(reply.body) is .None { return .None }

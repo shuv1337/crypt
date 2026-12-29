@@ -2,13 +2,16 @@
 // A validated DNS name is both the endpoint and the required certificate name.
 // A picture's endpoint is instead one address of its name, checked as public and pinned.
 // Network.framework performs the system's chain and peer-name verification.
-// No caller can alter trust, select plaintext, or send before the handshake.
+// A server on this computer is dialed at a loopback address and must show the pinned certificate.
+// No caller can alter trust for any other host, select plaintext, or send before the handshake.
 // The bindings exchange only opaque handles, bytes and fixed status codes.
 // Nothing is logged or persisted; credentials are opaque to this transport.
 #include "mail_wire.h"
+#import <CommonCrypto/CommonDigest.h>
 #import <Foundation/Foundation.h>
 #import <Network/Network.h>
 #import <Security/SecProtocolOptions.h>
+#import <Security/SecTrust.h>
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netdb.h>
@@ -43,8 +46,21 @@ __attribute__((visibility("hidden")))
     NSUInteger offset;
     bool eof;
     bool receiving;
+    uint64_t cancel_gen;
+    // Only for a server on this computer: the certificate it must show, and the one it did.
+    bool pinned;
+    bool probing;
+    uint8_t pin[BLOOD_CRYPT_MAIL_PIN];
+    bool showed;
+    uint8_t seen[BLOOD_CRYPT_MAIL_PIN];
 }
 @end
+
+static _Atomic uint64_t g_cancel_gen = 0;
+
+static bool cancel_gen_changed(uint64_t gen) {
+    return atomic_load_explicit(&g_cancel_gen, memory_order_acquire) != gen;
+}
 
 @implementation BloodCryptMailStream
 - (instancetype)init {
@@ -59,6 +75,7 @@ __attribute__((visibility("hidden")))
     inbox = [NSMutableData new];
     if (!queue || !inbox) return nil;
     phase = MailOpening;
+    cancel_gen = atomic_load_explicit(&g_cancel_gen, memory_order_acquire);
     return self;
 }
 
@@ -80,7 +97,6 @@ typedef struct {
 static pthread_mutex_t g_registry_lock = PTHREAD_MUTEX_INITIALIZER;
 static MailSlot g_slots[MAIL_SLOTS];
 static uint64_t g_next = 1;
-static _Atomic uint64_t g_cancel_gen = 0;
 
 static MailSlot *mail_reserve(void) {
     MailSlot *slot = NULL;
@@ -98,6 +114,7 @@ static MailSlot *mail_reserve(void) {
 
 static uint64_t mail_publish(MailSlot *slot, BloodCryptMailStream *stream) {
     pthread_mutex_lock(&g_registry_lock);
+    if (stream && cancel_gen_changed(stream->cancel_gen)) stream = nil;
     slot->stream = stream;
     if (!stream) slot->number = 0;
     uint64_t number = slot->number;
@@ -226,9 +243,8 @@ static uint64_t mail_deadline(uint64_t ms) {
 // All predicates and completion flags are inspected under the stream lock. A wakeup
 // (including a timed wait racing with a callback) always rechecks the predicate.
 static uint32_t mail_wait_locked(BloodCryptMailStream *s, uint64_t deadline, bool (^pending)(void)) {
-    uint64_t gen = atomic_load_explicit(&g_cancel_gen, memory_order_acquire);
     while (!s->fault && pending()) {
-        if (atomic_load_explicit(&g_cancel_gen, memory_order_acquire) != gen) {
+        if (cancel_gen_changed(s->cancel_gen)) {
             return BLOOD_CRYPT_MAIL_CLOSED;
         }
         uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -240,6 +256,7 @@ static uint32_t mail_wait_locked(BloodCryptMailStream *s, uint64_t deadline, boo
         int rc = pthread_cond_timedwait_relative_np(&s->changed, &s->lock, &delay);
         if (rc && rc != ETIMEDOUT && rc != EINTR) return BLOOD_CRYPT_MAIL_FAILED;
     }
+    if (cancel_gen_changed(s->cancel_gen)) return BLOOD_CRYPT_MAIL_CLOSED;
     return s->fault;
 }
 
@@ -287,7 +304,7 @@ static void mail_start_locked(BloodCryptMailStream *s) {
             case nw_connection_state_ready:
                 if (s->phase == MailOpening && !s->fault) {
                     s->phase = MailReady;
-                    mail_receive_locked(s);
+                    if (!s->probing) mail_receive_locked(s);
                 }
                 break;
             case nw_connection_state_waiting:
@@ -310,12 +327,13 @@ static void mail_start_locked(BloodCryptMailStream *s) {
 }
 
 typedef struct {
+    MailWireImapStart imap;
     int stage; // 0 = greeting, 1 = ehlo, 2 = starttls, 3 = done
     bool has_starttls;
     uint16_t code;
     size_t lines;
     size_t len;
-    uint8_t buf[4098];
+    uint8_t buf[4099];
 } MailStartTlsState;
 
 static bool mail_is_starttls_cap(const uint8_t *line, size_t n) {
@@ -332,8 +350,8 @@ static bool mail_is_starttls_cap(const uint8_t *line, size_t n) {
 // Returns: 0 = need more, 1 = upgraded (ready for TLS), -1 = protocol/TLS fault.
 static int mail_starttls_line(MailStartTlsState *st, const uint8_t *line, size_t n,
                               bool *send_ehlo, bool *send_starttls) {
-    if (n < 3 || line[0] < '2' || line[0] > '5' || line[1] < '0' || line[1] > '9' ||
-        line[2] < '0' || line[2] > '9') return -1;
+    if (n < 3 || !mail_wire_line_ok(line, n) || line[0] < '2' || line[0] > '5' ||
+        line[1] < '0' || line[1] > '9' || line[2] < '0' || line[2] > '9') return -1;
     if (n > 3 && line[3] != ' ' && line[3] != '-') return -1;
     uint16_t code = (uint16_t)((line[0] - '0') * 100 + (line[1] - '0') * 10 + (line[2] - '0'));
     if (st->lines == 0) st->code = code;
@@ -364,11 +382,23 @@ static int mail_starttls_line(MailStartTlsState *st, const uint8_t *line, size_t
     return -1;
 }
 
-static nw_protocol_options_t mail_starttls_framer(void) {
-    static dispatch_once_t once;
-    static nw_protocol_definition_t def = nil;
-    dispatch_once(&once, ^{
-        def = nw_framer_create_definition("blood.crypt.smtp.starttls", NW_FRAMER_CREATE_FLAGS_DEFAULT,
+static int mail_imap_starttls_line(MailStartTlsState *st, const uint8_t *line, size_t n,
+                                   bool *send_capability, bool *send_starttls) {
+    switch (mail_wire_imap_line(&st->imap, line, n)) {
+        case MAIL_WIRE_IMAP_MORE: return 0;
+        case MAIL_WIRE_IMAP_ASK: *send_capability = true; return 0;
+        case MAIL_WIRE_IMAP_UPGRADE: *send_starttls = true; return 0;
+        case MAIL_WIRE_IMAP_READY: return 1;
+        default: return -1;
+    }
+}
+
+static nw_protocol_options_t mail_starttls_framer(bool imap) {
+    static dispatch_once_t once[2];
+    static nw_protocol_definition_t defs[2];
+    dispatch_once(&once[imap], ^{
+        defs[imap] = nw_framer_create_definition(imap ? "blood.crypt.imap.starttls" : "blood.crypt.smtp.starttls",
+                                          NW_FRAMER_CREATE_FLAGS_DEFAULT,
                                           ^nw_framer_start_result_t(nw_framer_t framer) {
             NSMutableData *stateData = [NSMutableData dataWithLength:sizeof(MailStartTlsState)];
             if (!stateData) {
@@ -390,56 +420,74 @@ static nw_protocol_options_t mail_starttls_framer(void) {
                 __block bool ready = false;
                 __block bool send_ehlo = false;
                 __block bool send_starttls = false;
-                nw_framer_parse_input(f, 1, sizeof(st->buf) - st->len, NULL,
-                                      ^size_t(uint8_t *buffer, size_t buffer_len, bool is_complete) {
-                    if (!buffer || buffer_len == 0) {
-                        if (is_complete) failed = true;
-                        return 0;
-                    }
-                    if (buffer_len > sizeof(st->buf) - st->len) {
-                        failed = true;
-                        return 0;
-                    }
-                    memcpy(st->buf + st->len, buffer, buffer_len);
-                    st->len += buffer_len;
-                    size_t pos = 0;
-                    for (size_t i = 0; i + 1 < st->len; i++) {
-                        if (st->buf[i] == '\r' && st->buf[i + 1] == '\n') {
-                            size_t line_len = i - pos;
-                            if (line_len > 4096) { failed = true; return buffer_len; }
-                            int r = mail_starttls_line(st, st->buf + pos, line_len, &send_ehlo, &send_starttls);
-                            pos = i + 2;
-                            i++;
-                            if (r < 0) { failed = true; return buffer_len; }
-                            if (r == 1) {
-                                // Reject pipelined plaintext bytes after STARTTLS 220 (CVE-2011-0411).
-                                if (pos != st->len) { failed = true; return buffer_len; }
-                                ready = true;
-                                return buffer_len;
-                            }
-                            if (send_ehlo || send_starttls) {
-                                if (pos != st->len) { failed = true; return buffer_len; }
-                                break;
+                // Drain all queued input segments (input events are edge-triggered) until a
+                // command is due, TLS can begin, parsing fails, or no more bytes are ready.
+                while (!failed && !ready && !send_ehlo && !send_starttls) {
+                    if (st->len >= sizeof(st->buf)) { failed = true; break; }
+                    __block bool progressed = false;
+                    bool parsed = nw_framer_parse_input(f, 1, sizeof(st->buf) - st->len, NULL,
+                                                        ^size_t(uint8_t *buffer, size_t buffer_len, bool is_complete) {
+                        if (!buffer || buffer_len == 0) {
+                            if (is_complete) failed = true;
+                            return 0;
+                        }
+                        if (buffer_len > sizeof(st->buf) - st->len) {
+                            failed = true;
+                            return 0;
+                        }
+                        progressed = true;
+                        memcpy(st->buf + st->len, buffer, buffer_len);
+                        st->len += buffer_len;
+                        size_t pos = 0;
+                        for (size_t i = 0; i + 1 < st->len; i++) {
+                            if (st->buf[i] == '\r' && st->buf[i + 1] == '\n') {
+                                size_t line_len = i - pos;
+                                if (line_len > 4096) { failed = true; return buffer_len; }
+                                int r = (imap ? mail_imap_starttls_line : mail_starttls_line)(
+                                    st, st->buf + pos, line_len, &send_ehlo, &send_starttls);
+                                pos = i + 2;
+                                i++;
+                                if (r < 0) { failed = true; return buffer_len; }
+                                if (r == 1) {
+                                    // Reject pipelined plaintext bytes after STARTTLS's answer (CVE-2011-0411).
+                                    if (pos != st->len) { failed = true; return buffer_len; }
+                                    st->len = 0;
+                                    ready = true;
+                                    return buffer_len;
+                                }
+                                if (send_ehlo || send_starttls) {
+                                    if (pos != st->len) { failed = true; return buffer_len; }
+                                    break;
+                                }
                             }
                         }
-                    }
-                    if (pos > 0) {
-                        st->len -= pos;
-                        if (st->len > 0) memmove(st->buf, st->buf + pos, st->len);
-                    }
-                    if (st->len > 4096 || (is_complete && !ready)) failed = true;
-                    return buffer_len;
-                });
+                        if (pos > 0) {
+                            st->len -= pos;
+                            if (st->len > 0) memmove(st->buf, st->buf + pos, st->len);
+                        }
+                        if (!mail_wire_partial_ok(st->buf, st->len) || (is_complete && !ready)) failed = true;
+                        return buffer_len;
+                    });
+                    if (!parsed || !progressed) break;
+                }
+                if (!failed && (ready || send_ehlo || send_starttls)) {
+                    // Reject pipelined plaintext bytes already queued in a following segment.
+                    nw_framer_parse_input(f, 1, 1, NULL,
+                                          ^size_t(uint8_t *buffer, size_t buffer_len, __unused bool is_complete) {
+                        if (buffer && buffer_len > 0) failed = true;
+                        return 0;
+                    });
+                }
                 if (failed) {
                     nw_framer_mark_failed_with_error(f, EPROTO);
                     return 0;
                 }
                 if (send_ehlo) {
-                    static const uint8_t ehlo[] = "EHLO [127.0.0.1]\r\n";
-                    nw_framer_write_output(f, ehlo, sizeof(ehlo) - 1);
+                    const char *ehlo = imap ? BLOOD_CRYPT_MAIL_IMAP_CAPABILITY : "EHLO [127.0.0.1]\r\n";
+                    nw_framer_write_output(f, (const uint8_t *)ehlo, strlen(ehlo));
                 } else if (send_starttls) {
-                    static const uint8_t cmd[] = "STARTTLS\r\n";
-                    nw_framer_write_output(f, cmd, sizeof(cmd) - 1);
+                    const char *cmd = imap ? BLOOD_CRYPT_MAIL_IMAP_STARTTLS : "STARTTLS\r\n";
+                    nw_framer_write_output(f, (const uint8_t *)cmd, strlen(cmd));
                 } else if (ready) {
                     nw_framer_pass_through_output(f);
                     nw_framer_pass_through_input(f);
@@ -451,86 +499,7 @@ static nw_protocol_options_t mail_starttls_framer(void) {
             return nw_framer_start_result_will_mark_ready;
         });
     });
-    return def ? nw_framer_create_options(def) : nil;
-}
-
-static nw_connection_t mail_connection_starttls(MailHost host, uint16_t port, uint32_t seconds) {
-    char service[6];
-    char *text = service + sizeof(service) - 1;
-    *text = '\0';
-    do {
-        *--text = (char)('0' + port % 10);
-        port /= 10;
-    } while (port);
-    nw_endpoint_t endpoint = nw_endpoint_create_host(host.bytes, text);
-    if (!endpoint || nw_endpoint_get_type(endpoint) != nw_endpoint_type_host) return nil;
-
-    nw_parameters_t parameters = nw_parameters_create_secure_tcp(NW_PARAMETERS_DISABLE_PROTOCOL,
-        ^(nw_protocol_options_t tcp) {
-            nw_tcp_options_set_no_delay(tcp, true);
-            nw_tcp_options_set_enable_keepalive(tcp, true);
-            nw_tcp_options_set_keepalive_idle_time(tcp, 60);
-            nw_tcp_options_set_connection_timeout(tcp, seconds);
-        });
-    if (!parameters) return nil;
-    nw_protocol_options_t framer = mail_starttls_framer();
-    nw_protocol_options_t tls = nw_tls_create_options();
-    if (!framer || !tls) return nil;
-    sec_protocol_options_t sec = nw_tls_copy_sec_protocol_options(tls);
-    if (!sec) return nil;
-    sec_protocol_options_set_min_tls_protocol_version(sec, tls_protocol_version_TLSv12);
-    sec_protocol_options_set_tls_server_name(sec, host.bytes);
-    sec_protocol_options_set_peer_authentication_required(sec, true);
-    nw_protocol_stack_t stack = nw_parameters_copy_default_protocol_stack(parameters);
-    if (!stack) return nil;
-    // Stack bottom-to-top: TCP -> STARTTLS framer -> TLS.
-    nw_protocol_stack_prepend_application_protocol(stack, framer);
-    nw_protocol_stack_prepend_application_protocol(stack, tls);
-    return nw_connection_create(endpoint, parameters);
-}
-
-static uint64_t mail_open_impl(const uint8_t *host, uint64_t host_len, uint64_t port,
-                               uint64_t timeout_ms, bool starttls, uint32_t *status) {
-    @autoreleasepool {
-        if (!status) return 0;
-        *status = BLOOD_CRYPT_MAIL_INVALID;
-        if (!host || !host_len || host_len > 253 || !port || port > UINT16_MAX) return 0;
-        MailHost name = {0};
-        memcpy(name.bytes, host, host_len);
-        if (!mail_host(name.bytes, host_len)) return 0;
-
-        uint64_t deadline = mail_deadline(timeout_ms);
-        *status = BLOOD_CRYPT_MAIL_FAILED;
-        MailSlot *slot = mail_reserve();
-        if (!slot) return 0;
-        __attribute__((objc_precise_lifetime)) BloodCryptMailStream *s = [BloodCryptMailStream new];
-        if (!s) return mail_publish(slot, nil);
-
-        pthread_mutex_lock(&s->lock);
-        uint32_t seconds = (uint32_t)((mail_timeout(timeout_ms) + 999) / 1000);
-        s->connection = starttls ? mail_connection_starttls(name, (uint16_t)port, seconds)
-                                 : mail_connection(name, (uint16_t)port, seconds);
-        uint32_t result = BLOOD_CRYPT_MAIL_FAILED;
-        if (s->connection) {
-            mail_start_locked(s);
-            result = mail_wait_locked(s, deadline, ^bool{ return s->phase != MailReady; });
-            if (result != BLOOD_CRYPT_MAIL_OK) mail_fail_locked(s, result);
-        }
-        uint64_t number = mail_publish(slot, result == BLOOD_CRYPT_MAIL_OK ? s : nil);
-        pthread_mutex_unlock(&s->lock);
-        *status = result;
-        return number;
-    }
-}
-
-uint64_t blood_crypt_mail_open(const uint8_t *host, uint64_t host_len, uint64_t port,
-                               uint64_t timeout_ms, uint32_t *status) {
-    return mail_open_impl(host, host_len, port, timeout_ms, false, status);
-}
-
-uint64_t blood_crypt_mail_open_smtp_starttls(const uint8_t *host, uint64_t host_len, uint64_t port,
-                                             uint64_t timeout_ms, uint32_t *status) {
-    return mail_open_impl(host, host_len, port, timeout_ms, true, status);
+    return defs[imap] ? nw_framer_create_options(defs[imap]) : nil;
 }
 
 // An address as it is checked and compared: its bytes and its port, nothing else.
@@ -560,6 +529,257 @@ static bool mail_address(const struct sockaddr *from, size_t size, MailAddress *
         return true;
     }
     return false;
+}
+
+static bool mail_loopback_address(const uint8_t *host, uint64_t host_len, uint16_t port, MailAddress *to) {
+    memset(to, 0, sizeof(*to));
+    to->port = port;
+    if (host_len == 9 && memcmp(host, "127.0.0.1", 9) == 0) {
+        to->bytes[0] = 127;
+        to->bytes[3] = 1;
+        to->length = 4;
+        return true;
+    }
+    if (host_len == 3 && memcmp(host, "::1", 3) == 0) {
+        to->bytes[15] = 1;
+        to->length = 16;
+        return true;
+    }
+    return false;
+}
+
+static bool mail_path_matches(nw_path_t path, MailAddress pin, bool loopback_only) {
+    if (!path) return false;
+    if (loopback_only && !nw_path_uses_interface_type(path, nw_interface_type_loopback)) return false;
+    __attribute__((objc_precise_lifetime)) nw_endpoint_t remote =
+        nw_path_copy_effective_remote_endpoint(path);
+    const struct sockaddr *peer = remote ? nw_endpoint_get_address(remote) : NULL;
+    MailAddress actual;
+    return peer && mail_address(peer, peer->sa_len, &actual) &&
+           actual.length == pin.length && actual.port == pin.port &&
+           memcmp(actual.bytes, pin.bytes, pin.length) == 0;
+}
+
+// Whether the ready connection is the dial that was checked: straight to the pinned address
+// (and on the loopback interface when `loopback_only`) and through no proxy. The system has no
+// switch that forbids a configured proxy outright, so one that was used is refused here, before
+// a probe digest is returned or the connection is given a number.
+static uint32_t mail_direct_locked(BloodCryptMailStream *s, MailAddress pin, uint64_t deadline,
+                                   bool loopback_only) {
+    nw_path_t path = s->connection ? nw_connection_copy_current_path(s->connection) : nil;
+    if (!mail_path_matches(path, pin, loopback_only)) return BLOOD_CRYPT_MAIL_CLOSED;
+
+    __block bool reported = false, direct = false;
+    nw_connection_access_establishment_report(s->connection, s->queue, ^(nw_establishment_report_t report) {
+        pthread_mutex_lock(&s->lock);
+        direct = report && !nw_establishment_report_get_used_proxy(report);
+        reported = true;
+        pthread_cond_broadcast(&s->changed);
+        pthread_mutex_unlock(&s->lock);
+    });
+    uint32_t result = mail_wait_locked(s, deadline, ^bool{ return !reported; });
+    return result == BLOOD_CRYPT_MAIL_OK && !direct ? BLOOD_CRYPT_MAIL_CLOSED : result;
+}
+
+// Stands in for the system's verdict, for a server on this computer only: the certificate must
+// be the pinned one. The handshake itself proves that the server holds its key.
+static void mail_require_pin(BloodCryptMailStream *s, sec_protocol_options_t sec, MailAddress expected) {
+    __weak BloodCryptMailStream *weak_s = s;
+    sec_protocol_options_set_verify_block(sec, ^(__unused sec_protocol_metadata_t metadata, sec_trust_t trust,
+                                                 sec_protocol_verify_complete_t complete) {
+        BloodCryptMailStream *strong_s = weak_s;
+        if (!strong_s) { complete(false); return; }
+        bool same = false;
+        SecTrustRef shown = sec_trust_copy_ref(trust);
+        CFArrayRef chain = shown ? SecTrustCopyCertificateChain(shown) : NULL;
+        CFDataRef leaf = chain && CFArrayGetCount(chain) > 0
+            ? SecCertificateCopyData((SecCertificateRef)CFArrayGetValueAtIndex(chain, 0)) : NULL;
+        if (leaf) {
+            pthread_mutex_lock(&strong_s->lock);
+            nw_path_t path = strong_s->connection ? nw_connection_copy_current_path(strong_s->connection) : nil;
+            if (mail_path_matches(path, expected, true)) {
+                CC_SHA256(CFDataGetBytePtr(leaf), (CC_LONG)CFDataGetLength(leaf), strong_s->seen);
+                strong_s->showed = true;
+                // A probe finishes the handshake only so mail_direct_locked can inspect the
+                // establishment report (no proxy) and key proof before cancelling without
+                // reading, writing, or publishing a stream.
+                same = strong_s->probing ||
+                       (strong_s->pinned && mail_wire_pin_eq(strong_s->seen, strong_s->pin));
+            }
+            pthread_mutex_unlock(&strong_s->lock);
+            CFRelease(leaf);
+        }
+        if (chain) CFRelease(chain);
+        if (shown) CFRelease(shown);
+        complete(same);
+    }, s->queue);
+}
+
+// A connection upgraded by STARTTLS, or (`local`) one to a server on this computer, whose
+// host is then a loopback address and is neither resolved nor sent as a server name.
+static nw_connection_t mail_connection_starttls(MailHost host, uint16_t port, uint32_t seconds,
+                                                uint64_t start, BloodCryptMailStream *local) {
+    uint16_t orig_port = port;
+    char service[6];
+    char *text = service + sizeof(service) - 1;
+    *text = '\0';
+    do {
+        *--text = (char)('0' + port % 10);
+        port /= 10;
+    } while (port);
+    nw_endpoint_t endpoint = nw_endpoint_create_host(host.bytes, text);
+    if (!endpoint || nw_endpoint_get_type(endpoint) !=
+        (local ? nw_endpoint_type_address : nw_endpoint_type_host)) return nil;
+
+    nw_parameters_t parameters = nw_parameters_create_secure_tcp(NW_PARAMETERS_DISABLE_PROTOCOL,
+        ^(nw_protocol_options_t tcp) {
+            nw_tcp_options_set_no_delay(tcp, true);
+            nw_tcp_options_set_enable_keepalive(tcp, true);
+            nw_tcp_options_set_keepalive_idle_time(tcp, 60);
+            nw_tcp_options_set_connection_timeout(tcp, seconds);
+        });
+    if (!parameters) return nil;
+    bool upgrade = start != BLOOD_CRYPT_MAIL_START_TLS;
+    nw_protocol_options_t framer = upgrade ? mail_starttls_framer(start == BLOOD_CRYPT_MAIL_START_IMAP) : nil;
+    nw_protocol_options_t tls = nw_tls_create_options();
+    if ((upgrade && !framer) || !tls) return nil;
+    sec_protocol_options_t sec = nw_tls_copy_sec_protocol_options(tls);
+    if (!sec) return nil;
+    sec_protocol_options_set_min_tls_protocol_version(sec, tls_protocol_version_TLSv12);
+    sec_protocol_options_set_peer_authentication_required(sec, true);
+    if (local) {
+        MailAddress expected;
+        if (!mail_loopback_address((const uint8_t *)host.bytes, strlen(host.bytes), orig_port, &expected)) return nil;
+        // Require a fresh certificate handshake on every loopback open so the pin callback runs.
+        sec_protocol_options_set_tls_resumption_enabled(sec, false);
+        mail_require_pin(local, sec, expected);
+        nw_parameters_set_required_interface_type(parameters, nw_interface_type_loopback);
+        nw_parameters_set_prefer_no_proxy(parameters, true);
+    } else {
+        sec_protocol_options_set_tls_server_name(sec, host.bytes);
+    }
+    nw_protocol_stack_t stack = nw_parameters_copy_default_protocol_stack(parameters);
+    if (!stack) return nil;
+    // Stack bottom-to-top: TCP -> STARTTLS framer -> TLS.
+    if (framer) nw_protocol_stack_prepend_application_protocol(stack, framer);
+    nw_protocol_stack_prepend_application_protocol(stack, tls);
+    return nw_connection_create(endpoint, parameters);
+}
+
+static uint64_t mail_open_impl(const uint8_t *host, uint64_t host_len, uint64_t port,
+                               uint64_t timeout_ms, bool starttls, uint32_t *status) {
+    @autoreleasepool {
+        if (!status) return 0;
+        uint64_t open_gen = atomic_load_explicit(&g_cancel_gen, memory_order_acquire);
+        *status = BLOOD_CRYPT_MAIL_INVALID;
+        if (!host || !host_len || host_len > 253 || !port || port > UINT16_MAX) return 0;
+        MailHost name = {0};
+        memcpy(name.bytes, host, host_len);
+        if (!mail_host(name.bytes, host_len)) return 0;
+
+        uint64_t deadline = mail_deadline(timeout_ms);
+        *status = BLOOD_CRYPT_MAIL_FAILED;
+        MailSlot *slot = mail_reserve();
+        if (!slot) return 0;
+        __attribute__((objc_precise_lifetime)) BloodCryptMailStream *s = [BloodCryptMailStream new];
+        if (!s) return mail_publish(slot, nil);
+
+        pthread_mutex_lock(&s->lock);
+        s->cancel_gen = open_gen;
+        uint32_t seconds = (uint32_t)((mail_timeout(timeout_ms) + 999) / 1000);
+        s->connection = starttls ? mail_connection_starttls(name, (uint16_t)port, seconds,
+                                                            BLOOD_CRYPT_MAIL_START_SMTP, nil)
+                                 : mail_connection(name, (uint16_t)port, seconds);
+        uint32_t result = BLOOD_CRYPT_MAIL_FAILED;
+        if (s->connection) {
+            mail_start_locked(s);
+            result = mail_wait_locked(s, deadline, ^bool{ return s->phase != MailReady; });
+            if (cancel_gen_changed(open_gen)) result = BLOOD_CRYPT_MAIL_CLOSED;
+            if (result != BLOOD_CRYPT_MAIL_OK) mail_fail_locked(s, result);
+        }
+        uint64_t number = mail_publish(slot, result == BLOOD_CRYPT_MAIL_OK ? s : nil);
+        if (result == BLOOD_CRYPT_MAIL_OK && !number) {
+            result = BLOOD_CRYPT_MAIL_CLOSED;
+            mail_fail_locked(s, result);
+        }
+        pthread_mutex_unlock(&s->lock);
+        *status = result;
+        return number;
+    }
+}
+
+uint64_t blood_crypt_mail_open(const uint8_t *host, uint64_t host_len, uint64_t port,
+                               uint64_t timeout_ms, uint32_t *status) {
+    return mail_open_impl(host, host_len, port, timeout_ms, false, status);
+}
+
+uint64_t blood_crypt_mail_open_smtp_starttls(const uint8_t *host, uint64_t host_len, uint64_t port,
+                                             uint64_t timeout_ms, uint32_t *status) {
+    return mail_open_impl(host, host_len, port, timeout_ms, true, status);
+}
+
+uint64_t blood_crypt_mail_open_loopback(const uint8_t *host, uint64_t host_len, uint64_t port,
+                                        uint64_t start, const uint8_t *pin, uint64_t pin_len,
+                                        uint8_t *seen, uint64_t seen_cap, uint64_t timeout_ms,
+                                        uint32_t *status) {
+    @autoreleasepool {
+        if (!status) return 0;
+        uint64_t open_gen = atomic_load_explicit(&g_cancel_gen, memory_order_acquire);
+        *status = BLOOD_CRYPT_MAIL_INVALID;
+        if (!mail_wire_loopback(host, host_len) || !port || port > UINT16_MAX ||
+            start > BLOOD_CRYPT_MAIL_START_SMTP || (pin_len && (!pin || pin_len != BLOOD_CRYPT_MAIL_PIN)) ||
+            !seen || seen_cap < BLOOD_CRYPT_MAIL_PIN) return 0;
+        MailAddress expected;
+        if (!mail_loopback_address(host, host_len, (uint16_t)port, &expected)) return 0;
+        MailHost name = {0};
+        memcpy(name.bytes, host, host_len);
+
+        uint64_t deadline = mail_deadline(timeout_ms);
+        *status = BLOOD_CRYPT_MAIL_FAILED;
+        MailSlot *slot = mail_reserve();
+        if (!slot) return 0;
+        __attribute__((objc_precise_lifetime)) BloodCryptMailStream *s = [BloodCryptMailStream new];
+        if (!s) return mail_publish(slot, nil);
+
+        pthread_mutex_lock(&s->lock);
+        s->cancel_gen = open_gen;
+        s->pinned = pin_len != 0;
+        s->probing = pin_len == 0;
+        if (s->pinned) memcpy(s->pin, pin, sizeof(s->pin));
+        uint32_t seconds = (uint32_t)((mail_timeout(timeout_ms) + 999) / 1000);
+        s->connection = mail_connection_starttls(name, (uint16_t)port, seconds, start, s);
+        uint32_t result = BLOOD_CRYPT_MAIL_FAILED;
+        bool direct_ok = false;
+        if (s->connection) {
+            mail_start_locked(s);
+            result = mail_wait_locked(s, deadline, ^bool{ return s->phase != MailReady; });
+            if (result == BLOOD_CRYPT_MAIL_OK) {
+                result = mail_direct_locked(s, expected, deadline, true);
+                direct_ok = (result == BLOOD_CRYPT_MAIL_OK);
+            }
+            if (result == BLOOD_CRYPT_MAIL_OK &&
+                (s->probing || !s->pinned || !s->showed || !mail_wire_pin_eq(s->seen, s->pin))) {
+                result = BLOOD_CRYPT_MAIL_TLS;
+            }
+            if (cancel_gen_changed(open_gen)) {
+                result = BLOOD_CRYPT_MAIL_CLOSED;
+                direct_ok = false;
+            }
+            if (result != BLOOD_CRYPT_MAIL_OK) mail_fail_locked(s, result);
+        }
+        uint64_t number = mail_publish(slot, (result == BLOOD_CRYPT_MAIL_OK && !s->probing) ? s : nil);
+        if (result == BLOOD_CRYPT_MAIL_OK && !number) {
+            result = BLOOD_CRYPT_MAIL_CLOSED;
+            direct_ok = false;
+            mail_fail_locked(s, result);
+        }
+        if (direct_ok && s->showed && (result == BLOOD_CRYPT_MAIL_OK || result == BLOOD_CRYPT_MAIL_TLS)) {
+            memcpy(seen, s->seen, sizeof(s->seen));
+        }
+        pthread_mutex_unlock(&s->lock);
+        *status = result;
+        return number;
+    }
 }
 
 // Every address the name resolved to must be public and on the picture port. One that is
@@ -670,40 +890,19 @@ static BloodCryptMailLookup *mail_resolve(MailHost host, uint64_t deadline, uint
     return *status == BLOOD_CRYPT_MAIL_OK ? lookup : nil;
 }
 
-// Whether the ready connection is the dial that was checked: straight to the pinned address
-// and through no proxy. The system has no switch that forbids a configured proxy outright,
-// so one that was used is refused here, before the connection is given a number.
-static uint32_t mail_direct_locked(BloodCryptMailStream *s, MailAddress pin, uint64_t deadline) {
-    nw_path_t path = nw_connection_copy_current_path(s->connection);
-    __attribute__((objc_precise_lifetime)) nw_endpoint_t remote =
-        path ? nw_path_copy_effective_remote_endpoint(path) : nil;
-    const struct sockaddr *peer = remote ? nw_endpoint_get_address(remote) : NULL;
-    MailAddress actual;
-    if (!peer || !mail_address(peer, peer->sa_len, &actual) || actual.length != pin.length ||
-        actual.port != pin.port || memcmp(actual.bytes, pin.bytes, pin.length) != 0)
-        return BLOOD_CRYPT_MAIL_CLOSED;
-
-    __block bool reported = false, direct = false;
-    nw_connection_access_establishment_report(s->connection, s->queue, ^(nw_establishment_report_t report) {
-        pthread_mutex_lock(&s->lock);
-        direct = report && !nw_establishment_report_get_used_proxy(report);
-        reported = true;
-        pthread_cond_broadcast(&s->changed);
-        pthread_mutex_unlock(&s->lock);
-    });
-    uint32_t result = mail_wait_locked(s, deadline, ^bool{ return !reported; });
-    return result == BLOOD_CRYPT_MAIL_OK && !direct ? BLOOD_CRYPT_MAIL_CLOSED : result;
-}
-
 // Dial the checked addresses in order, each within its share of the time left, and keep the
 // first that is ready and direct. Only an address that cannot be reached gives way to the
 // next: a TLS failure is the host's answer, and nothing else is tried after it.
 static BloodCryptMailStream *mail_dial(MailHost host, const struct addrinfo *answers, uint64_t deadline,
-                                       uint32_t *status) {
+                                       uint64_t open_gen, uint32_t *status) {
     uint64_t untried = 0;
     for (const struct addrinfo *answer = answers; answer; answer = answer->ai_next) untried++;
     *status = BLOOD_CRYPT_MAIL_NO_ADDRESS;
     for (const struct addrinfo *answer = answers; answer; answer = answer->ai_next, untried--) {
+        if (cancel_gen_changed(open_gen)) {
+            *status = BLOOD_CRYPT_MAIL_CLOSED;
+            return nil;
+        }
         uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         MailAddress pin;
         *status = BLOOD_CRYPT_MAIL_TIMEOUT;
@@ -718,16 +917,22 @@ static BloodCryptMailStream *mail_dial(MailHost host, const struct addrinfo *ans
         uint32_t seconds = (uint32_t)((until - now + NSEC_PER_SEC - 1) / NSEC_PER_SEC);
         uint32_t result = BLOOD_CRYPT_MAIL_FAILED;
         pthread_mutex_lock(&s->lock);
+        s->cancel_gen = open_gen;
         s->connection = mail_pinned(host, answer->ai_addr, seconds);
         if (s->connection) {
             mail_start_locked(s);
             result = mail_wait_locked(s, until, ^bool{ return s->phase != MailReady; });
-            if (result == BLOOD_CRYPT_MAIL_OK) result = mail_direct_locked(s, pin, deadline);
+            if (result == BLOOD_CRYPT_MAIL_OK) result = mail_direct_locked(s, pin, deadline, false);
+            if (cancel_gen_changed(open_gen)) result = BLOOD_CRYPT_MAIL_CLOSED;
             if (result != BLOOD_CRYPT_MAIL_OK) mail_fail_locked(s, result);
         }
         pthread_mutex_unlock(&s->lock);
         *status = result;
         if (result == BLOOD_CRYPT_MAIL_OK) return s;
+        if (cancel_gen_changed(open_gen)) {
+            *status = BLOOD_CRYPT_MAIL_CLOSED;
+            return nil;
+        }
         if (result != BLOOD_CRYPT_MAIL_CLOSED && result != BLOOD_CRYPT_MAIL_TIMEOUT) return nil;
     }
     return nil;
@@ -737,6 +942,7 @@ uint64_t blood_crypt_mail_open_picture(const uint8_t *host, uint64_t host_len, u
                                        uint32_t *status) {
     @autoreleasepool {
         if (!status) return 0;
+        uint64_t open_gen = atomic_load_explicit(&g_cancel_gen, memory_order_acquire);
         *status = BLOOD_CRYPT_MAIL_INVALID;
         if (!host || !host_len || host_len > 253) return 0;
         MailHost name = {0};
@@ -754,8 +960,25 @@ uint64_t blood_crypt_mail_open_picture(const uint8_t *host, uint64_t host_len, u
         // Checked here, immediately before the dial, and the dial is given the same answers.
         if (lookup && !mail_public(lookup->answers)) result = BLOOD_CRYPT_MAIL_INVALID;
         __attribute__((objc_precise_lifetime)) BloodCryptMailStream *s = nil;
-        if (result == BLOOD_CRYPT_MAIL_OK) s = mail_dial(name, lookup->answers, deadline, &result);
+        if (result == BLOOD_CRYPT_MAIL_OK && !cancel_gen_changed(open_gen)) {
+            s = mail_dial(name, lookup->answers, deadline, open_gen, &result);
+        }
+        if (result != BLOOD_CRYPT_MAIL_INVALID && cancel_gen_changed(open_gen)) {
+            if (s) {
+                pthread_mutex_lock(&s->lock);
+                mail_fail_locked(s, BLOOD_CRYPT_MAIL_CLOSED);
+                pthread_mutex_unlock(&s->lock);
+                s = nil;
+            }
+            result = BLOOD_CRYPT_MAIL_CLOSED;
+        }
         uint64_t number = mail_publish(slot, s);
+        if (s && !number) {
+            pthread_mutex_lock(&s->lock);
+            mail_fail_locked(s, BLOOD_CRYPT_MAIL_CLOSED);
+            pthread_mutex_unlock(&s->lock);
+            result = BLOOD_CRYPT_MAIL_CLOSED;
+        }
         *status = result;
         return number;
     }

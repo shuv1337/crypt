@@ -4,7 +4,7 @@ namespace crypt
 
 pub const AGENT_HOLD_DEFAULT_MS: u64 = 10_000
 pub const AGENT_HOLD_MIN_MS: u64 = 10_000
-pub const AGENT_HOLD_MAX_MS: u64 = 300_000
+pub const AGENT_HOLD_MAX_MS: u64 = 2_592_000_000
 pub const AGENT_FILE_MAX: u64 = 1_048_576
 pub const AGENT_ID_MAX: u64 = 64
 pub const AGENT_CLIENTS_MAX: u64 = 64
@@ -70,12 +70,81 @@ pub struct ViewSnapshot {
 /// Atomically writes `data` to `path` via a sibling exclusive temp file created with mode 0600,
 /// synced before close and renamed into place. Cleans up the temp file on any error.
 pub fn fs_write_atomic_0600(path: str, data: str) -> bool needs { std.sys.Fs } {
+    let bytes = std.bytes.of_str(data)
+    fs_write_atomic_bytes_0600(path, bytes.view_of())
+}
+
+/// Exclusively creates `path` (mode 0600) and writes `data`, failing without modifying any
+/// existing file, symlink, or directory. Returns `.Err("exists")` when `path` already exists.
+pub fn fs_write_new_0600(path: str, data: str) -> Result<(), str> needs { std.sys.Fs } {
+    if path.len() == 0 { return .Err("invalid path") }
+    let osp = std.path.OsPath.from_str(path)
+    let opened: Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.open_mode_os(osp, .CreateNew, 384u32)?)
+    } catch { e => .Err(e) }
+    let fd = match move opened {
+        .Ok(fd) => move fd
+        .Err(err) => return if err.kind is .Exists { .Err("exists") } else { .Err("create failed") }
+    }
+    let bytes = std.bytes.of_str(data)
+    let wrote = try {
+        std.sys.Fs.write_all(fd, bytes.view_of())?
+        std.sys.Fs.sync(fd, .Ordered)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !wrote {
+        std.sys.Fs.close_quiet(move fd)
+        let _ = try std.sys.Fs.remove(path)
+        return .Err("write failed")
+    }
+    let closed = try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
+    if !closed {
+        let _ = try std.sys.Fs.remove(path)
+        return .Err("close failed")
+    }
+    .Ok(())
+}
+
+/// Splits `path` into `(dir, leaf)` honoring `\\` and drive-relative `C:name` on Windows
+/// (parameterized on `windows` for cross-platform tests; complements `std.path.*_in`).
+pub fn fs_split_parent_leaf_for(path: str, windows: bool) -> (str, str) {
+    if path.len() == 0 { return ("", "") }
+    let found = false
+    let last: u64 = 0
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == '/' || (windows && b == '\\') {
+            found = true
+            last = i
+        }
+    }
+    if !found {
+        if windows && path.len() >= 2 && path.byte(1) == ':' {
+            return (path[0..2].clone(), path[2..path.len()].clone())
+        }
+        return ("", path.clone())
+    }
+    let dir = if last == 0 {
+        path[0..1].clone()
+    } else if windows && last == 2 && path.byte(1) == ':' {
+        path[0..3].clone()
+    } else {
+        path[0..last].clone()
+    }
+    (dir, path[last + 1..path.len()].clone())
+}
+
+pub fn fs_split_parent_leaf(path: str) -> (str, str) {
+    fs_split_parent_leaf_for(path, std.os.windows())
+}
+
+/// Atomically writes `bytes` to `path` via a sibling exclusive temp file created with mode 0600,
+/// synced before close and renamed into place without modifying any existing inode (safe against hard links).
+pub fn fs_write_atomic_bytes_0600(path: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
     if path.len() == 0 { return false }
-    let leaf = std.path.file_name(path) ?? ""
-    let raw_dir = std.path.parent(path) ?? ""
+    let (raw_dir, leaf) = fs_split_parent_leaf(path)
     let dir = if raw_dir.len() == 0 { "." } else { raw_dir }
     if leaf.len() == 0 { return false }
-    let bytes = std.bytes.of_str(data)
     let (pid, seed) = std.sys.Fs.temp_seed(leaf)
     for attempt: u64 in 0..64 {
         let tmp = std.os.temp_name(dir, leaf, pid, std.u64.wrapping_add(seed, attempt))
@@ -88,7 +157,7 @@ pub fn fs_write_atomic_0600(path: str, data: str) -> bool needs { std.sys.Fs } {
         match move opened {
             .Ok(fd) => {
                 let wrote = try {
-                    std.sys.Fs.write_all(fd, bytes.view_of())?
+                    std.sys.Fs.write_all(fd, bytes)?
                     std.sys.Fs.sync(fd, .Ordered)?
                     true
                 } catch {
@@ -215,11 +284,18 @@ priv fn agent_parse_one(fallback_id: str, obj: std.json.Value) -> Option<AgentPo
     if field(obj, "allow_manage") is .Bool { value } { p.allow_manage = value }
     else if field(obj, "manage") is .Bool { value } { p.allow_manage = value }
     if field(obj, "send_hold_ms") is .Number { value } {
-        let n = std.num.parse_u64(value.text) ?? AGENT_HOLD_DEFAULT_MS
+        let n = try { std.num.parse_u64(value.text)? } catch {
+            std.Overflow { .. } => AGENT_HOLD_MAX_MS
+            std.Malformed { .. } => AGENT_HOLD_DEFAULT_MS
+        }
         p.send_hold_ms = std.num.max<u64>(AGENT_HOLD_MIN_MS, std.num.min<u64>(n, AGENT_HOLD_MAX_MS))
     } else if field(obj, "hold_seconds") is .Number { value } {
-        let secs = std.num.parse_u64(value.text) ?? 10
-        let clamped = std.num.max<u64>(10, std.num.min<u64>(secs, 300))
+        let max_secs = AGENT_HOLD_MAX_MS / 1000
+        let secs = try { std.num.parse_u64(value.text)? } catch {
+            std.Overflow { .. } => max_secs
+            std.Malformed { .. } => 10
+        }
+        let clamped = std.num.max<u64>(AGENT_HOLD_MIN_MS / 1000, std.num.min<u64>(secs, max_secs))
         p.send_hold_ms = clamped * 1000
     }
     if field(obj, "first_ms") is .Number { value } { p.first_ms = std.num.parse_u64(value.text) ?? 0 }
@@ -236,17 +312,48 @@ priv fn agent_parse_one(fallback_id: str, obj: std.json.Value) -> Option<AgentPo
 /// Parses a legacy flat single-client `agents.json` object (e.g. `{"allow_send":true,"hold_seconds":10}`)
 /// as the `"default"` client policy. Returns `.None` for `{"clients":[...]}` or keyed client maps.
 pub fn agent_parse_legacy_flat(root: std.json.Value) -> Option<AgentPolicy> {
-    if !(root is .Object { .. }) || !(field(root, "clients") is .Null) { return .None }
-    let has_flat = (field(root, "allow_send") is .Bool { .. })
-        || (field(root, "send") is .Bool { .. })
-        || (field(root, "allow_manage") is .Bool { .. })
-        || (field(root, "manage") is .Bool { .. })
-        || (field(root, "hold_seconds") is .Number { .. })
-        || (field(root, "send_hold_ms") is .Number { .. })
-        || (field(root, "scope") is .Str { .. })
-        || (field(root, "scope") is .List { .. })
-        || (field(root, "scope") is .Object { .. })
-    if !has_flat { return .None }
+    let .Object { keys, values } = root else { return .None }
+    if keys.len() != values.len() { return .None }
+    let allowed: Vec<str> = ["id", "allow_send", "send", "allow_manage", "manage", "hold_seconds", "send_hold_ms", "scope", "first_ms", "seen_ms"]
+    if !mcpc_only(root, allowed) { return .None }
+    let has_scalar_flat = false
+    let has_scope_obj = false
+    let scope_is_rust_shape = false
+    for i in 0..keys.len() {
+        let k = keys.get(i)
+        let v = values.get(i)
+        if k == "scope" {
+            if v is .Str { .. } | .List { .. } {
+                has_scalar_flat = true
+            } else if v is .Object { .. } {
+                has_scope_obj = true
+                // Treat as flat Rust Scope whenever `allowed_accounts` is present and is not a nested
+                // client-policy object, or when `scope` is the sole key and its value is empty or has
+                // non-policy keys (e.g. `{"scope":{"exclude_queries":[...]}}` or `{"scope":{}}`), so
+                // unsupported scope objects fail closed inside `agent_parse_scope_value` instead of
+                // falling through as an unrestricted keyed client named `scope`.
+                let sole_non_policy = if keys.len() == 1 {
+                    match v {
+                        .Object { keys: vkeys, .. } => vkeys.len() == 0 || !mcpc_only(v, allowed)
+                        _ => false
+                    }
+                } else { false }
+                if sole_non_policy || (mcpc_has(v, "allowed_accounts") && !(field(v, "allowed_accounts") is .Object { .. })) {
+                    scope_is_rust_shape = true
+                }
+            } else {
+                // Explicit null/bool/number scope cannot be a client policy object; fail closed as flat.
+                has_scalar_flat = true
+            }
+        } else if v is .Object { .. } {
+            return .None
+        } else if (k == "allow_send" || k == "send" || k == "allow_manage" || k == "manage") && (v is .Bool { .. }) {
+            has_scalar_flat = true
+        } else if (k == "hold_seconds" || k == "send_hold_ms") && (v is .Number { .. }) {
+            has_scalar_flat = true
+        }
+    }
+    if !has_scalar_flat && !(has_scope_obj && scope_is_rust_shape) { return .None }
     agent_parse_one("default", root)
 }
 
@@ -281,13 +388,18 @@ priv fn agents_load_checked(profile_dir: str) -> Result<Vec<AgentPolicy>, ()> ne
         out.push(flat)
         return .Ok(out)
     }
-    // Also support flat map form: {"default": {...}, ...}
+    // Also support flat map form: {"default": {...}, ...}. Fail closed on duplicate keys,
+    // non-object entries, or invalid policies so malformed files never widen access.
     if root is .Object { keys, values } {
+        if keys.len() != values.len() || keys.len() > AGENT_CLIENTS_MAX { return .Err(()) }
+        let policy_keys: Vec<str> = ["id", "allow_send", "send", "allow_manage", "manage", "hold_seconds", "send_hold_ms", "scope", "first_ms", "seen_ms"]
         for i in 0..keys.len() {
-            if out.len() >= AGENT_CLIENTS_MAX { break }
-            if i < values.len() {
-                if agent_parse_one(keys.get(i), values.get(i)) is .Some(p) { out.push(p) }
-            }
+            let k = keys.get(i)
+            let val = values.get(i)
+            for j in 0..i { if keys.get(j) == k { return .Err(()) } }
+            if !mcpc_only(val, policy_keys) { return .Err(()) }
+            let .Some(p) = agent_parse_one(k, val) else { return .Err(()) }
+            out.push(p)
         }
     }
     .Ok(out)
@@ -372,13 +484,9 @@ pub fn agent_upsert(profile_dir: str, move policy: AgentPolicy) -> bool needs { 
         }
     }
     if !replaced {
-        while all.len() >= AGENT_CLIENTS_MAX {
-            let oldest: u64 = 0
-            for i in 1..all.len() {
-                if all[i].seen_ms < all[oldest].seen_ms { oldest = i }
-            }
-            let _ = try all.remove(oldest)
-        }
+        // Never evict an existing client policy at capacity; dropping a restricted client
+        // would silently widen it back to the unrestricted default.
+        if all.len() >= AGENT_CLIENTS_MAX { return false }
         all.push(move policy)
     }
     agents_save(profile_dir, all)
@@ -420,7 +528,17 @@ pub fn agent_forget(profile_dir: str, client_id: str) -> bool needs { std.sys.Fs
     agents_save(profile_dir, all)
 }
 
-/// Whether `policy` allows an account ID or mailbox ID (e.g. `"acct:inbox"`).
+/// Whether `policy` allows an exact account ID (never prefix-matching `"acct:other"`).
+pub fn agent_scope_allows_account(p: AgentPolicy, account: str) -> bool {
+    let .Only { ids } = p.scope else { return true }
+    if account.len() == 0 { return false }
+    for i in 0..ids.len() {
+        if ids[i] == account { return true }
+    }
+    false
+}
+
+/// Whether `policy` allows a mailbox ID (e.g. `"acct:inbox"`) or an exact account entry.
 /// Fails closed on empty targets when scoped; a mailbox entry never authorizes its parent account.
 pub fn agent_scope_allows(p: AgentPolicy, target: str) -> bool {
     let .Only { ids } = p.scope else { return true }
@@ -460,9 +578,9 @@ pub fn agent_scope_allows_mailbox(p: AgentPolicy, mailbox: str) -> bool {
     let .Some(target) = mailbox_target_parse(mailbox) else { return false }
     match target {
         .Unified { .. } => true
-        .LiveAccount { account } => agent_scope_allows(p, account)
+        .LiveAccount { account } => agent_scope_allows_account(p, account)
         .Space { accounts } => {
-            for acc in accounts { if !agent_scope_allows(p, acc) { return false } }
+            for acc in accounts { if !agent_scope_allows_account(p, acc) { return false } }
             true
         }
         .Direct { id } => agent_scope_allows(p, id)
@@ -473,7 +591,7 @@ pub fn agent_scope_allows_mailbox(p: AgentPolicy, mailbox: str) -> bool {
 pub fn agent_scope_allows_account_prefix(p: AgentPolicy, account: str) -> bool {
     let .Only { ids } = p.scope else { return true }
     if account.len() == 0 { return false }
-    if agent_scope_allows(p, account) { return true }
+    if agent_scope_allows_account(p, account) { return true }
     for i in 0..ids.len() {
         if ids[i].starts_with("${account}:") { return true }
     }
@@ -495,7 +613,7 @@ pub fn agent_check_tier(cfg: McpConfig, p: AgentPolicy, tier: McpTier) -> str {
     "Managing accounts, labels, or settings is not allowed for client \"${p.id}\". Enable manage permission in Crypt > Settings > Agents or run: inboxctl agents allow ${p.id} manage"
 }
 
-/// Effective send hold duration in milliseconds, clamped to [10s, 300s].
+/// Effective send hold duration in milliseconds, clamped to [AGENT_HOLD_MIN_MS, AGENT_HOLD_MAX_MS].
 pub fn agent_hold_ms(p: AgentPolicy) -> u64 {
     std.num.max<u64>(AGENT_HOLD_MIN_MS, std.num.min<u64>(p.send_hold_ms, AGENT_HOLD_MAX_MS))
 }

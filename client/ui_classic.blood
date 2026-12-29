@@ -41,8 +41,9 @@ pub fn ui_classic_draw(s: Shell, mut v: ui.View<Act>) {
     v.end(move root)
 }
 
-fn cl_tab_width(name: str) -> f32 {
-    std.num.min<f32>(CL_TAB_MAX, std.num.max<f32>(54.0, pane_guess_w(name, PT_META) + 24.0))
+fn cl_tab_width(mut v: ui.View<Act>, name: str) -> f32 {
+    // Measure at the active medium weight so switching tabs never shifts the track.
+    std.num.min<f32>(CL_TAB_MAX, std.num.max<f32>(54.0, text_w(mut v, name, font_mid(PT_META, ui.FACE_MEDIUM)) + 24.0))
 }
 
 fn cl_tabs(s: Shell, k: Look, tabs: Vec<BandTab>, wide: f32, mut v: ui.View<Act>) {
@@ -52,7 +53,7 @@ fn cl_tabs(s: Shell, k: Look, tabs: Vec<BandTab>, wide: f32, mut v: ui.View<Act>
     for i in 0..tabs.len() {
         let t = tabs[i]
         let current = t.on
-        let width = cl_tab_width(t.name)
+        let width = cl_tab_width(mut v, t.name)
         let cell = v.open_col_ix(i, ui.Box { w: .Fixed(width), h: .Fill, gap: 0.0 })
         let box = v.open_stack("tab", ui.Box { w: .Fill, h: .Fill })
         let count = if t.unread > 0 { ", ${fmt_count(t.unread)} unread" } else { "" }
@@ -67,9 +68,9 @@ fn cl_tabs(s: Shell, k: Look, tabs: Vec<BandTab>, wide: f32, mut v: ui.View<Act>
         }
         let words = v.open_row("words", ui.Box { w: .Fill, h: .Fill, gap: 0.0, align: .Center })
         v.decorative()
-        let name = middle_fit(t.name, pane_guess_w(t.name, PT_META), ui.nonneg_f32(width - 20.0))
+        paper.v_pad(mut v, insets(8.0, 0.0, 8.0, 0.0))
         let weight = if current { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }
-        line(mut v, "name", name, .Fill, PANE_META_LH, font_mid(PT_META, weight),
+        line(mut v, "name", t.name, .Fill, PANE_META_LH, font_mid(PT_META, weight),
             if current || id == s.hover { k.text } else { k.muted })
         v.end(move words)
         v.end(move box)
@@ -90,7 +91,7 @@ fn ui_classic_band(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics) {
     let tabs_w: f32 = 0.0
     if n > 0 {
         tabs_w = 2.0 * CL_TAB_INSET + (n - 1).to_f32() * CL_TAB_SEP
-        for t in tabs { tabs_w = tabs_w + cl_tab_width(t.name) }
+        for t in tabs { tabs_w = tabs_w + cl_tab_width(mut v, t.name) }
     }
 
     let can_compose = nav_writes(s)
@@ -102,24 +103,59 @@ fn ui_classic_band(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics) {
     let folders_w: f32 = if m.nav == 0.0 { PANE_KEY + 8.0 } else { 0.0 }
     let base_right = search_w + 8.0 + compose_w + PANE_KEY
 
+    let title_f = font(PT_TAB, ui.FACE_SEMIBOLD)
     let raw_title = if s.list.title != "" { s.list.title.clone() } else { "Inbox" }
     let title = date_jump_place(s, raw_title, true, 180.0)
-    let title_w = std.num.min<f32>(180.0, pane_guess_w(title, PT_TAB) + 6.0)
-    let unread = ui_unread_summary(s, tabs, usable < 920.0)
+    let title_max = std.num.min<f32>(180.0, ui.nonneg_f32(usable - folders_w - base_right - 16.0))
+    let title_w = std.num.min<f32>(title_max, text_w(mut v, title, title_f) + 4.0)
+    let compact_unread = usable < 920.0
     let (_, cl_issue) = ui_band_issue(s)
-    let unread_cap: f32 = if cl_issue != "" { 240.0 } else { 140.0 }
-    let unread_full = std.num.min<f32>(unread_cap, pane_guess_w(unread, PT_META) + 14.0)
-    let unread_need = if cl_issue != "" { pane_guess_w(cl_issue, PT_META) + 6.0 } else { unread_full }
+    let unread_need = ui_unread_status_min_w(mut v, s, tabs, compact_unread)
 
     let want_acts = m.split && s.reader.open && !s.picking()
     let acts_need: f32 = 196.0
+    let picker_min: f32 = if n > 0 { BAND_PICKER_MIN } else { 0.0 }
+    let picker_want: f32 = if n > 0 {
+        std.num.max<f32>(BAND_PICKER_MIN, std.num.min<f32>(BAND_TAB_MAX, band_picker_width(mut v, s, tabs)))
+    } else { 0.0 }
     let min_center: f32 = if n > 0 { 120.0 } else { 0.0 }
     let show_acts = want_acts && usable >= folders_w + title_w + 16.0 + min_center + acts_need + base_right
     let right_w = base_right + (if show_acts { acts_need } else { 0.0 })
 
-    let unread_room = ui.nonneg_f32(usable - folders_w - title_w - 8.0 - 16.0 - min_center - right_w)
-    let show_unread = unread_room >= unread_need
-    let unread_w = if show_unread { std.num.min<f32>(unread_full, unread_room) } else { 0.0 }
+    // When an active issue is present, keep Search icon-only (if expanding it would evict the
+    // issue) and trim the title (down to 56 pt, native trailing ellipsis) before dropping the
+    // clickable issue action or the minimum tab picker.
+    if cl_issue != "" {
+        let title_min = std.num.min<f32>(title_w, 56.0)
+        let for_title_and_issue = ui.nonneg_f32(usable - folders_w - 8.0 - 24.0 - right_w - picker_min)
+        if for_title_and_issue < title_min + unread_need && search_w > PANE_KEY {
+            search_w = PANE_KEY
+            search_full = false
+            search_caps = false
+            base_right = search_w + 8.0 + compose_w + PANE_KEY
+            right_w = base_right + (if show_acts { acts_need } else { 0.0 })
+            let new_max = std.num.min<f32>(180.0, ui.nonneg_f32(usable - folders_w - base_right - 16.0))
+            title_w = std.num.min<f32>(new_max, text_w(mut v, title, title_f) + 4.0)
+            title_min = std.num.min<f32>(title_w, 56.0)
+            for_title_and_issue = ui.nonneg_f32(usable - folders_w - 8.0 - 24.0 - right_w - picker_min)
+        }
+        if for_title_and_issue < title_w + unread_need && for_title_and_issue >= title_min + unread_need {
+            title_w = for_title_and_issue - unread_need
+        }
+    }
+
+    // Give unread/status the real remaining toolbar room: prefer full tabs, then the
+    // untruncated picker, and finally the actual picker minimum before dropping the status.
+    let shared_room = ui.nonneg_f32(usable - folders_w - title_w - 8.0 - 24.0 - right_w)
+    let room_with_tabs = ui.nonneg_f32(shared_room - tabs_w)
+    let room_with_picker = ui.nonneg_f32(shared_room - picker_want)
+    let room_with_picker_min = ui.nonneg_f32(shared_room - picker_min)
+    let unread_room = if n == 0 { shared_room }
+        else if room_with_tabs >= unread_need { room_with_tabs }
+        else if room_with_picker >= unread_need { room_with_picker }
+        else { room_with_picker_min }
+    let unread_w = ui_unread_status_fit_w(mut v, s, tabs, compact_unread, unread_room)
+    let show_unread = unread_w > 0.0
     let lead_w = title_w + (if show_unread { 8.0 + unread_w } else { 0.0 })
     let center_room = ui.nonneg_f32(usable - folders_w - lead_w - right_w - 24.0)
 
@@ -133,11 +169,10 @@ fn ui_classic_band(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics) {
         v.spacer("f_gap", .Fixed(8.0), .Fill)
     }
 
-    let fitted_title = middle_fit(title, pane_guess_w(title, PT_TAB), title_w)
-    line(mut v, "title", fitted_title, .Fixed(title_w), PANE_TAB_LH, font(PT_TAB, ui.FACE_SEMIBOLD), k.text)
+    line(mut v, "title", title, .Fixed(title_w), PANE_TAB_LH, title_f, k.text)
     if show_unread {
         v.spacer("u_gap", .Fixed(8.0), .Fill)
-        ui_draw_unread_status(mut v, s, k, tabs, usable < 920.0, unread_w)
+        ui_draw_unread_status(mut v, s, k, tabs, compact_unread, unread_w)
     }
 
     v.spacer("left_gap", .Fill, .Fixed(1.0))
@@ -145,7 +180,7 @@ fn ui_classic_band(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics) {
     if n > 0 {
         if tabs_w <= center_room {
             cl_tabs(s, k, tabs, tabs_w, mut v)
-        } else if center_room >= 88.0 {
+        } else if center_room >= BAND_PICKER_MIN {
             band_picker(s, k, tabs, center_room, mut v)
         }
     }

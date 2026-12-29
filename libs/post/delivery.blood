@@ -12,7 +12,7 @@ pub fn dl_wake(mut db: sqlite.Db, now_ms: u64) -> Option<u64> needs { sqlite.Sql
     // A first hold due more than its ten seconds ahead is due now (`dl_DUE`).
     let due: Option<i64> = find_int(mut db, "SELECT min(CASE WHEN o.state = 'held' AND o.waiting = '' AND o.due_ms > ?1 + 10000 THEN ?1 ELSE o.due_ms END)
         FROM outbox o JOIN remotes r ON r.account = o.account
-        WHERE r.enabled = 1 AND o.state IN ('held', 'scheduled')", [.UInt(now_ms)])?
+        WHERE r.enabled = 1 AND o.state IN ('held', 'scheduled') AND NOT EXISTS (SELECT 1 FROM send_checks WHERE op = o.id)", [.UInt(now_ms)])?
     let .Some(ms) = due else { return .None }
     .Some(ms.to_u64())
 }
@@ -139,7 +139,7 @@ pub fn dl_claim(mut db: sqlite.Db, id: i64, now_ms: u64) -> Parcel needs { sqlit
 pub fn dl_claim_next(mut db: sqlite.Db, account: str, now_ms: u64) -> Option<Parcel> needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     let _ = remote_gate(mut db, account)?
     let next: Option<i64> = find_int(mut db, "SELECT id FROM outbox WHERE account = ?1 AND ${dl_DUE}
-        AND NOT EXISTS (SELECT 1 FROM send_runs WHERE op=outbox.id) ORDER BY due_ms, id LIMIT 1",
+        AND NOT EXISTS (SELECT 1 FROM send_checks WHERE op=outbox.id) ORDER BY due_ms, id LIMIT 1",
         [.Text(account.clone()), .UInt(now_ms)])?
     let .Some(id) = next else { return .None }
     .Some(dl_claim(mut db, id, now_ms)?)
@@ -183,7 +183,7 @@ priv fn dl_failure_json(f: SendFailure) -> str {
 }
 
 priv fn dl_waiting(reason: str) -> str {
-    if reason == "offline" || reason == "signIn" || reason == "serverRefusing" || reason == "rateLimited" || reason == "unavailable" {
+    if reason == "offline" || reason == "signIn" || reason == "certificate" || reason == "serverRefusing" || reason == "rateLimited" || reason == "unavailable" {
         return reason.clone()
     }
     "other"
