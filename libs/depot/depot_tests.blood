@@ -28,6 +28,9 @@ test "Guard, cookie_token, BrowserSessions, and web_resolve_path enforce boundar
     assert cookie_token(b"a=1; crypt_session=tok123 ; b=2") == .Some("tok123")
     assert cookie_token(b"crypt_session=") is .None
     assert cookie_token(b"other=val") is .None
+    assert session_cookie_set("tok", false, false) == "crypt_session=tok; Path=/; Max-Age=86400; HttpOnly; SameSite=Strict"
+    assert session_cookie_set("tok", true, true) == "crypt_session=tok; Path=/; Max-Age=604800; HttpOnly; SameSite=Strict; Secure"
+    assert session_cookie_set("tok", false, true) == "crypt_session=tok; Path=/; Max-Age=604800; HttpOnly; SameSite=Strict"
 
     let s = BrowserSessions.new()
     s.insert(g, b"tok1", 1000, false)
@@ -36,6 +39,9 @@ test "Guard, cookie_token, BrowserSessions, and web_resolve_path enforce boundar
     s.insert(g, b"tok2", 2000, false)
     s.revoke(g, b"tok2")
     assert !s.verify(g, b"tok2", 2001)
+    s.insert(g, b"tok3", 3000, true)
+    assert s.verify(g, b"tok3", 3000 + WEB_TTL_PROXY_MS - 1)
+    assert !s.verify(g, b"tok3", 3000 + WEB_TTL_PROXY_MS)
 
     assert web_resolve_path("/srv/web", b"/../etc/passwd") is .None
     assert web_resolve_path("/srv/web", b"/%2e%2e/etc/passwd") is .None

@@ -838,10 +838,10 @@ pub fn answer_hook(mut conn: http.Conn, status: u16, body: str, now: http.Now) {
 }
 
 /// Queues the `200` (JSON) or `303 See Other` (form) response for a verified `POST /auth/login`.
-pub fn answer_login(mut conn: http.Conn, keep: bool, is_form: bool, is_https: bool, token: str, now: http.Now) {
+pub fn answer_login(mut conn: http.Conn, keep: bool, is_form: bool, is_https: bool, is_proxied: bool, token: str, now: http.Now) {
     let status: u16 = if is_form { 303 } else { 200 }
     let r: http.ResponseWriter = gate_begin(mut conn.tx, status, keep, now.date)
-    let _ = http.push_header(mut conn.tx, r, "Set-Cookie", session_cookie_set(token, is_https))
+    let _ = http.push_header(mut conn.tx, r, "Set-Cookie", session_cookie_set(token, is_https, is_proxied))
     if is_form {
         let _ = http.push_header(mut conn.tx, r, "Location", "/")
         gate_body(mut conn.tx, move r, "")

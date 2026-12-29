@@ -12,6 +12,10 @@ pub const WEB_TTL_LOCAL_MS: u64 = 86_400_000
 /// Session lifetime behind an accepted reverse proxy (`X-Forwarded-Host`, 7 days).
 pub const WEB_TTL_PROXY_MS: u64 = 604_800_000
 
+fn web_session_ttl_ms(proxied: bool) -> u64 {
+    if proxied { WEB_TTL_PROXY_MS } else { WEB_TTL_LOCAL_MS }
+}
+
 /// Maximum accepted `POST /auth/login` body size in bytes.
 pub const WEB_LOGIN_BODY_LIMIT: u64 = 4_096
 
@@ -77,7 +81,7 @@ pub fn BrowserSessions.insert(mut s: BrowserSessions, guard: Guard, token: [u8],
         }
         let _ = try s.entries.swap_remove(oldest)
     }
-    let ttl: u64 = if proxied { WEB_TTL_PROXY_MS } else { WEB_TTL_LOCAL_MS }
+    let ttl: u64 = web_session_ttl_ms(proxied)
     let max_u64: u64 = 0xffff_ffff_ffff_ffff
     let expires_ms: u64 = if now_ms > max_u64 - ttl { max_u64 } else { now_ms + ttl }
     s.entries.push(BrowserSession { digest: guard.digest(token), expires_ms, last_used_ms: now_ms })
@@ -128,13 +132,11 @@ pub fn mint_session_token() -> Option<str> needs { std.sys.Random } {
     .Some(tok)
 }
 
-/// Formats the `Set-Cookie` header value that installs a browser session token.
-pub fn session_cookie_set(token: str, is_https: bool) -> str {
-    if is_https {
-        "crypt_session=${token}; Path=/; HttpOnly; SameSite=Strict; Secure"
-    } else {
-        "crypt_session=${token}; Path=/; HttpOnly; SameSite=Strict"
-    }
+/// Sets a persistent browser cookie for the same lifetime as the server session.
+pub fn session_cookie_set(token: str, is_https: bool, is_proxied: bool) -> str {
+    let max_age: u64 = web_session_ttl_ms(is_proxied) / 1000
+    let secure: str = if is_https { "; Secure" } else { "" }
+    "crypt_session=${token}; Path=/; Max-Age=${max_age}; HttpOnly; SameSite=Strict${secure}"
 }
 
 /// Formats the `Set-Cookie` header value that clears `crypt_session`.

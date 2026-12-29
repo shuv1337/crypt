@@ -274,7 +274,7 @@ fn took(mut p: Peer, mut hub: Hub, guard: Guard, web: WebOptions, mut web_sessio
                     match mint_session_token() {
                         .Some(tok) => {
                             web_sessions.insert(guard, tok, wall_ms, is_proxied)
-                            answer_login(mut p.conn, keep, is_form, is_https, tok, now)
+                            answer_login(mut p.conn, keep, is_form, is_https, is_proxied, tok, now)
                         }
                         .None => refuse_internal(mut p.conn, now)
                     }
